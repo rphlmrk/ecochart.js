@@ -1658,18 +1658,105 @@ export function classifyV5PHLDiscontinuity(
 }
 
 export function assertV5PHLStateConsistency(state: V5PHLState, config: PHLV4Config): void {
+    if (!state || typeof state !== 'object') {
+        throw new Error('V5 PHL Consistency Error: state must be an object.');
+    }
     validatePHLV4State(state.phlV4State, config);
+
+    if (!Array.isArray(state.activeZones as unknown)) {
+        throw new Error('V5 PHL Consistency Error: activeZones must be an array.');
+    }
+    if (!Number.isSafeInteger(state.historicalBrokenBuyCount) || state.historicalBrokenBuyCount < 0 ||
+        !Number.isSafeInteger(state.historicalBrokenSellCount) || state.historicalBrokenSellCount < 0 ||
+        !Number.isSafeInteger(state.historicalSupersededCount) || state.historicalSupersededCount < 0) {
+        throw new Error('V5 PHL Consistency Error: historical counters must be non-negative safe integers.');
+    }
+    if (state.phlV4State.lastProcessedTimestamp === null && state.activeZones.length > 0) {
+        throw new Error('V5 PHL Consistency Error: activeZones cannot be non-empty before bar 0.');
+    }
+
+    const latestNativeIdx = Math.max(0, state.phlV4State.htfBarIndex - 1);
     const seenIds = new Set<string>();
+
     for (const z of state.activeZones) {
+        if (!z || typeof z !== 'object') {
+            throw new Error('V5 PHL Consistency Error: malformed active zone entry.');
+        }
         if (z.symbol !== config.symbol || z.zoneTimeframe !== config.phlTimeframe) {
             throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} symbol/tf mismatch.`);
         }
-        if (!Number.isFinite(z.zoneTop) || !Number.isFinite(z.zoneBot) || z.zoneTop <= z.zoneBot) {
-            throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} invalid bounds.`);
+        if ((z.zoneDirection === 'bull' && z.zoneSide !== 'PHL_BUY_ZONE') ||
+            (z.zoneDirection === 'bear' && z.zoneSide !== 'PHL_SELL_ZONE') ||
+            (z.zoneDirection !== 'bull' && z.zoneDirection !== 'bear')) {
+            throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} direction/side mismatch.`);
         }
+        if (z.breakType !== 'BOS' && z.breakType !== 'MSS') {
+            throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} invalid breakType '${String(z.breakType)}'.`);
+        }
+        if (typeof z.wasOutsideSinceLastEvent !== 'boolean') {
+            throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} wasOutsideSinceLastEvent must be boolean.`);
+        }
+        if (!Number.isFinite(z.zoneTop) || !Number.isFinite(z.zoneBot) || z.zoneTop <= z.zoneBot ||
+            !Number.isFinite(z.previousLevelPrice) || z.previousLevelPrice <= 0 ||
+            !Number.isFinite(z.protectedLevelPrice) || z.protectedLevelPrice <= 0) {
+            throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} invalid price bounds.`);
+        }
+
+        const expectedTop = z.zoneDirection === 'bull' ? z.previousLevelPrice : z.protectedLevelPrice;
+        const expectedBot = z.zoneDirection === 'bull' ? z.protectedLevelPrice : z.previousLevelPrice;
+        if (z.zoneTop !== expectedTop || z.zoneBot !== expectedBot) {
+            throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} structural boundary mismatch.`);
+        }
+
+        if (!Number.isSafeInteger(z.previousLevelTimestamp) || z.previousLevelTimestamp <= 0 ||
+            !Number.isSafeInteger(z.protectedLevelTimestamp) || z.protectedLevelTimestamp <= 0 ||
+            !Number.isSafeInteger(z.createdSourceTimestamp) || z.createdSourceTimestamp <= 0 ||
+            !Number.isSafeInteger(z.createdConfirmationTimestamp) || z.createdConfirmationTimestamp < z.createdSourceTimestamp ||
+            z.protectedLevelTimestamp > z.createdConfirmationTimestamp ||
+            z.createdSourceTimestamp !== z.previousLevelTimestamp ||
+            (state.phlV4State.lastProcessedTimestamp !== null && z.createdConfirmationTimestamp > state.phlV4State.lastProcessedTimestamp)) {
+            throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} invalid timestamps.`);
+        }
+
+        if (!Number.isSafeInteger(z.previousLevelBaseBarIndex) || z.previousLevelBaseBarIndex < 0 ||
+            !Number.isSafeInteger(z.protectedLevelBaseBarIndex) || z.protectedLevelBaseBarIndex < 0 ||
+            z.previousLevelBaseBarIndex > z.createdBaseBarIndex ||
+            z.protectedLevelBaseBarIndex > z.createdBaseBarIndex ||
+            !Number.isSafeInteger(z.createdBaseBarIndex) || z.createdBaseBarIndex < 0 ||
+            !Number.isSafeInteger(z.createdNativeBarIndex) || z.createdNativeBarIndex < 0 ||
+            z.createdNativeBarIndex > latestNativeIdx ||
+            (state.phlV4State.lastProcessedBarIndex !== null && z.createdBaseBarIndex > state.phlV4State.lastProcessedBarIndex)) {
+            throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} invalid bar indices.`);
+        }
+
         if (!Number.isSafeInteger(z.retestCount) || z.retestCount < 0) {
             throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} invalid retestCount ${z.retestCount}.`);
         }
+        if (z.retestCount === 0) {
+            if (z.lastRetestBaseBarIndex !== -1) {
+                throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} lastRetestBaseBarIndex must be -1 when retestCount=0.`);
+            }
+        } else if (
+            !Number.isSafeInteger(z.lastRetestBaseBarIndex) ||
+            z.lastRetestBaseBarIndex <= z.createdBaseBarIndex ||
+            (state.phlV4State.lastProcessedBarIndex !== null &&
+                z.lastRetestBaseBarIndex > state.phlV4State.lastProcessedBarIndex)
+        ) {
+            throw new Error(`V5 PHL Consistency Error: zone ${z.zoneId} invalid lastRetestBaseBarIndex ${z.lastRetestBaseBarIndex}.`);
+        }
+
+        const expectedZoneId = buildV5ZoneId({
+            symbol: z.symbol,
+            source: 'PHL',
+            timeframe: z.zoneTimeframe,
+            side: z.zoneSide,
+            createdSourceTimestamp: z.createdSourceTimestamp,
+            createdConfirmationTimestamp: z.createdConfirmationTimestamp
+        });
+        if (z.zoneId !== expectedZoneId) {
+            throw new Error(`V5 PHL Consistency Error: zoneId '${z.zoneId}' !== canonical '${expectedZoneId}'.`);
+        }
+
         if (seenIds.has(z.zoneId)) {
             throw new Error(`V5 PHL Consistency Error: duplicate active zoneId '${z.zoneId}'.`);
         }
@@ -2093,16 +2180,26 @@ export function stepPHLV5Multi(
     readonly lifecycleEvents: readonly V5PHLLifecycleEvent[];
     readonly retestCandidates: readonly V5PhlRetestCandidateRecord[];
 } {
+    if (!state || typeof state !== 'object') {
+        throw new Error('V5 PHL Multi Error: state must be an object.');
+    }
     if (!Array.isArray(configs as unknown) || configs.length === 0) {
         throw new Error('V5 PHL Multi Error: configs must be non-empty.');
     }
-    const baseSymbol = configs[0].symbol;
-    const seenTfs = new Set<V5ZoneTimeframe>();
-    const mutableState: Record<V5ZoneTimeframe, V5PHLState> = { ...state };
-    const allLifecycle: V5PHLLifecycleEvent[] = [];
-    const allCandidates: V5PhlRetestCandidateRecord[] = [];
 
+    const allowedTfs = new Set<string>(V5_PHL_TIMEFRAMES);
+    const seenTfs = new Set<V5ZoneTimeframe>();
+    const baseSymbol = configs[0]?.symbol;
+
+    // Preflight pass: validate every config and state before advancing any timeframe
     for (const cfg of configs) {
+        validatePHLV4Config(cfg);
+        if (!allowedTfs.has(cfg.phlTimeframe)) {
+            throw new Error(`V5 PHL Multi Error: unsupported timeframe '${String(cfg.phlTimeframe)}'.`);
+        }
+        if (cfg.baseTimeframe !== '1m' || cfg.baseIntervalMs !== 60_000) {
+            throw new Error(`V5 PHL Multi Error: V5 requires 1m (60000ms) base feed, got '${cfg.baseTimeframe}' (${cfg.baseIntervalMs}ms).`);
+        }
         if (cfg.symbol !== baseSymbol) {
             throw new Error(`V5 PHL Multi Error: mixed symbols '${cfg.symbol}' vs '${baseSymbol}'.`);
         }
@@ -2110,6 +2207,20 @@ export function stepPHLV5Multi(
             throw new Error(`V5 PHL Multi Error: duplicate timeframe '${cfg.phlTimeframe}'.`);
         }
         seenTfs.add(cfg.phlTimeframe);
+
+        const tfState = state[cfg.phlTimeframe];
+        if (!tfState) {
+            throw new Error(`V5 PHL Multi Error: missing state for configured timeframe '${cfg.phlTimeframe}'.`);
+        }
+        assertV5PHLStateConsistency(tfState, cfg);
+        validatePHLV4InputBoundary(candle, barIndex, tfState.phlV4State, cfg, isDiscontinuity, atr14_1m);
+    }
+
+    const mutableState: Record<V5ZoneTimeframe, V5PHLState> = { ...state };
+    const allLifecycle: V5PHLLifecycleEvent[] = [];
+    const allCandidates: V5PhlRetestCandidateRecord[] = [];
+
+    for (const cfg of configs) {
         const res = stepPHLV5(candle, barIndex, mutableState[cfg.phlTimeframe], cfg, isDiscontinuity, atr14_1m);
         mutableState[cfg.phlTimeframe] = res.nextState;
         allLifecycle.push(...res.lifecycleEvents);

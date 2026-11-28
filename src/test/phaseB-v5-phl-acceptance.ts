@@ -194,36 +194,128 @@ export function runPhaseBV5PhlAcceptanceTests(): boolean {
         assert(saw5mCreated && sawMidBucketRetest && saw5mBrokenAt39, 'Expected 5m creation, mid-bucket retest & own-TF close break');
     });
 
-    runTest('3. Multi-TF (1m/3m/5m ps=8): both buy & sell zones, SUPERSEDED != BROKEN, independence across TFs', () => {
+    runTest('3. Multi-TF (1m/3m/5m ps=8), active-zone and structural-state isolation, preflight atomicity & corrupted-state rejection', () => {
         const cfgs = createDefaultV5PHLMultiConfigs('SOLUSDT', '1m', dt);
         let st = createInitialV5PHLMultiState();
         const allLifecycle = [];
         const allCandidates = [];
 
+        let saw1mIsolation = false;
+        let saw3mCreateIsolation = false;
+        let saw3mSupersedeIsolation = false;
+        let saw5mCreateIsolation = false;
+        let saw5mSupersedeIsolation = false;
+
         for (let i = 0; i < wave.length; i++) {
+            const prevZones1m = JSON.stringify(st['1m'].activeZones);
+            const prevZones3m = JSON.stringify(st['3m'].activeZones);
+            const prevZones5m = JSON.stringify(st['5m'].activeZones);
+            const prevPhl3m = JSON.stringify(st['3m'].phlV4State.phlState);
+            const prevPhl5m = JSON.stringify(st['5m'].phlV4State.phlState);
+            const prevWasOut1m = st['1m'].activeZones[0]?.wasOutsideSinceLastEvent;
+            const prevWasOut3m = st['3m'].activeZones[0]?.wasOutsideSinceLastEvent;
+            const prevWasOut5m = st['5m'].activeZones[0]?.wasOutsideSinceLastEvent;
+
             const res = stepPHLV5Multi(wave[i], i, st, cfgs, false, 1.5);
             st = res.nextState;
             allLifecycle.push(...res.lifecycleEvents);
             allCandidates.push(...res.retestCandidates);
+
             for (const tf of ['1m', '3m', '5m'] as const) {
                 assert(st[tf].activeZones.length <= 1, `${tf} must have <= 1 active PHL zone under supersession`);
             }
+
+            const ev1m = res.lifecycleEvents.filter(e => e.zoneTimeframe === '1m');
+            const ev3m = res.lifecycleEvents.filter(e => e.zoneTimeframe === '3m');
+            const ev5m = res.lifecycleEvents.filter(e => e.zoneTimeframe === '5m');
+
+            const is3mSilentUnchanged = ev3m.length === 0 && (i + 1) % 3 !== 0 &&
+                st['3m'].activeZones.length > 0 && st['3m'].activeZones[0].wasOutsideSinceLastEvent === prevWasOut3m;
+            const is5mSilentUnchanged = ev5m.length === 0 && (i + 1) % 5 !== 0 &&
+                st['5m'].activeZones.length > 0 && st['5m'].activeZones[0].wasOutsideSinceLastEvent === prevWasOut5m;
+            const is1mSilentUnchanged = ev1m.length === 0 &&
+                st['1m'].activeZones.length > 0 && st['1m'].activeZones[0].wasOutsideSinceLastEvent === prevWasOut1m;
+
+            if (ev1m.some(e => e.eventType === 'CREATED' || e.eventType === 'SUPERSEDED') && is3mSilentUnchanged && is5mSilentUnchanged) {
+                assert(JSON.stringify(st['3m'].activeZones) === prevZones3m && JSON.stringify(st['3m'].phlV4State.phlState) === prevPhl3m,
+                    '1m zone event altered 3m active or structural state');
+                assert(JSON.stringify(st['5m'].activeZones) === prevZones5m && JSON.stringify(st['5m'].phlV4State.phlState) === prevPhl5m,
+                    '1m zone event altered 5m active or structural state');
+                saw1mIsolation = true;
+            }
+            if (ev3m.some(e => e.eventType === 'CREATED') && is1mSilentUnchanged && is5mSilentUnchanged) {
+                assert(JSON.stringify(st['1m'].activeZones) === prevZones1m, '3m creation altered 1m activeZones');
+                assert(JSON.stringify(st['5m'].activeZones) === prevZones5m && JSON.stringify(st['5m'].phlV4State.phlState) === prevPhl5m,
+                    '3m creation altered 5m active/structural state');
+                saw3mCreateIsolation = true;
+            }
+            if (ev3m.some(e => e.eventType === 'SUPERSEDED') && is1mSilentUnchanged && is5mSilentUnchanged) {
+                assert(JSON.stringify(st['1m'].activeZones) === prevZones1m, '3m supersession altered 1m activeZones');
+                assert(JSON.stringify(st['5m'].activeZones) === prevZones5m && JSON.stringify(st['5m'].phlV4State.phlState) === prevPhl5m,
+                    '3m supersession altered 5m active/structural state');
+                saw3mSupersedeIsolation = true;
+            }
+            if (ev5m.some(e => e.eventType === 'CREATED') && is1mSilentUnchanged && is3mSilentUnchanged) {
+                assert(JSON.stringify(st['1m'].activeZones) === prevZones1m, '5m creation altered 1m activeZones');
+                assert(JSON.stringify(st['3m'].activeZones) === prevZones3m && JSON.stringify(st['3m'].phlV4State.phlState) === prevPhl3m,
+                    '5m creation altered 3m active/structural state');
+                saw5mCreateIsolation = true;
+            }
+            if (ev5m.some(e => e.eventType === 'SUPERSEDED') && is1mSilentUnchanged && is3mSilentUnchanged) {
+                assert(JSON.stringify(st['1m'].activeZones) === prevZones1m, '5m supersession altered 1m activeZones');
+                assert(JSON.stringify(st['3m'].activeZones) === prevZones3m && JSON.stringify(st['3m'].phlV4State.phlState) === prevPhl3m,
+                    '5m supersession altered 3m active/structural state');
+                saw5mSupersedeIsolation = true;
+            }
         }
 
+        const has5mSupersede = allLifecycle.some(e => e.zoneTimeframe === '5m' && e.eventType === 'SUPERSEDED');
+        assert(saw1mIsolation && saw3mCreateIsolation && saw3mSupersedeIsolation && saw5mCreateIsolation && (!has5mSupersede || saw5mSupersedeIsolation),
+            `Expected full cross-TF isolation flags (got 1m=${saw1mIsolation}, 3mC=${saw3mCreateIsolation}, 3mS=${saw3mSupersedeIsolation}, 5mC=${saw5mCreateIsolation}, 5mS=${saw5mSupersedeIsolation}, has5mSupersede=${has5mSupersede})`);
         assert(allLifecycle.some(e => e.zoneSide === 'PHL_BUY_ZONE' && e.eventType === 'CREATED'), 'Expected PHL_BUY_ZONE');
         assert(allLifecycle.some(e => e.zoneSide === 'PHL_SELL_ZONE' && e.eventType === 'CREATED'), 'Expected PHL_SELL_ZONE');
         assert(allLifecycle.some(e => e.eventType === 'BROKEN'), 'Expected BROKEN');
         assert(allLifecycle.some(e => e.eventType === 'SUPERSEDED' && e.eventDirection === null && e.supersededByZoneId !== null),
             'Expected valid SUPERSEDED');
 
-        // A zone cannot be both BROKEN and SUPERSEDED
         const brokenIds = new Set(allLifecycle.filter(e => e.eventType === 'BROKEN').map(e => e.zoneId));
         const supersededIds = new Set(allLifecycle.filter(e => e.eventType === 'SUPERSEDED').map(e => e.zoneId));
-        for (const id of brokenIds) {
-            assert(!supersededIds.has(id), `Zone ${id} emitted both BROKEN and SUPERSEDED`);
-        }
+        for (const id of brokenIds) assert(!supersededIds.has(id), `Zone ${id} emitted both BROKEN and SUPERSEDED`);
         assert(allCandidates.length === allLifecycle.filter(e => e.eventType === 'RETESTED').length,
             '1 candidate per PHL RETESTED episode invariant');
+
+        // Preflight & state corruption checks (must throw before stepping any timeframe)
+        const snapBefore = JSON.stringify(st);
+        const mixedCfgs = [cfgs[0], { ...cfgs[1], symbol: 'BTCUSDT' }];
+        let mixedThrew = false;
+        try { stepPHLV5Multi(wave[wave.length - 1], wave.length, st, mixedCfgs, false, 1.5); } catch { mixedThrew = true; }
+        assert(mixedThrew && JSON.stringify(st) === snapBefore, 'Mixed symbol preflight must throw atomically');
+
+        const badBaseCfgs = [cfgs[0], { ...cfgs[1], baseTimeframe: '3m', baseIntervalMs: 180_000 }];
+        let baseThrew = false;
+        try { stepPHLV5Multi(wave[wave.length - 1], wave.length, st, badBaseCfgs, false, 1.5); } catch { baseThrew = true; }
+        assert(baseThrew, 'Non-1m base config must be rejected by preflight');
+
+        let badOhlcvThrew = false;
+        try { stepPHLV5Multi({ ...wave[wave.length - 1], high: 1, low: 500 }, wave.length, st, cfgs, false, 1.5); } catch { badOhlcvThrew = true; }
+        assert(badOhlcvThrew, 'Invalid OHLCV candle must be rejected in preflight');
+
+        const zTarget = st['1m'].activeZones[0] ?? st['3m'].activeZones[0] ?? st['5m'].activeZones[0];
+        assert(zTarget !== undefined, 'Expected active zone for corruption test');
+        const tfKey = zTarget.zoneTimeframe;
+        for (const badZone of [
+            { ...zTarget, zoneSide: zTarget.zoneDirection === 'bull' ? 'PHL_SELL_ZONE' : 'PHL_BUY_ZONE' },
+            { ...zTarget, zoneTop: zTarget.zoneTop + 1 },
+            { ...zTarget, zoneId: 'FAKE_ZONE_ID' },
+            { ...zTarget, protectedLevelTimestamp: zTarget.createdConfirmationTimestamp + dt },
+            { ...zTarget, protectedLevelBaseBarIndex: zTarget.createdBaseBarIndex + 1 },
+            { ...zTarget, retestCount: 1, lastRetestBaseBarIndex: (st[tfKey].phlV4State.lastProcessedBarIndex ?? 0) + 10 }
+        ]) {
+            const badSt = { ...st, [tfKey]: { ...st[tfKey], activeZones: [badZone] } };
+            let corruptThrew = false;
+            try { stepPHLV5Multi(wave[wave.length - 1], wave.length, badSt as any, cfgs, false, 1.5); } catch { corruptThrew = true; }
+            assert(corruptThrew, 'Corrupted active zone state must throw on preflight');
+        }
     });
 
     runTest('4. Mid-bucket GAP_RESET, post-gap 1m/3m/5m native-index restart parity & JSON checkpoint parity', () => {
