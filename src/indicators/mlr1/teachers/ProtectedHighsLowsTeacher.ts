@@ -1583,6 +1583,20 @@ export interface V5PHLActiveZoneView {
     readonly zoneAgeHtfBars: number;
 }
 
+export interface V5PHLLegContext {
+    readonly currentPhlLegId: string | null;
+    readonly previousPhlLegId: string | null;
+    readonly phlLegBoundaryTriggered: boolean;
+    readonly boundaryEventType:
+        | 'CREATED'
+        | 'BROKEN'
+        | 'SUPERSEDED'
+        | 'GAP_RESET'
+        | null;
+}
+
+export type V5PHLMultiLegContext = Readonly<Record<V5ZoneTimeframe, V5PHLLegContext>>;
+
 export interface V5PHLState {
     readonly phlV4State: PHLV4State;
     readonly activeZones: readonly V5PHLActiveZone[];
@@ -1665,6 +1679,11 @@ export function assertV5PHLStateConsistency(state: V5PHLState, config: PHLV4Conf
 
     if (!Array.isArray(state.activeZones as unknown)) {
         throw new Error('V5 PHL Consistency Error: activeZones must be an array.');
+    }
+    if (state.activeZones.length > 1) {
+        throw new Error(
+            `V5 PHL Consistency Error: ${config.phlTimeframe} permits at most 1 active zone (got ${state.activeZones.length}).`
+        );
     }
     if (!Number.isSafeInteger(state.historicalBrokenBuyCount) || state.historicalBrokenBuyCount < 0 ||
         !Number.isSafeInteger(state.historicalBrokenSellCount) || state.historicalBrokenSellCount < 0 ||
@@ -1764,6 +1783,16 @@ export function assertV5PHLStateConsistency(state: V5PHLState, config: PHLV4Conf
     }
 }
 
+export function buildV5ZoneLifecycleId(
+    zoneId: string,
+    eventType: V5ZoneLifecycleEvent,
+    confirmationBaseBarIndex: number,
+    retestCount = 0
+): string {
+    const suffix = eventType === 'RETESTED' ? `RETESTED:R${retestCount}` : eventType;
+    return `${zoneId}:${suffix}:${confirmationBaseBarIndex}`;
+}
+
 function buildV5PHLLifecycleEvent(params: {
     readonly zone: V5PHLActiveZone;
     readonly eventType: V5ZoneLifecycleEvent;
@@ -1794,8 +1823,7 @@ function buildV5PHLLifecycleEvent(params: {
         : null;
 
     const confirmationNativeBarIndex = Math.max(zone.createdNativeBarIndex, completedNativeCount - 1);
-    const suffix = eventType === 'RETESTED' ? `RETESTED:R${retestCount}` : eventType;
-    const lifecycleId = `${zone.zoneId}:${suffix}:${barIndex}`;
+    const lifecycleId = buildV5ZoneLifecycleId(zone.zoneId, eventType, barIndex, retestCount);
 
     const record: V5PHLLifecycleEvent = Object.freeze({
         lifecycleId,
@@ -1867,6 +1895,98 @@ function computeV5BarReactionScore(candle: ML1Candle, direction: V5Direction, z:
     return { confirmed: true, score: Math.min(1, Math.max(0, 0.5 * bodyRatio + 0.5 * wickRatio)) };
 }
 
+export function buildV5PHLLegContext(
+    prevActiveLegId: string | null,
+    nextActiveZones: readonly V5PHLActiveZone[],
+    lifecycleEvents: readonly V5PHLLifecycleEvent[],
+    effectiveDiscontinuity = false
+): V5PHLLegContext {
+    if (nextActiveZones.length > 1) {
+        throw new Error(`V5 PHL LegContext Error: expected <= 1 active zone, got ${nextActiveZones.length}.`);
+    }
+    const nextActiveLegId = nextActiveZones.length === 1 ? nextActiveZones[0].zoneId : null;
+
+    const createdEvents = lifecycleEvents.filter(e => e.eventType === 'CREATED');
+    const brokenEvents = lifecycleEvents.filter(e => e.eventType === 'BROKEN');
+    const supersededEvents = lifecycleEvents.filter(e => e.eventType === 'SUPERSEDED');
+    const retestedEvents = lifecycleEvents.filter(e => e.eventType === 'RETESTED');
+    const gapResetEvents = lifecycleEvents.filter(e => e.eventType === 'GAP_RESET');
+    if (createdEvents.length > 1 || brokenEvents.length > 1 || supersededEvents.length > 1 ||
+        retestedEvents.length > 1 || gapResetEvents.length > 1) {
+        throw new Error('V5 PHL LegContext Error: expected <= 1 event per lifecycle type in single-zone-per-TF step.');
+    }
+    if (gapResetEvents.length === 1 && gapResetEvents[0].zoneId !== prevActiveLegId) {
+        throw new Error('V5 PHL LegContext Error: GAP_RESET event must belong to the previous active leg.');
+    }
+
+    const hasGapReset = effectiveDiscontinuity || gapResetEvents.length === 1;
+    const hasCreated = createdEvents.length === 1;
+    const hasBroken = brokenEvents.length === 1;
+    const hasSuperseded = supersededEvents.length === 1;
+    const hasRetested = retestedEvents.length === 1;
+
+    if (hasGapReset && (hasCreated || hasBroken || hasSuperseded || hasRetested)) {
+        throw new Error('V5 PHL LegContext Error: GAP_RESET cannot coexist with CREATED, BROKEN, SUPERSEDED, or RETESTED.');
+    }
+    if (hasBroken && hasSuperseded) {
+        throw new Error('V5 PHL LegContext Error: BROKEN and SUPERSEDED cannot coexist in single-active-zone step.');
+    }
+    if (hasRetested && (hasCreated || hasBroken || hasSuperseded)) {
+        throw new Error('V5 PHL LegContext Error: RETESTED cannot coexist with CREATED, BROKEN, or SUPERSEDED.');
+    }
+    if (hasCreated && prevActiveLegId !== null && !hasBroken && !hasSuperseded) {
+        throw new Error('V5 PHL LegContext Error: replacement CREATED while prior leg active requires BROKEN or SUPERSEDED.');
+    }
+    if (hasCreated && prevActiveLegId === null && (hasBroken || hasSuperseded)) {
+        throw new Error('V5 PHL LegContext Error: BROKEN/SUPERSEDED cannot occur with null previous active leg.');
+    }
+
+    if (!hasGapReset) {
+        if (hasBroken && brokenEvents[0].zoneId !== prevActiveLegId) {
+            throw new Error('V5 PHL LegContext Error: BROKEN event must terminate the previous active leg.');
+        }
+        if (hasSuperseded && supersededEvents[0].zoneId !== prevActiveLegId) {
+            throw new Error('V5 PHL LegContext Error: SUPERSEDED event must terminate the previous active leg.');
+        }
+        if (hasRetested && retestedEvents[0].zoneId !== prevActiveLegId) {
+            throw new Error('V5 PHL LegContext Error: RETESTED event must belong to the active leg.');
+        }
+    }
+
+    let boundaryEventType: V5PHLLegContext['boundaryEventType'] = null;
+    if (hasGapReset) {
+        if (nextActiveLegId !== null) {
+            throw new Error('V5 PHL LegContext Error: GAP_RESET must leave currentPhlLegId null.');
+        }
+        boundaryEventType = 'GAP_RESET';
+    } else if (hasCreated) {
+        if (nextActiveZones.length !== 1 || nextActiveLegId !== createdEvents[0].zoneId) {
+            throw new Error(`V5 PHL LegContext Error: CREATED zoneId '${createdEvents[0].zoneId}' !== active '${String(nextActiveLegId)}'.`);
+        }
+        boundaryEventType = 'CREATED';
+    } else if (hasBroken) {
+        if (nextActiveLegId !== null) {
+            throw new Error('V5 PHL LegContext Error: BROKEN without replacement must leave currentPhlLegId null.');
+        }
+        boundaryEventType = 'BROKEN';
+    } else if (hasSuperseded) {
+        // Note: stepPHLV5 only emits SUPERSEDED paired with CREATED; standalone SUPERSEDED is prohibited in normal stepping
+        if (nextActiveLegId !== null) {
+            throw new Error('V5 PHL LegContext Error: SUPERSEDED without replacement must leave currentPhlLegId null.');
+        }
+        boundaryEventType = 'SUPERSEDED';
+    } else if (nextActiveLegId !== prevActiveLegId) {
+        throw new Error(`V5 PHL LegContext Error: active leg changed (${String(prevActiveLegId)} -> ${String(nextActiveLegId)}) without boundary event.`);
+    }
+
+    return Object.freeze({
+        currentPhlLegId: nextActiveLegId,
+        previousPhlLegId: prevActiveLegId,
+        phlLegBoundaryTriggered: boundaryEventType !== null,
+        boundaryEventType
+    });
+}
+
 export function stepPHLV5(
     candle: ML1Candle,
     barIndex: number,
@@ -1878,8 +1998,10 @@ export function stepPHLV5(
     readonly nextState: V5PHLState;
     readonly lifecycleEvents: readonly V5PHLLifecycleEvent[];
     readonly retestCandidates: readonly V5PhlRetestCandidateRecord[];
+    readonly legContext: V5PHLLegContext;
 } {
     assertV5PHLStateConsistency(state, config);
+    const prevActiveLegId = state.activeZones[0]?.zoneId ?? null;
     const prevPhl = state.phlV4State;
     const { effectiveDiscontinuity } = classifyV5PHLDiscontinuity(candle, prevPhl, config, isDiscontinuity);
 
@@ -1938,7 +2060,8 @@ export function stepPHLV5(
         return {
             nextState: resetState,
             lifecycleEvents: Object.freeze(lifecycleEvents),
-            retestCandidates: Object.freeze([])
+            retestCandidates: Object.freeze([]),
+            legContext: buildV5PHLLegContext(prevActiveLegId, resetState.activeZones, lifecycleEvents, true)
         };
     }
 
@@ -2164,7 +2287,8 @@ export function stepPHLV5(
     return {
         nextState,
         lifecycleEvents: Object.freeze(lifecycleEvents),
-        retestCandidates: Object.freeze(retestCandidates)
+        retestCandidates: Object.freeze(retestCandidates),
+        legContext: buildV5PHLLegContext(prevActiveLegId, nextActiveZones, lifecycleEvents)
     };
 }
 
@@ -2179,6 +2303,7 @@ export function stepPHLV5Multi(
     readonly nextState: V5PHLMultiState;
     readonly lifecycleEvents: readonly V5PHLLifecycleEvent[];
     readonly retestCandidates: readonly V5PhlRetestCandidateRecord[];
+    readonly legContexts: V5PHLMultiLegContext;
 } {
     if (!state || typeof state !== 'object') {
         throw new Error('V5 PHL Multi Error: state must be an object.');
@@ -2216,13 +2341,29 @@ export function stepPHLV5Multi(
         validatePHLV4InputBoundary(candle, barIndex, tfState.phlV4State, cfg, isDiscontinuity, atr14_1m);
     }
 
+    const makeIdleCtx = (tf: V5ZoneTimeframe): V5PHLLegContext => {
+        const cur = state[tf].activeZones[0]?.zoneId ?? null;
+        return Object.freeze({
+            currentPhlLegId: cur,
+            previousPhlLegId: cur,
+            phlLegBoundaryTriggered: false,
+            boundaryEventType: null
+        });
+    };
+
     const mutableState: Record<V5ZoneTimeframe, V5PHLState> = { ...state };
+    const mutableLegContexts: Record<V5ZoneTimeframe, V5PHLLegContext> = {
+        '1m': makeIdleCtx('1m'),
+        '3m': makeIdleCtx('3m'),
+        '5m': makeIdleCtx('5m')
+    };
     const allLifecycle: V5PHLLifecycleEvent[] = [];
     const allCandidates: V5PhlRetestCandidateRecord[] = [];
 
     for (const cfg of configs) {
         const res = stepPHLV5(candle, barIndex, mutableState[cfg.phlTimeframe], cfg, isDiscontinuity, atr14_1m);
         mutableState[cfg.phlTimeframe] = res.nextState;
+        mutableLegContexts[cfg.phlTimeframe] = res.legContext;
         allLifecycle.push(...res.lifecycleEvents);
         allCandidates.push(...res.retestCandidates);
     }
@@ -2242,7 +2383,8 @@ export function stepPHLV5Multi(
     return {
         nextState: Object.freeze(mutableState),
         lifecycleEvents: Object.freeze(allLifecycle),
-        retestCandidates: Object.freeze(allCandidates)
+        retestCandidates: Object.freeze(allCandidates),
+        legContexts: Object.freeze(mutableLegContexts)
     };
 }
 

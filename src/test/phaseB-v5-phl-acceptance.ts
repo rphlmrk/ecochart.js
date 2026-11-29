@@ -1,5 +1,7 @@
 import type { ML1Candle } from '../indicators/mlr1/ML1FeatureTypes';
 import {
+    buildV5PHLLegContext,
+    buildV5ZoneLifecycleId,
     createDefaultV5PHLMultiConfigs,
     createInitialV5PHLMultiState,
     createInitialV5PHLState,
@@ -8,6 +10,7 @@ import {
     stepPHLV5Multi
 } from '../indicators/mlr1/teachers/ProtectedHighsLowsTeacher';
 import { buildCompletedNativeIndexTimeline } from '../indicators/mlr1/pipeline/V5LifecycleArtifact';
+import { buildV5ZoneId, validateV5ZoneLifecycleRecord } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
 
 function assert(condition: boolean, msg: string): asserts condition {
     if (!condition) throw new Error(`[PhaseBV5PhlFailed] ${msg}`);
@@ -385,6 +388,308 @@ export function runPhaseBV5PhlAcceptanceTests(): boolean {
             JSON.stringify(restCand) === JSON.stringify(tailCand) &&
             JSON.stringify(stRest) === JSON.stringify(stFull),
             'PHL V5 checkpoint parity mismatch');
+    });
+
+    runTest('5. Step 1 V5PHLLegContext: CREATED, RETESTED, BROKEN/SUPERSEDED-only, GAP_RESET (1m/3m/5m), isolation & determinism', () => {
+        // 5a. Deterministic BROKEN WITHOUT replacement (bar 5 CREATED, bar 6 BROKEN only)
+        const cfg1Pull = createDefaultV5PHLMultiConfigs('SOLUSDT', '1m', dt, ['1m'], {
+            pivotStrength: 1,
+            useValidPullbacks: true
+        })[0];
+        const noReplSeq: Array<[number, number, number, number]> = [
+            [100, 101, 99, 100.5],     // 0
+            [100.5, 105, 100, 104],    // 1: PH=105
+            [104, 104.5, 102, 102.5],  // 2: confirms PH=105 (pbFromHigh=102, trackHigh=null)
+            [102.5, 103, 98, 99],      // 3: PL=98, validates pbFromHigh
+            [99, 101, 98.5, 100.5],    // 4: confirms PL=98 -> trackLow=98, trackHigh still null
+            [100.5, 106.5, 100, 106],  // 5: PHL_MSS_BULL -> CREATED Z1 [98, 105]
+            [106, 106.6, 96.5, 97.0]   // 6: close < 98 -> BROKEN Z1 with NO replacement CREATED
+        ];
+        let stNoRepl = createInitialV5PHLState();
+        let z1Id = '';
+        let bar5EvId = '';
+        for (let i = 0; i < noReplSeq.length; i++) {
+            const [o, h, l, c] = noReplSeq[i];
+            const res = stepPHLV5({ time: t0 + i * dt, open: o, high: h, low: l, close: c, volume: 100, isSynthetic: false }, i, stNoRepl, cfg1Pull, false, 1.5);
+            stNoRepl = res.nextState;
+            if (i < 5) {
+                assert(res.lifecycleEvents.length === 0 &&
+                    res.legContext.currentPhlLegId === null && res.legContext.previousPhlLegId === null &&
+                    !res.legContext.phlLegBoundaryTriggered && res.legContext.boundaryEventType === null,
+                    `Bar ${i} idle legContext mismatch`);
+            } else if (i === 5) {
+                assert(res.lifecycleEvents.length === 1 && res.lifecycleEvents[0].eventType === 'CREATED', 'Bar 5 must emit CREATED only');
+                bar5EvId = res.lifecycleEvents[0].zoneId;
+                assert(res.legContext.currentPhlLegId === bar5EvId && res.legContext.previousPhlLegId === null &&
+                    res.legContext.phlLegBoundaryTriggered && res.legContext.boundaryEventType === 'CREATED',
+                    'Bar 5 CREATED legContext mismatch');
+                z1Id = bar5EvId;
+            } else if (i === 6) {
+                assert(res.lifecycleEvents.length === 1 && res.lifecycleEvents[0].eventType === 'BROKEN' &&
+                    res.lifecycleEvents[0].zoneId === z1Id, 'Bar 6 must emit BROKEN only for z1Id');
+                assert(res.legContext.currentPhlLegId === null && res.legContext.previousPhlLegId === z1Id &&
+                    res.legContext.phlLegBoundaryTriggered && res.legContext.boundaryEventType === 'BROKEN',
+                    'Bar 6 BROKEN-without-replacement must yield currentPhlLegId=null and previousPhlLegId=z1Id');
+            }
+        }
+
+        // Helper unit tests using strict typed V5PHLLifecycleEvent (stepPHLV5 emits SUPERSEDED only paired with CREATED by design)
+        type PHLLifecycleEv = ReturnType<typeof stepPHLV5>['lifecycleEvents'][number];
+        let bar5CreatedEvent: PHLLifecycleEv | null = null;
+        let bar5ActiveZone: ReturnType<typeof stepPHLV5>['nextState']['activeZones'][number] | null = null;
+        {
+            let tmpSt = createInitialV5PHLState();
+            for (let i = 0; i <= 5; i++) {
+                const [o, h, l, c] = noReplSeq[i];
+                const r = stepPHLV5({ time: t0 + i * dt, open: o, high: h, low: l, close: c, volume: 100, isSynthetic: false }, i, tmpSt, cfg1Pull, false, 1.5);
+                tmpSt = r.nextState;
+                if (i === 5) {
+                    bar5CreatedEvent = r.lifecycleEvents[0] ?? null;
+                    bar5ActiveZone = tmpSt.activeZones[0] ?? null;
+                }
+            }
+        }
+        if (bar5CreatedEvent === null || bar5ActiveZone === null) {
+            throw new Error('Expected typed CREATED event and active zone for z1Id.');
+        }
+        assert(
+            bar5CreatedEvent.eventType === 'CREATED' &&
+            bar5CreatedEvent.zoneId === z1Id &&
+            bar5ActiveZone.zoneId === z1Id,
+            'Expected typed CREATED event and active zone for z1Id.'
+        );
+
+        const z2Ts = bar5CreatedEvent.confirmationTimestamp + dt;
+        const z2Id = buildV5ZoneId({
+            symbol: 'SOLUSDT',
+            source: 'PHL',
+            timeframe: '1m',
+            side: 'PHL_BUY_ZONE',
+            createdSourceTimestamp: bar5CreatedEvent.createdSourceTimestamp,
+            createdConfirmationTimestamp: z2Ts
+        });
+        const z2ActiveZone = {
+            ...bar5ActiveZone,
+            zoneId: z2Id,
+            createdBaseBarIndex: 6,
+            createdConfirmationTimestamp: z2Ts,
+            createdNativeBarIndex: 6
+        };
+        const z2CreatedEvent: PHLLifecycleEv = {
+            ...bar5CreatedEvent,
+            zoneId: z2Id,
+            lifecycleId: buildV5ZoneLifecycleId(z2Id, 'CREATED', 6),
+            confirmationBaseBarIndex: 6,
+            createdBaseBarIndex: 6,
+            confirmationNativeBarIndex: 6,
+            createdNativeBarIndex: 6,
+            confirmationTimestamp: z2Ts,
+            createdConfirmationTimestamp: z2Ts
+        };
+        validateV5ZoneLifecycleRecord(z2CreatedEvent);
+
+        const supOnlyRecord: PHLLifecycleEv = {
+            ...bar5CreatedEvent,
+            lifecycleId: buildV5ZoneLifecycleId(z1Id, 'SUPERSEDED', 6),
+            eventType: 'SUPERSEDED',
+            zoneActivity: 'SUPERSEDED',
+            eventDirection: null,
+            supersededByZoneId: z2Id
+        };
+        validateV5ZoneLifecycleRecord(supOnlyRecord);
+        const supOnlyCtx = buildV5PHLLegContext(z1Id, [], [supOnlyRecord], false);
+        assert(supOnlyCtx.currentPhlLegId === null && supOnlyCtx.previousPhlLegId === z1Id &&
+            supOnlyCtx.phlLegBoundaryTriggered && supOnlyCtx.boundaryEventType === 'SUPERSEDED',
+            'Helper unit test: SUPERSEDED-only must produce null current leg');
+
+        const brokenRecord: PHLLifecycleEv = {
+            ...bar5CreatedEvent,
+            lifecycleId: buildV5ZoneLifecycleId(z1Id, 'BROKEN', 6),
+            eventType: 'BROKEN',
+            zoneActivity: 'BROKEN',
+            eventDirection: 'bear'
+        };
+        const gapRecord: PHLLifecycleEv = {
+            ...bar5CreatedEvent,
+            lifecycleId: buildV5ZoneLifecycleId(z1Id, 'GAP_RESET', 6),
+            eventType: 'GAP_RESET',
+            zoneActivity: 'GAP_RESET',
+            eventDirection: null
+        };
+        const retestRecord: PHLLifecycleEv = {
+            ...bar5CreatedEvent,
+            lifecycleId: buildV5ZoneLifecycleId(z1Id, 'RETESTED', 6, 1),
+            eventType: 'RETESTED',
+            zoneActivity: 'ACTIVE',
+            retestCount: 1,
+            retestEpisodeId: `${z1Id}:EP1:${bar5CreatedEvent.confirmationTimestamp}`
+        };
+        validateV5ZoneLifecycleRecord(brokenRecord);
+        validateV5ZoneLifecycleRecord(gapRecord);
+        validateV5ZoneLifecycleRecord(retestRecord);
+
+        // Positive replacement tests: Z1 -> Z2 with BROKEN+CREATED and SUPERSEDED+CREATED
+        const posBrokenRepl = buildV5PHLLegContext(z1Id, [z2ActiveZone], [brokenRecord, z2CreatedEvent], false);
+        assert(posBrokenRepl.currentPhlLegId === z2Id && posBrokenRepl.previousPhlLegId === z1Id &&
+            posBrokenRepl.phlLegBoundaryTriggered && posBrokenRepl.boundaryEventType === 'CREATED',
+            'Positive Z1->Z2 BROKEN+CREATED replacement failed');
+
+        const posSupRepl = buildV5PHLLegContext(z1Id, [z2ActiveZone], [supOnlyRecord, z2CreatedEvent], false);
+        assert(posSupRepl.currentPhlLegId === z2Id && posSupRepl.previousPhlLegId === z1Id &&
+            posSupRepl.phlLegBoundaryTriggered && posSupRepl.boundaryEventType === 'CREATED',
+            'Positive Z1->Z2 SUPERSEDED+CREATED replacement failed');
+
+        // Helper negative rejection checks
+        const expectHelperReject = (fn: () => unknown, label: string) => {
+            let threw = false;
+            try { fn(); } catch { threw = true; }
+            assert(threw, `${label}: buildV5PHLLegContext must reject`);
+        };
+        expectHelperReject(() => buildV5PHLLegContext(z1Id, [], [], false), 'unannounced active leg disappearance');
+        expectHelperReject(() => buildV5PHLLegContext(z1Id, [], [{ ...brokenRecord, zoneId: 'WRONG_ZONE_ID' }], false), 'BROKEN mismatching prev leg');
+        expectHelperReject(() => buildV5PHLLegContext(z1Id, [], [{ ...supOnlyRecord, zoneId: 'WRONG_ZONE_ID' }], false), 'SUPERSEDED mismatching prev leg');
+        expectHelperReject(() => buildV5PHLLegContext(z1Id, [], [{ ...gapRecord, zoneId: 'WRONG_ZONE_ID' }], true), 'GAP_RESET mismatching prev leg');
+        expectHelperReject(() => buildV5PHLLegContext(z1Id, [], [gapRecord, gapRecord], true), 'duplicate GAP_RESET events');
+        expectHelperReject(() => buildV5PHLLegContext(z1Id, [], [gapRecord, bar5CreatedEvent], true), 'GAP_RESET + CREATED coexistence');
+        expectHelperReject(() => buildV5PHLLegContext(z1Id, [], [brokenRecord, supOnlyRecord], false), 'BROKEN + SUPERSEDED coexistence');
+        expectHelperReject(() => buildV5PHLLegContext(z1Id, [z2ActiveZone], [z2CreatedEvent], false), 'distinct replacement Z2 CREATED without BROKEN/SUPERSEDED');
+        expectHelperReject(() => buildV5PHLLegContext(z1Id, [bar5ActiveZone], [retestRecord, bar5CreatedEvent], false), 'RETESTED + CREATED coexistence');
+
+        let multiZoneThrew = false;
+        try {
+            buildV5PHLLegContext(z1Id, [bar5ActiveZone, { ...bar5ActiveZone, zoneId: 'B' }], [], false);
+        } catch {
+            multiZoneThrew = true;
+        }
+        assert(multiZoneThrew, 'buildV5PHLLegContext must reject > 1 active zone');
+
+        // 5b. Multi-TF wave verifying CREATED, RETESTED, BROKEN+CREATED, SUPERSEDED+CREATED, cross-TF legContext isolation, 1m/3m/5m GAP_RESET & determinism
+        const multiCfgs = createDefaultV5PHLMultiConfigs('SOLUSDT', '1m', dt);
+        const runPass = () => {
+            let st = createInitialV5PHLMultiState();
+            const trace: Array<{ bar: number; tf: string; ctx: ReturnType<typeof stepPHLV5>['legContext']; life: PHLLifecycleEv[] }> = [];
+            let sawCreated = false;
+            let sawRetestNonBoundary = false;
+            let sawBrokenWithRepl = false;
+            let sawSupersededWithRepl = false;
+            let sawCrossTfIsolation = false;
+            let gapSeedState: typeof st | null = null;
+            let gapSeedBar = -1;
+
+            for (let i = 0; i < wave.length; i++) {
+                const prevIds = {
+                    '1m': st['1m'].activeZones[0]?.zoneId ?? null,
+                    '3m': st['3m'].activeZones[0]?.zoneId ?? null,
+                    '5m': st['5m'].activeZones[0]?.zoneId ?? null
+                };
+                const res = stepPHLV5Multi(wave[i], i, st, multiCfgs, false, 1.5);
+                st = res.nextState;
+
+                if (gapSeedState === null && i >= 200 &&
+                    st['1m'].activeZones[0] && st['3m'].activeZones[0] && st['5m'].activeZones[0]) {
+                    gapSeedState = st;
+                    gapSeedBar = i;
+                }
+
+                for (const tf of ['1m', '3m', '5m'] as const) {
+                    const lc = res.legContexts[tf];
+                    const tfEvents = res.lifecycleEvents.filter(e => e.zoneTimeframe === tf);
+                    trace.push({ bar: i, tf, ctx: lc, life: tfEvents });
+
+                    const createdEv = tfEvents.find(e => e.eventType === 'CREATED');
+                    const brokenEv = tfEvents.find(e => e.eventType === 'BROKEN');
+                    const supEv = tfEvents.find(e => e.eventType === 'SUPERSEDED');
+
+                    if (createdEv && !brokenEv && !supEv) {
+                        assert(lc.currentPhlLegId === createdEv.zoneId && lc.previousPhlLegId === prevIds[tf] &&
+                            lc.phlLegBoundaryTriggered && lc.boundaryEventType === 'CREATED',
+                            `${tf} CREATED legContext mismatch`);
+                        sawCreated = true;
+                    }
+                    if (tfEvents.some(e => e.eventType === 'RETESTED') && !lc.phlLegBoundaryTriggered) {
+                        assert(lc.currentPhlLegId !== null && lc.currentPhlLegId === lc.previousPhlLegId && lc.boundaryEventType === null,
+                            `${tf} RETESTED must not trigger a leg boundary`);
+                        sawRetestNonBoundary = true;
+                    }
+                    if (brokenEv && createdEv) {
+                        assert(lc.phlLegBoundaryTriggered && lc.boundaryEventType === 'CREATED' &&
+                            lc.previousPhlLegId === brokenEv.zoneId && lc.currentPhlLegId === createdEv.zoneId &&
+                            lc.previousPhlLegId !== lc.currentPhlLegId,
+                            `${tf} BROKEN+CREATED same-bar legContext mismatch`);
+                        sawBrokenWithRepl = true;
+                    }
+                    if (supEv && createdEv) {
+                        assert(lc.phlLegBoundaryTriggered && lc.boundaryEventType === 'CREATED' &&
+                            lc.previousPhlLegId === supEv.zoneId && lc.currentPhlLegId === createdEv.zoneId &&
+                            lc.previousPhlLegId !== lc.currentPhlLegId,
+                            `${tf} SUPERSEDED+CREATED legContext mismatch`);
+                        sawSupersededWithRepl = true;
+                    }
+                    if (brokenEv && !createdEv) {
+                        assert(lc.phlLegBoundaryTriggered && lc.boundaryEventType === 'BROKEN' &&
+                            lc.previousPhlLegId === brokenEv.zoneId && lc.currentPhlLegId === null,
+                            `${tf} BROKEN-only legContext mismatch`);
+                    }
+                }
+
+                // Cross-TF legContext isolation: 1m boundary must not alter silent 3m or 5m legContexts
+                if (res.legContexts['1m'].phlLegBoundaryTriggered &&
+                    res.lifecycleEvents.filter(e => e.zoneTimeframe === '3m').length === 0 &&
+                    res.lifecycleEvents.filter(e => e.zoneTimeframe === '5m').length === 0) {
+                    assert(!res.legContexts['3m'].phlLegBoundaryTriggered && res.legContexts['3m'].currentPhlLegId === prevIds['3m'] &&
+                        !res.legContexts['5m'].phlLegBoundaryTriggered && res.legContexts['5m'].currentPhlLegId === prevIds['5m'],
+                        '1m transition altered 3m or 5m legContext');
+                    sawCrossTfIsolation = true;
+                }
+            }
+            assert(sawCreated && sawRetestNonBoundary && sawBrokenWithRepl && sawSupersededWithRepl && sawCrossTfIsolation,
+                'Expected CREATED, RETESTED, BROKEN+CREATED, SUPERSEDED+CREATED & cross-TF isolation coverage');
+            assert(gapSeedState !== null, 'Expected bar where 1m, 3m and 5m all hold active PHL zones');
+            const z1m = gapSeedState['1m'].activeZones[0]!;
+            const z3m = gapSeedState['3m'].activeZones[0]!;
+            const z5m = gapSeedState['5m'].activeZones[0]!;
+            assert(z1m.zoneTimeframe === '1m' && z3m.zoneTimeframe === '3m' && z5m.zoneTimeframe === '5m' &&
+                new Set([z1m.zoneId, z3m.zoneId, z5m.zoneId]).size === 3,
+                '3-TF gap seed must contain 3 distinct active zones across 1m, 3m, and 5m');
+            console.log(`    ↳ 3-TF gap seed verified @ bar ${gapSeedBar}: 1m=${z1m.zoneId}, 3m=${z3m.zoneId}, 5m=${z5m.zoneId}`);
+
+            // GAP_RESET check across ALL 3 timeframes (with active legs AND with no active legs)
+            const prevGapIds = {
+                '1m': gapSeedState['1m'].activeZones[0]!.zoneId,
+                '3m': gapSeedState['3m'].activeZones[0]!.zoneId,
+                '5m': gapSeedState['5m'].activeZones[0]!.zoneId
+            };
+            const gapCandle = { ...wave[gapSeedBar + 1], time: wave[gapSeedBar + 1].time };
+            const gapRes = stepPHLV5Multi(gapCandle, gapSeedBar + 1, gapSeedState, multiCfgs, true, 1.5);
+            for (const tf of ['1m', '3m', '5m'] as const) {
+                const gc = gapRes.legContexts[tf];
+                assert(gc.previousPhlLegId === prevGapIds[tf] && gc.currentPhlLegId === null &&
+                    gc.phlLegBoundaryTriggered && gc.boundaryEventType === 'GAP_RESET',
+                    `${tf} GAP_RESET with active leg mismatch`);
+            }
+
+            // Second gap with NO prior active leg -> phlLegBoundaryTriggered MUST still be true (GAP_RESET)
+            const secondGap = stepPHLV5Multi(
+                { ...gapCandle, time: gapCandle.time + dt },
+                gapSeedBar + 2,
+                gapRes.nextState,
+                multiCfgs,
+                true,
+                1.5
+            );
+            for (const tf of ['1m', '3m', '5m'] as const) {
+                const sg = secondGap.legContexts[tf];
+                assert(sg.previousPhlLegId === null && sg.currentPhlLegId === null &&
+                    sg.phlLegBoundaryTriggered && sg.boundaryEventType === 'GAP_RESET',
+                    `${tf} GAP_RESET without active leg must still set phlLegBoundaryTriggered=true`);
+            }
+
+            return trace;
+        };
+
+        const run1 = runPass();
+        const run2 = runPass();
+        assert(JSON.stringify(run1) === JSON.stringify(run2), 'V5PHLLegContext and lifecycle must be 100% deterministic');
     });
 
     console.log(`\nPhase B (V5 PHL Entry Zones) Acceptance: ${passed} passed, ${failed} failed.\n`);
