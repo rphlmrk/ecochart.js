@@ -4,6 +4,12 @@ import type { ChartRenderer } from '../../renderer/ChartRenderer';
 import { TimeframeResampler } from '../../data/TimeframeResampler';
 import { stepStrictCBCWithReset } from '../mlr1/teachers/StrategyEventTypes';
 import {
+    createDefaultV5DTFXStrictCBCMultiConfigs,
+    createInitialV5DTFXStrictCBCState,
+    stepDTFXStrictCBCV5
+} from '../mlr1/teachers/DTFXStrictCBCTeacher';
+import type { V5ZoneTimeframe } from '../mlr1/pipeline/V5OutcomeContracts';
+import {
     type StrictCBCCandle,
     type StrictCBCState,
     type StrictZigZagPivot
@@ -25,11 +31,15 @@ export interface DTFXStrictCBCZone {
     direction: 1 | -1; // 1 = Bullish, -1 = Bearish
     leftBar: number;
     rightBar: number;
+    createdBar?: number;
     top: number;
     bottom: number;
     fibStartBar: number;
     fibEndBar: number;
     fibs: DTFXStrictCBCFibLine[];
+    isBroken?: boolean;
+    brokenBar?: number;
+    retestBars?: number[];
 }
 
 interface PivotBound {
@@ -63,6 +73,22 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
 
     private lastCalculatedLength = -1;
     private lastStateHash = '';
+    private gpuZoneData = new Float32Array(0);
+    private gpuZoneCount = 0;
+    private gpuZoneKey = '';
+
+    // Incremental closed-bar V5 cache (keyed by immutable closed-bar timestamps/close, not ds.revision)
+    private v5CacheKey = '';
+    private v5ClosedCount = 0;
+    private v5ClosedLastTs = -1;
+    private v5ClosedLastClose = -1;
+    private v5ClosedState = createInitialV5DTFXStrictCBCState();
+    private v5ClosedIdx = 0;
+    private v5ClosedPrevTime = -1;
+    private v5ClosedNextId = 1;
+    private v5ClosedActiveIds = new Map<string, DTFXStrictCBCZone>();
+    private v5ClosedZones: DTFXStrictCBCZone[] = [];
+    private v5ClosedBarMap = new Map<number, number>();
 
     // Per-bar telemetry buffers for crosshair inspection
     public pivotTypes: Int8Array = new Int8Array(20000);  // 1 = High, -1 = Low, 0 = None
@@ -101,6 +127,9 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 options: ['Bullish Only', 'Bearish Only', 'Both']
             },
             { id: 'noOverlap', name: 'Clean-Up Level Overlap', type: 'boolean', value: true },
+            { id: 'v5ExtendUntilBroken', name: 'V5: Extend Active Zones Until Broken', type: 'boolean', value: true },
+            { id: 'v5ShowBreakMarkers', name: 'V5: Show Zone Break Markers', type: 'boolean', value: true },
+            { id: 'v5ShowRetestDots', name: 'V5: Show Zone Retest Dots', type: 'boolean', value: false },
             { id: 'bullZoneColor', name: 'Bullish Zone Color', type: 'color', value: '#089981' },
             { id: 'bearZoneColor', name: 'Bearish Zone Color', type: 'color', value: '#F23645' },
             { id: 'zoneAlpha', name: 'Zone Fill Opacity', type: 'number', value: 0.2, min: 0.05, max: 1.0, step: 0.05 },
@@ -166,6 +195,13 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         this.lastStateHash = '';
         this.cachedPivots = [];
         this.cachedZones = [];
+        this.v5CacheKey = '';
+        this.v5ClosedCount = 0;
+        this.v5ClosedLastClose = -1;
+        this.v5ClosedZones = [];
+        this.v5ClosedActiveIds.clear();
+        this.v5ClosedBarMap.clear();
+        this.gpuZoneKey = '';
         const tf = this.getParam<string>('timeframe', 'Current');
         this.name = tf === 'Current' ? 'DTFX Algo Zones (StrictCBC)' : `DTFX Algo Zones (StrictCBC) [${tf}]`;
     }
@@ -190,6 +226,13 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         this.cachedZones = [];
         this.lastCalculatedLength = -1;
         this.lastStateHash = '';
+        this.v5CacheKey = '';
+        this.v5ClosedCount = 0;
+        this.v5ClosedLastClose = -1;
+        this.v5ClosedZones = [];
+        this.v5ClosedActiveIds.clear();
+        this.v5ClosedBarMap.clear();
+        this.gpuZoneKey = '';
         this.pivotTypes.fill(0);
         this.pivotPrices.fill(0);
         this.trends.fill(0);
@@ -234,14 +277,15 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         zones: DTFXStrictCBCZone[],
         noOverlap: boolean,
         dispAll: boolean,
-        zoneDispNum: number
+        zoneDispNum: number,
+        v5ExtendUntilBroken: boolean
     ): void {
         if (!dispAll) {
             while (zones.length > zoneDispNum) {
                 zones.shift();
             }
         }
-        if (noOverlap && zones.length > 1) {
+        if (noOverlap && !v5ExtendUntilBroken && zones.length > 1) {
             const lastZone = zones[zones.length - 2];
             const liveZone = zones[zones.length - 1];
             if (lastZone.fibEndBar > liveZone.fibStartBar) {
@@ -250,6 +294,263 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 liveZone.fibStartBar = boundary;
             }
         }
+    }
+
+    private computeV5DtfxZones(
+        ds: DataStore,
+        chartTfMs: number,
+        tfMs: number,
+        zoneFilter: string,
+        fibConfigs: FibSlotConfig[],
+        dispAll: boolean,
+        zoneDispNum: number,
+        fallbackZones: DTFXStrictCBCZone[]
+    ): DTFXStrictCBCZone[] {
+        const len = ds.length;
+        if (len === 0) return [];
+
+        if (chartTfMs === 60_000 && (tfMs === 60_000 || tfMs === 180_000 || tfMs === 300_000)) {
+            const zoneTf: V5ZoneTimeframe = tfMs === 60_000 ? '1m' : tfMs === 180_000 ? '3m' : '5m';
+            const cfg = createDefaultV5DTFXStrictCBCMultiConfigs('CHART', '1m', 60_000, [zoneTf])[0];
+            const fibSig = fibConfigs.map(f => `${f.enabled ? 1 : 0}:${f.level}:${f.style}:${f.bullColor}:${f.bearColor}`).join('|');
+            const cacheKey = `${tfMs}:${zoneFilter}:${fibSig}:${ds.data[0]}`;
+            const closedTarget = len - 1;
+            const closedLastClose = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6 + 4] : -1;
+
+            const cloneZone = (z: DTFXStrictCBCZone): DTFXStrictCBCZone => ({
+                ...z,
+                retestBars: z.retestBars ? [...z.retestBars] : []
+            });
+
+            const stepOneBar = (
+                i: number,
+                st: {
+                    v5State: ReturnType<typeof createInitialV5DTFXStrictCBCState>;
+                    v5Idx: number;
+                    prevTime: number;
+                    nextId: number;
+                    activeById: Map<string, DTFXStrictCBCZone>;
+                    outZones: DTFXStrictCBCZone[];
+                    v5ToChartBar: Map<number, number>;
+                }
+            ) => {
+                const base = i * 6;
+                const t = ds.data[base], o = ds.data[base + 1], h = ds.data[base + 2];
+                const l = ds.data[base + 3], c = ds.data[base + 4], v = ds.data[base + 5];
+                const validOhlcv = Number.isSafeInteger(t) && t > 0 && t % 60_000 === 0 &&
+                    Number.isFinite(o) && o > 0 && Number.isFinite(h) && h > 0 &&
+                    Number.isFinite(l) && l > 0 && Number.isFinite(c) && c > 0 &&
+                    Number.isFinite(v) && v >= 0 && h >= l && h >= Math.max(o, c) && l <= Math.min(o, c);
+
+                if (!validOhlcv || (st.prevTime !== -1 && t <= st.prevTime)) {
+                    for (const az of st.activeById.values()) {
+                        az.rightBar = Math.max(az.leftBar, i - 1);
+                        az.fibEndBar = az.rightBar;
+                    }
+                    st.activeById.clear();
+                    st.v5State = createInitialV5DTFXStrictCBCState();
+                    st.v5Idx = 0;
+                    st.v5ToChartBar.clear();
+                    return;
+                }
+
+                const isDisc = st.prevTime !== -1 && t !== st.prevTime + 60_000;
+                st.prevTime = t;
+                st.v5ToChartBar.set(st.v5Idx, i);
+
+                const res = stepDTFXStrictCBCV5(
+                    { time: t, open: o, high: h, low: l, close: c, volume: v, isSynthetic: false },
+                    st.v5Idx,
+                    st.v5State,
+                    cfg,
+                    isDisc,
+                    null
+                );
+                st.v5State = res.nextState;
+                st.v5Idx++;
+
+                for (const ev of res.lifecycleEvents) {
+                    if (ev.eventType === 'CREATED') {
+                        const dir: 1 | -1 = ev.zoneDirection === 'bull' ? 1 : -1;
+                        if ((zoneFilter === 'Bullish Only' && dir === -1) || (zoneFilter === 'Bearish Only' && dir === 1)) {
+                            continue;
+                        }
+                        const srcChartBar = st.v5ToChartBar.get(ev.createdSourceBarIndex) ?? i;
+                        const z: DTFXStrictCBCZone = {
+                            id: st.nextId++,
+                            direction: dir,
+                            leftBar: srcChartBar,
+                            rightBar: i,
+                            createdBar: i,
+                            top: ev.zoneTop,
+                            bottom: ev.zoneBot,
+                            fibStartBar: srcChartBar,
+                            fibEndBar: i,
+                            fibs: this.computeFibs(ev.zoneTop, ev.zoneBot, dir, fibConfigs),
+                            isBroken: false,
+                            brokenBar: undefined,
+                            retestBars: []
+                        };
+                        st.activeById.set(ev.zoneId, z);
+                        st.outZones.push(z);
+                    } else if (ev.eventType === 'RETESTED') {
+                        st.activeById.get(ev.zoneId)?.retestBars!.push(i);
+                    } else if (ev.eventType === 'BROKEN') {
+                        const z = st.activeById.get(ev.zoneId);
+                        if (z) {
+                            z.isBroken = true;
+                            z.brokenBar = i;
+                            z.rightBar = i;
+                            z.fibEndBar = i;
+                            st.activeById.delete(ev.zoneId);
+                        }
+                    } else if (ev.eventType === 'EVICTED' || ev.eventType === 'GAP_RESET') {
+                        const z = st.activeById.get(ev.zoneId);
+                        if (z) {
+                            z.isBroken = false;
+                            z.rightBar = Math.max(z.leftBar, i - 1);
+                            z.fibEndBar = z.rightBar;
+                            st.activeById.delete(ev.zoneId);
+                        }
+                    }
+                }
+            };
+
+            const closedLastTs = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6] : -1;
+            const canReuseClosed = this.v5CacheKey === cacheKey &&
+                (this.v5ClosedCount === closedTarget || (this.v5ClosedCount === closedTarget - 1 && closedTarget > 0)) &&
+                (this.v5ClosedCount === 0 ||
+                    (ds.data[(this.v5ClosedCount - 1) * 6] === this.v5ClosedLastTs &&
+                     ds.data[(this.v5ClosedCount - 1) * 6 + 4] === this.v5ClosedLastClose));
+
+            let startClosedIdx = 0;
+            if (!canReuseClosed) {
+                this.v5CacheKey = cacheKey;
+                this.v5ClosedCount = 0;
+                this.v5ClosedLastTs = -1;
+                this.v5ClosedLastClose = -1;
+                this.v5ClosedState = createInitialV5DTFXStrictCBCState();
+                this.v5ClosedIdx = 0;
+                this.v5ClosedPrevTime = -1;
+                this.v5ClosedNextId = 1;
+                this.v5ClosedActiveIds.clear();
+                this.v5ClosedZones = [];
+                this.v5ClosedBarMap.clear();
+            } else {
+                startClosedIdx = this.v5ClosedCount;
+            }
+
+            if (startClosedIdx < closedTarget) {
+                const closedCtx = {
+                    v5State: this.v5ClosedState,
+                    v5Idx: this.v5ClosedIdx,
+                    prevTime: this.v5ClosedPrevTime,
+                    nextId: this.v5ClosedNextId,
+                    activeById: this.v5ClosedActiveIds,
+                    outZones: this.v5ClosedZones,
+                    v5ToChartBar: this.v5ClosedBarMap
+                };
+                for (let i = startClosedIdx; i < closedTarget; i++) {
+                    stepOneBar(i, closedCtx);
+                }
+                this.v5ClosedState = closedCtx.v5State;
+                this.v5ClosedIdx = closedCtx.v5Idx;
+                this.v5ClosedPrevTime = closedCtx.prevTime;
+                this.v5ClosedNextId = closedCtx.nextId;
+                this.v5ClosedCount = closedTarget;
+                this.v5ClosedLastTs = closedLastTs;
+                this.v5ClosedLastClose = closedLastClose;
+            }
+
+            // Step ONLY the single live forming candle (len - 1) from a lightweight snapshot of active zones
+            const liveActiveMap = new Map<string, DTFXStrictCBCZone>();
+            const activeOldToClone = new Map<DTFXStrictCBCZone, DTFXStrictCBCZone>();
+            for (const [zid, az] of this.v5ClosedActiveIds.entries()) {
+                const c = cloneZone(az);
+                liveActiveMap.set(zid, c);
+                activeOldToClone.set(az, c);
+            }
+            const finalZones = this.v5ClosedZones.map(z => activeOldToClone.get(z) ?? z);
+            const liveCtx = {
+                v5State: this.v5ClosedState,
+                v5Idx: this.v5ClosedIdx,
+                prevTime: this.v5ClosedPrevTime,
+                nextId: this.v5ClosedNextId,
+                activeById: liveActiveMap,
+                outZones: finalZones,
+                v5ToChartBar: new Map(this.v5ClosedBarMap)
+            };
+            stepOneBar(len - 1, liveCtx);
+
+            for (const az of liveCtx.activeById.values()) {
+                az.isBroken = false;
+                az.rightBar = len - 1;
+                az.fibEndBar = len - 1;
+            }
+
+            if (dispAll) return finalZones;
+            if (zoneDispNum <= 0) return [];
+            return finalZones.slice(-zoneDispNum);
+        }
+
+        // Fallback for Custom HTF or non-1m chart timeframes
+        const zonesByCreationBar = new Map<number, DTFXStrictCBCZone[]>();
+        for (const z of fallbackZones) {
+            z.createdBar = z.rightBar;
+            z.isBroken = false;
+            z.brokenBar = undefined;
+            z.retestBars = [];
+            const list = zonesByCreationBar.get(z.createdBar) ?? [];
+            list.push(z);
+            zonesByCreationBar.set(z.createdBar, list);
+        }
+        interface ActiveItem { z: DTFXStrictCBCZone; wasOutside: boolean; lastRetestBar: number; }
+        let active: ActiveItem[] = [];
+        let prevTime = -1;
+        for (let i = 0; i < len; i++) {
+            const base = i * 6;
+            const tTime = ds.data[base], h = ds.data[base + 2], l = ds.data[base + 3], c = ds.data[base + 4];
+            if (prevTime !== -1 && tTime !== prevTime + chartTfMs) {
+                for (const item of active) {
+                    item.z.rightBar = Math.max(item.z.leftBar, i - 1);
+                    item.z.fibEndBar = item.z.rightBar;
+                }
+                active = [];
+            }
+            prevTime = tTime;
+            const nextActive: ActiveItem[] = [];
+            for (const item of active) {
+                if (item.z.direction === 1 ? c < item.z.bottom : c > item.z.top) {
+                    item.z.isBroken = true;
+                    item.z.brokenBar = i;
+                    item.z.rightBar = i;
+                    item.z.fibEndBar = i;
+                    continue;
+                }
+                const touched = h >= item.z.bottom && l <= item.z.top;
+                const outsideNow = item.z.direction === 1 ? l > item.z.top : h < item.z.bottom;
+                if (touched && item.wasOutside && i > item.lastRetestBar) {
+                    item.z.retestBars!.push(i);
+                    item.wasOutside = false;
+                    item.lastRetestBar = i;
+                } else {
+                    item.wasOutside = item.wasOutside || outsideNow;
+                }
+                nextActive.push(item);
+            }
+            for (const z of (zonesByCreationBar.get(i) ?? [])) {
+                if (z.top > z.bottom) nextActive.push({ z, wasOutside: z.direction === 1 ? c > z.top : c < z.bottom, lastRetestBar: -1 });
+            }
+            active = nextActive;
+        }
+        for (const item of active) {
+            item.z.isBroken = false;
+            item.z.rightBar = len - 1;
+            item.z.fibEndBar = len - 1;
+        }
+        if (dispAll) return fallbackZones;
+        if (zoneDispNum <= 0) return [];
+        return fallbackZones.slice(-zoneDispNum);
     }
 
     private buildZones(ds: DataStore): void {
@@ -270,6 +571,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         const dispAll = this.getParam<boolean>('dispAll', true);
         const zoneFilter = this.getParam<string>('zoneFilter', 'Both');
         const noOverlap = this.getParam<boolean>('noOverlap', true);
+        const v5ExtendUntilBroken = this.getParam<boolean>('v5ExtendUntilBroken', true);
         const fibConfigs = this.getFibConfigs();
         const fibSig = fibConfigs
             .map((f) => `${f.enabled ? 1 : 0}:${f.level}:${f.style}:${f.bullColor}:${f.bearColor}`)
@@ -277,7 +579,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
 
         const baseLast = (len - 1) * 6;
         const dsRevision = (ds as any).revision ?? 0;
-        const stateHash = `${tfMs}:${isHTF}:${len}:${dsRevision}:${ds.data[0]}:${ds.data[baseLast]}:${ds.data[baseLast + 1]}:${ds.data[baseLast + 2]}:${ds.data[baseLast + 3]}:${ds.data[baseLast + 4]}:${zoneDispNum}:${dispAll}:${zoneFilter}:${noOverlap}:${fibSig}`;
+        const stateHash = `${tfMs}:${isHTF}:${len}:${dsRevision}:${ds.data[0]}:${ds.data[baseLast]}:${ds.data[baseLast + 1]}:${ds.data[baseLast + 2]}:${ds.data[baseLast + 3]}:${ds.data[baseLast + 4]}:${zoneDispNum}:${dispAll}:${zoneFilter}:${noOverlap}:${v5ExtendUntilBroken}:${fibSig}`;
 
         if (this.lastStateHash === stateHash && this.lastCalculatedLength === len) {
             return;
@@ -392,7 +694,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                                 fibEndBar: i,
                                 fibs: this.computeFibs(topPrice, botPrice, 1, fibConfigs)
                             });
-                            this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum);
+                            this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum, v5ExtendUntilBroken);
                         }
                     }
 
@@ -415,7 +717,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                                 fibEndBar: i,
                                 fibs: this.computeFibs(topPrice, botPrice, -1, fibConfigs)
                             });
-                            this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum);
+                            this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum, v5ExtendUntilBroken);
                         }
                     }
                 }
@@ -430,7 +732,9 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
             }
 
             this.cachedPivots = pivots;
-            this.cachedZones = zones;
+            this.cachedZones = v5ExtendUntilBroken
+                ? this.computeV5DtfxZones(ds, chartTfMs, tfMs, zoneFilter, fibConfigs, dispAll, zoneDispNum, zones)
+                : zones;
             this.lastCalculatedLength = len;
             this.lastStateHash = stateHash;
             return;
@@ -609,7 +913,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                             fibEndBar: bar.lastChartBar,
                             fibs: this.computeFibs(topPrice, botPrice, 1, fibConfigs)
                         });
-                        this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum);
+                        this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum, v5ExtendUntilBroken);
                     }
                 }
 
@@ -629,7 +933,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                             fibEndBar: bar.lastChartBar,
                             fibs: this.computeFibs(topPrice, botPrice, -1, fibConfigs)
                         });
-                        this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum);
+                        this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum, v5ExtendUntilBroken);
                     }
                 }
             }
@@ -657,7 +961,9 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         }
 
         this.cachedPivots = pivots;
-        this.cachedZones = zones;
+        this.cachedZones = v5ExtendUntilBroken
+            ? this.computeV5DtfxZones(ds, chartTfMs, tfMs, zoneFilter, fibConfigs, dispAll, zoneDispNum, zones)
+            : zones;
         this.lastCalculatedLength = len;
         this.lastStateHash = stateHash;
     }
@@ -706,29 +1012,100 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         const bullClr = parseColorAndAlpha(this.getParam<string>('bullZoneColor', '#089981'), defaultZoneAlpha);
         const bearClr = parseColorAndAlpha(this.getParam<string>('bearZoneColor', '#F23645'), defaultZoneAlpha);
 
-        for (const [targetDir, clr] of [[1, bullClr], [-1, bearClr]] as const) {
-            g.beginPath();
-            let hasBoxes = false;
-            for (let i = 0; i < this.cachedZones.length; i++) {
-                const z = this.cachedZones[i];
-                if (z.direction !== targetDir) continue;
+        const v5Extend = this.getParam<boolean>('v5ExtendUntilBroken', true);
+        const v5ShowBreaks = this.getParam<boolean>('v5ShowBreakMarkers', true);
+        const v5ShowRetests = this.getParam<boolean>('v5ShowRetestDots', false);
+        const useGpu = Boolean((r as any).isInitialized && typeof (r as any).drawGPUZoneBoxes === 'function');
 
-                const x1 = r.getCandleCenterX(z.leftBar);
-                const x2 = r.getCandleCenterX(z.rightBar);
-                if (Math.max(x1, x2) < minX || Math.min(x1, x2) > maxX) continue;
-
-                const yTop = r.priceToY(z.top);
-                const yBot = r.priceToY(z.bottom);
-                const rx = Math.min(x1, x2);
-                const rw = Math.max(1, Math.abs(x2 - x1));
-                const ry = Math.min(yTop, yBot);
-                const rh = Math.max(1, Math.abs(yBot - yTop));
-
-                g.rect(rx, ry, rw, rh);
-                hasBoxes = true;
+        if (useGpu && this.cachedZones.length > 0) {
+            const bR = ((bullClr.color >> 16) & 0xff) / 255, bG = ((bullClr.color >> 8) & 0xff) / 255, bB = (bullClr.color & 0xff) / 255;
+            const rR = ((bearClr.color >> 16) & 0xff) / 255, rG = ((bearClr.color >> 8) & 0xff) / 255, rB = (bearClr.color & 0xff) / 255;
+            const gpuKey = `${this.lastStateHash}:${bullClr.color}:${bearClr.color}:${defaultZoneAlpha}:${v5Extend}`;
+            if (this.gpuZoneKey !== gpuKey) {
+                if (this.gpuZoneData.length < this.cachedZones.length * 12) {
+                    this.gpuZoneData = new Float32Array(Math.max(256, this.cachedZones.length * 2) * 12);
+                }
+                let idx = 0;
+                for (let i = 0; i < this.cachedZones.length; i++) {
+                    const z = this.cachedZones[i];
+                    const isBull = z.direction === 1;
+                    const isBroken = v5Extend && z.isBroken === true;
+                    const off = idx * 12;
+                    this.gpuZoneData[off] = z.leftBar;
+                    this.gpuZoneData[off + 1] = z.rightBar;
+                    this.gpuZoneData[off + 2] = z.top;
+                    this.gpuZoneData[off + 3] = z.bottom;
+                    this.gpuZoneData[off + 4] = isBull ? bR : rR;
+                    this.gpuZoneData[off + 5] = isBull ? bG : rG;
+                    this.gpuZoneData[off + 6] = isBull ? bB : rB;
+                    this.gpuZoneData[off + 7] = isBroken ? (isBull ? bullClr.alpha : bearClr.alpha) * 0.45 : (isBull ? bullClr.alpha : bearClr.alpha);
+                    this.gpuZoneData[off + 8] = 0; // no extra box border (fibs draw borders)
+                    this.gpuZoneData[off + 9] = 0;
+                    this.gpuZoneData[off + 10] = 0;
+                    this.gpuZoneData[off + 11] = 0;
+                    idx++;
+                }
+                this.gpuZoneCount = idx;
+                this.gpuZoneKey = gpuKey;
             }
-            if (hasBoxes) {
-                g.fill({ color: clr.color, alpha: clr.alpha });
+            (r as any).drawGPUZoneBoxes(this.id + '_DTFX_ZONES', this.gpuZoneData, this.gpuZoneCount, this.gpuZoneKey, layout);
+        }
+
+        for (const [targetDir, clr] of [[1, bullClr], [-1, bearClr]] as const) {
+            if (!useGpu) {
+                for (const brokenPass of [false, true] as const) {
+                    g.beginPath();
+                    let hasBoxes = false;
+                    for (let i = 0; i < this.cachedZones.length; i++) {
+                        const z = this.cachedZones[i];
+                        if (z.direction !== targetDir) continue;
+                        const isBroken = v5Extend && z.isBroken === true;
+                        if (isBroken !== brokenPass) continue;
+
+                        const x1 = r.getCandleCenterX(z.leftBar);
+                        const x2 = r.getCandleCenterX(z.rightBar);
+                        if (Math.max(x1, x2) < minX || Math.min(x1, x2) > maxX) continue;
+
+                        const yTop = r.priceToY(z.top);
+                        const yBot = r.priceToY(z.bottom);
+                        g.rect(Math.min(x1, x2), Math.min(yTop, yBot), Math.max(1, Math.abs(x2 - x1)), Math.max(1, Math.abs(yBot - yTop)));
+                        hasBoxes = true;
+                    }
+                    if (hasBoxes) {
+                        g.fill({ color: clr.color, alpha: brokenPass ? clr.alpha * 0.45 : clr.alpha });
+                    }
+                }
+            }
+
+            if (v5Extend && v5ShowBreaks) {
+                g.beginPath();
+                let hasBreaks = false;
+                for (const z of this.cachedZones) {
+                    if (z.direction !== targetDir || !z.isBroken || z.brokenBar === undefined) continue;
+                    const bx = r.getCandleCenterX(z.brokenBar);
+                    if (bx < minX || bx > maxX) continue;
+                    const by = r.priceToY(targetDir === 1 ? z.bottom : z.top);
+                    g.moveTo(bx - 4, by - 4).lineTo(bx + 4, by + 4);
+                    g.moveTo(bx - 4, by + 4).lineTo(bx + 4, by - 4);
+                    hasBreaks = true;
+                }
+                if (hasBreaks) g.stroke({ color: clr.color, width: 1.5, alpha: 0.95 });
+            }
+
+            if (v5Extend && v5ShowRetests) {
+                g.beginPath();
+                let hasRetests = false;
+                for (const z of this.cachedZones) {
+                    if (z.direction !== targetDir || !z.retestBars || z.retestBars.length === 0) continue;
+                    for (const rb of z.retestBars) {
+                        const rx = r.getCandleCenterX(rb);
+                        if (rx < minX || rx > maxX) continue;
+                        const rawPrice = targetDir === 1 ? r.dataStore.data[rb * 6 + 3] : r.dataStore.data[rb * 6 + 2];
+                        g.circle(rx, r.priceToY(rawPrice), 3);
+                        hasRetests = true;
+                    }
+                }
+                if (hasRetests) g.fill({ color: clr.color, alpha: 0.95 });
             }
         }
 
@@ -741,6 +1118,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
             const x1 = r.getCandleCenterX(z.fibStartBar);
             const x2 = r.getCandleCenterX(z.fibEndBar);
             if (Math.max(x1, x2) < minX || Math.min(x1, x2) > maxX) continue;
+            if (Math.abs(x2 - x1) < 3) continue;
 
             for (let j = 0; j < z.fibs.length; j++) {
                 const fib = z.fibs[j];

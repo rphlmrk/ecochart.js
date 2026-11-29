@@ -96,6 +96,7 @@ export class ChartRenderer {
     public strictCbcGraphics: Graphics = new Graphics();
     public indicatorMainContainer: Container = new Container(); 
     public indicatorOscContainer: Container = new Container();  
+    public zoneBoxContainer: Container = new Container();
     public indicatorMainGraphics: Graphics = new Graphics();
     public indicatorOscGraphics: Graphics = new Graphics();
     public drawingGraphics: Graphics = new Graphics();
@@ -118,8 +119,9 @@ export class ChartRenderer {
     private oscHeaderContainer!: Container;
     private oscHeaderPairPool: { title: BitmapText; val: BitmapText }[] = [];
 
-    // GPU Indicator Line Engine
+    // GPU Indicator Line & Zone Box Engines
     private indicatorMeshes = new Map<string, any>();
+    private zoneBoxMeshes = new Map<string, any>();
 
     // Viewport Math
     public cameraX = 0;
@@ -327,6 +329,8 @@ export class ChartRenderer {
 
         this.strictCbcContainer.removeChildren();
         this.strictCbcContainer.addChild(this.strictCbcGraphics);
+        if (!this.zoneBoxContainer) this.zoneBoxContainer = new Container();
+        this.zoneBoxContainer.removeChildren();
 
         this.indicatorMainContainer.removeChildren();
         this.indicatorOscContainer.removeChildren();
@@ -353,10 +357,11 @@ export class ChartRenderer {
         this.app.stage.addChild(this.sessionMesh);  // GPU Instanced Session Shade
         this.app.stage.addChild(this.sessionBoxContainer); // Market Sessions range boxes, outlines, pre-open
 
-        // 3. Strict CBC Pullback Zone layer (ABOVE session box, but BEHIND candlesticks)
+        // 3. Structural Zone Boxes (ABOVE session box, but BEHIND candlesticks)
         this.app.stage.addChild(this.strictCbcContainer); // Strict CBC pullback zones
+        this.app.stage.addChild(this.zoneBoxContainer);   // GPU Instanced PHL & DTFX V5 Zone Boxes
 
-        // 4. Candlesticks (ABOVE Strict CBC pullback zones!)
+        // 4. Candlesticks (ABOVE zone boxes!)
         this.app.stage.addChild(this.historicalCandlesGraphics); // Static layer
         this.app.stage.addChild(this.liveCandlesGraphics);       // Dynamic live layer
         this.app.stage.addChild(this.candleMesh);                // Candlesticks / Bars / HA mesh
@@ -928,6 +933,17 @@ export class ChartRenderer {
                 this.indicatorMeshes.delete(meshId);
             }
         }
+        for (const [meshId, entry] of this.zoneBoxMeshes.entries()) {
+            if (meshId === id || meshId.startsWith(id + '_') || meshId.startsWith(id)) {
+                if (entry.mesh?.geometry) entry.mesh.geometry.destroy();
+                if (entry.buffer) entry.buffer.destroy();
+                if (entry.mesh) {
+                    if (entry.mesh.parent) entry.mesh.parent.removeChild(entry.mesh);
+                    entry.mesh.destroy({ children: true });
+                }
+                this.zoneBoxMeshes.delete(meshId);
+            }
+        }
     }
 
     public destroy() {
@@ -953,6 +969,13 @@ export class ChartRenderer {
             try { if (entry.mesh) entry.mesh.destroy(); } catch {}
         }
         this.indicatorMeshes.clear();
+        for (const entry of this.zoneBoxMeshes.values()) {
+            try { if (entry.mesh?.geometry) entry.mesh.geometry.destroy(); } catch {}
+            try { if (entry.buffer) entry.buffer.destroy(); } catch {}
+            try { if (entry.mesh) entry.mesh.destroy(); } catch {}
+        }
+        this.zoneBoxMeshes.clear();
+        try { if (this.zoneBoxContainer) this.zoneBoxContainer.destroy({ children: true }); } catch {}
 
         // 3. Clear CPU memory arrays
         this.candleIndexArray = new Float32Array(0);
@@ -1430,11 +1453,186 @@ export class ChartRenderer {
 
     public hideAllIndicatorMeshes() {
         for (const [id, entry] of this.indicatorMeshes.entries()) {
-            // Keep the main chart line/area visible; only hide custom indicators before re-render
             if (id !== 'MAIN_CHART_LINE') {
                 entry.mesh.visible = false;
             }
         }
+        for (const entry of this.zoneBoxMeshes.values()) {
+            entry.mesh.visible = false;
+        }
+    }
+
+    /**
+     * GPU Instanced Zone Box & Border Renderer (12 floats / 48 bytes per zone):
+     * [startBar, endBar, topPrice, bottomPrice, r, g, b, fillAlpha, borderAlpha, borderWidthPx, isDashed, unused]
+     */
+    public drawGPUZoneBoxes(
+        id: string,
+        zoneData: Float32Array,
+        instanceCount: number,
+        versionKey: string,
+        layout: { mainChartHeight: number; chartWidth: number }
+    ) {
+        let entry = this.zoneBoxMeshes.get(id);
+        if (!entry) {
+            const baseVertices = new Float32Array([0, 0, 1, 0, 1, 1, 0, 1]);
+            const baseIndices = new Uint32Array([0, 1, 2, 0, 2, 3]);
+            const instBuffer = new Buffer({ data: new Float32Array(0), usage: BufferUsage.VERTEX | BufferUsage.COPY_DST });
+
+            const geom = new Geometry({
+                attributes: {
+                    aVertexPosition: { buffer: new Buffer({ data: baseVertices, usage: BufferUsage.VERTEX }), format: 'float32x2' },
+                    aZoneBounds: { buffer: instBuffer, format: 'float32x4', stride: 48, offset: 0, instance: true },
+                    aZoneColor: { buffer: instBuffer, format: 'float32x4', stride: 48, offset: 16, instance: true },
+                    aZoneBorder: { buffer: instBuffer, format: 'float32x4', stride: 48, offset: 32, instance: true }
+                },
+                indexBuffer: baseIndices,
+                instanceCount: 0
+            });
+
+            const uniforms = new UniformGroup({
+                uCameraX: { value: 0, type: 'f32' },
+                uCameraY: { value: 0, type: 'f32' },
+                uZoom: { value: 1, type: 'f32' },
+                uCandleSpacing: { value: 8, type: 'f32' },
+                uMinPrice: { value: 0, type: 'f32' },
+                uMaxPrice: { value: 1, type: 'f32' },
+                uChartHeight: { value: 500, type: 'f32' },
+                uChartWidth: { value: 800, type: 'f32' },
+                uVisStart: { value: 0, type: 'f32' },
+                uVisEnd: { value: 10000, type: 'f32' }
+            });
+
+            const vertexSrc = `
+                precision highp float;
+                attribute vec2 aVertexPosition;
+                attribute vec4 aZoneBounds;
+                attribute vec4 aZoneColor;
+                attribute vec4 aZoneBorder;
+
+                uniform mat3 uProjectionMatrix;
+                uniform mat3 uWorldTransformMatrix;
+                uniform float uCameraX;
+                uniform float uCameraY;
+                uniform float uZoom;
+                uniform float uCandleSpacing;
+                uniform float uMinPrice;
+                uniform float uMaxPrice;
+                uniform float uChartHeight;
+                uniform float uVisStart;
+                uniform float uVisEnd;
+
+                varying vec2 vPixel;
+                varying vec4 vBox;
+                varying vec4 vColor;
+                varying vec4 vBorder;
+
+                void main() {
+                    float sBar = aZoneBounds.x;
+                    float eBar = aZoneBounds.y;
+                    if (max(sBar, eBar) < uVisStart || min(sBar, eBar) > uVisEnd) {
+                        gl_Position = vec4(0.0);
+                        return;
+                    }
+                    float actualSpacing = uCandleSpacing * uZoom;
+                    float candleWidth = max(1.0, actualSpacing * 0.8);
+                    float x1 = (sBar * actualSpacing) - uCameraX + (candleWidth * 0.5);
+                    float x2 = (eBar * actualSpacing) - uCameraX + (candleWidth * 0.5);
+                    float xLeft = min(x1, x2);
+                    float xRight = max(x1, x2);
+                    if (xRight - xLeft < 1.5) xRight = xLeft + 1.5;
+
+                    float priceRange = max(0.000001, uMaxPrice - uMinPrice);
+                    float yRatio = uChartHeight / priceRange;
+                    float yOffset = uChartHeight + uCameraY;
+                    float yTop = yOffset - ((aZoneBounds.z - uMinPrice) * yRatio);
+                    float yBot = yOffset - ((aZoneBounds.w - uMinPrice) * yRatio);
+                    float ryTop = min(yTop, yBot);
+                    float ryBot = max(yTop, yBot);
+                    if (ryBot - ryTop < 1.0) ryBot = ryTop + 1.0;
+
+                    float posX = mix(xLeft, xRight, aVertexPosition.x);
+                    float posY = mix(ryTop, ryBot, aVertexPosition.y);
+
+                    vPixel = vec2(posX, posY);
+                    vBox = vec4(xLeft, ryTop, xRight, ryBot);
+                    vColor = aZoneColor;
+                    vBorder = aZoneBorder;
+
+                    mat3 mvp = uProjectionMatrix * uWorldTransformMatrix;
+                    gl_Position = vec4((mvp * vec3(posX, posY, 1.0)).xy, 0.0, 1.0);
+                }
+            `;
+
+            const fragmentSrc = `
+                precision highp float;
+                varying vec2 vPixel;
+                varying vec4 vBox;
+                varying vec4 vColor;
+                varying vec4 vBorder;
+
+                uniform float uChartHeight;
+                uniform float uChartWidth;
+
+                void main() {
+                    if (vPixel.y < 0.0 || vPixel.y > uChartHeight || vPixel.x < 0.0 || vPixel.x > uChartWidth) {
+                        discard;
+                    }
+                    float borderAlpha = vBorder.x;
+                    float borderW = vBorder.y;
+                    float isDashed = vBorder.z;
+
+                    float distTop = abs(vPixel.y - vBox.y);
+                    float distBot = abs(vPixel.y - vBox.w);
+                    bool onBorder = (borderW > 0.0) && (min(distTop, distBot) <= borderW * 0.5);
+
+                    if (onBorder && (isDashed < 0.5 || mod(vPixel.x, 7.0) < 4.0)) {
+                        gl_FragColor = vec4(vColor.rgb * borderAlpha, borderAlpha);
+                    } else {
+                        gl_FragColor = vec4(vColor.rgb * vColor.a, vColor.a);
+                    }
+                }
+            `;
+
+            const shader = Shader.from({
+                gl: { vertex: vertexSrc, fragment: fragmentSrc },
+                resources: { zoneUniforms: uniforms }
+            });
+            const mesh = new Mesh({ geometry: geom, shader });
+            entry = { mesh, uniforms, buffer: instBuffer, lastVersionKey: '' };
+            this.zoneBoxMeshes.set(id, entry);
+        }
+
+        if (entry.mesh.parent !== this.zoneBoxContainer) {
+            this.zoneBoxContainer.addChild(entry.mesh);
+        }
+        if (instanceCount <= 0) {
+            entry.mesh.visible = false;
+            entry.mesh.geometry.instanceCount = 0;
+            return;
+        }
+        entry.mesh.visible = true;
+
+        if (entry.lastVersionKey !== versionKey) {
+            entry.buffer.data = zoneData.subarray(0, instanceCount * 12);
+            entry.buffer.update();
+            entry.lastVersionKey = versionKey;
+        }
+
+        const u = entry.uniforms.uniforms;
+        u.uCameraX = this.cameraX;
+        u.uCameraY = this.cameraY;
+        u.uZoom = this.zoom;
+        u.uCandleSpacing = this.candleSpacing;
+        u.uMinPrice = this.currentMinPrice;
+        u.uMaxPrice = this.currentMaxPrice;
+        u.uChartHeight = layout.mainChartHeight;
+        u.uChartWidth = layout.chartWidth;
+        const sp = this.candleSpacing * this.zoom;
+        u.uVisStart = Math.floor(this.cameraX / sp) - 2;
+        u.uVisEnd = Math.floor((this.cameraX + layout.chartWidth) / sp) + 2;
+        entry.uniforms.update();
+        entry.mesh.geometry.instanceCount = instanceCount;
     }
 
     public drawGPUIndicatorLine(

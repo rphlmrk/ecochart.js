@@ -114,13 +114,15 @@ import { runPhase3V4TeachersAcceptanceTests } from './test/phase3-v4-teachers-ac
 import { runPhase4V4ExportAcceptanceTests } from './test/phase4-v4-export-acceptance';
 import { runPhaseAV5DtfxAcceptanceTests } from './test/phaseA-v5-dtfx-acceptance';
 import { runPhaseBV5PhlAcceptanceTests } from './test/phaseB-v5-phl-acceptance';
+import { runPhaseCV5ChartAcceptanceTests } from './test/phaseC-v5-chart-acceptance';
 export {
     runPhase1V6AcceptanceTests,
     runPhase2V4MTFAcceptanceTests,
     runPhase3V4TeachersAcceptanceTests,
     runPhase4V4ExportAcceptanceTests,
     runPhaseAV5DtfxAcceptanceTests,
-    runPhaseBV5PhlAcceptanceTests
+    runPhaseBV5PhlAcceptanceTests,
+    runPhaseCV5ChartAcceptanceTests
 };
 
 const auditBoundButtons = new WeakSet<HTMLElement>();
@@ -6177,5 +6179,6 @@ export class WorkspaceManager {
         (window as any).runPhase4V4ExportAcceptanceTests = runPhase4V4ExportAcceptanceTests;
         (window as any).runPhaseAV5DtfxAcceptanceTests = runPhaseAV5DtfxAcceptanceTests;
         (window as any).runPhaseBV5PhlAcceptanceTests = runPhaseBV5PhlAcceptanceTests;
+        (window as any).runPhaseCV5ChartAcceptanceTests = runPhaseCV5ChartAcceptanceTests;
     }
 }
