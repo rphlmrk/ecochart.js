@@ -609,8 +609,9 @@ export interface V5CandidateOutcomeRow extends V5RepresentationRow {
     readonly atr_at_confirmation: number;
     readonly stop_price: number;
     readonly target_price: number;
-    readonly phl_leg_terminal_bar_index: number;
-    readonly phl_leg_terminal_reason: V5CensorReason;
+    readonly phl_leg_terminal_bar_index: number | null;
+    readonly phl_leg_terminal_reason: 'NONE' | 'PHL_LEG_BROKEN' | 'PHL_LEG_SUPERSEDED' | 'GAP_RESET' | 'END_OF_STREAM';
+    readonly observation_cutoff_bar_index: number;
 
     readonly exit_price_60: number | null;
     readonly net_r_60: number | null;
@@ -684,7 +685,7 @@ const V5_PROHIBITED_REP_TERMS = new Set([
     ...TIER_C_V5_QUARANTINE_LIST.map(k => k.toLowerCase()),
     'entry_bar_index', 'entry_time', 'entry_price', 'exit_price',
     'stop_price', 'target_price', 'net_r', 'outcome', 'censored',
-    'censor_reason', 'resolved_bar_index', 'phl_leg_terminal_bar_index'
+    'censor_reason', 'resolved_bar_index', 'phl_leg_terminal_bar_index', 'observation_cutoff_bar_index'
 ]);
 
 export function assertV5RepresentationZeroTierCLeakage(columns: readonly string[]): void {
