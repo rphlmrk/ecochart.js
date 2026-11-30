@@ -1,7 +1,9 @@
 import {
     MLR1_V5_MODEL_INPUT_SCHEMA_VERSION,
-    MLR1_V5_REPRESENTATION_SCHEMA_VERSION
+    MLR1_V5_REPRESENTATION_SCHEMA_VERSION,
+    TIER_C_V5_QUARANTINE_LIST
 } from '../dataset/DatasetSchema';
+import type { V3HorizonOutcomeClass } from './MultiHorizonOutcomeEngine';
 import {
     V4_HORIZONS,
     V4_MAX_HORIZON_BARS,
@@ -461,6 +463,238 @@ export function assertV5ZoneLifecycleManifestReconciliation(
             throw new Error(
                 `V5 Lifecycle Reconciliation Error: manifest.dtfxLegEndedByTimeframe['${tf}'] (${manifestAccounting.dtfxLegEndedByTimeframe?.[tf]}) !== actual (${actual.dtfxLegEndedByTimeframe[tf]}).`
             );
+        }
+    }
+}
+
+// =========================================================================
+// Step 3A: V5 Outcome Censoring, Lifecycle Reduction & Representation Contracts
+// =========================================================================
+
+export type V5HorizonOutcomeClass = V3HorizonOutcomeClass | 'censored';
+
+export type V5CensorReason =
+    | 'NONE'
+    | 'PHL_LEG_BROKEN'
+    | 'PHL_LEG_SUPERSEDED'
+    | 'GAP_RESET'
+    | 'EVICTED'
+    | 'END_OF_STREAM';
+
+export interface V5HorizonSnapshot {
+    readonly outcome: V5HorizonOutcomeClass;
+    readonly exitPrice: number | null;
+    readonly netR: number | null;
+    readonly resolvedBarIndex: number;
+    readonly censored: boolean;
+    readonly censorReason: V5CensorReason;
+}
+
+export interface V5CausalStructuralSnapshot {
+    readonly phlZoneId: string;
+    readonly phlRetestEpisodeId: string;
+    readonly phlZoneTimeframe: V5ZoneTimeframe;
+    readonly phlZoneSide: 'PHL_BUY_ZONE' | 'PHL_SELL_ZONE';
+    readonly phlDirection: V5Direction;
+    readonly phlZoneTop: number;
+    readonly phlZoneBot: number;
+    readonly phlZoneWidthAtr: number | null;
+    readonly phlRetestCount: number;
+    readonly phlZoneAgeBaseBars: number;
+    readonly phlZoneAgeNativeBars: number;
+    readonly touchDepthNormRaw: number;
+    readonly touchDepthNormClamped: number;
+    readonly closeDepthNormRaw: number;
+    readonly closeDepthNormClamped: number;
+    readonly entryConfirmation: boolean;
+    readonly entryConfirmationScore: number;
+    readonly entryConfirmationTimestamp: number | null;
+
+    // Active Demand/Supply strictly separate from historical breaks & LEG_ENDED
+    readonly activeDemandCount: number;
+    readonly activeSupplyCount: number;
+    readonly historicalDemandBreakCount: number;
+    readonly historicalSupplyBreakCount: number;
+    readonly historicalDtfxLegEndedCount: number;
+    readonly bestOverlapPhlToDsRatio: number;
+    readonly bestOverlapDsZoneId: string | null;
+    readonly bestOverlapDsTimeframe: V5ZoneTimeframe | null;
+    readonly bestOverlapDsRetestCount: number | null;
+    readonly alignedActiveDsCount: number;
+    readonly opposedActiveDsCount: number;
+    readonly alignedActiveDsTfMask: number; // bitmask: 1=1m, 2=3m, 4=5m
+}
+
+export interface V5RepresentationRow {
+    // Frozen V4 Tier A baseline (35 allowlisted keys, unchanged)
+    readonly tierA_observation_id: string;
+    readonly tierA_atr_14: number;
+    readonly tierA_exhaustion_14: number;
+    readonly tierA_exhaustion_14_valid: number;
+    readonly tierA_exhaustion_20: number;
+    readonly tierA_exhaustion_20_valid: number;
+    readonly tierA_vcs_ratio_360: number;
+    readonly tierA_vcs_zscore_360: number;
+    readonly tierA_vcs_regime_360: number;
+    readonly tierA_vcs_valid: number;
+    readonly tierA_vam_center_dist_atr: number;
+    readonly tierA_vam_slope_3_atr: number;
+    readonly tierA_vam_efficiency: number;
+    readonly tierA_vam_adx_14: number;
+    readonly tierA_vam_di_spread_14: number;
+    readonly tierA_vam_rsi_14: number;
+    readonly tierA_vam_trend: number;
+    readonly tierA_vam_valid: number;
+    readonly tierA_sma_20_dist_atr: number;
+    readonly tierA_sma_50_dist_atr: number;
+    readonly tierA_sma_200_dist_atr: number;
+    readonly tierA_sma_20_above_50: number;
+    readonly tierA_sma_50_above_200: number;
+    readonly tierA_sma_valid: number;
+    readonly tierA_macd_line_atr: number;
+    readonly tierA_macd_signal_atr: number;
+    readonly tierA_macd_hist_atr: number;
+    readonly tierA_macd_valid: number;
+    readonly tierA_bb_width_20: number;
+    readonly tierA_bb_pctb_20: number;
+    readonly tierA_bb_valid: number;
+    readonly tierA_context_3m_available: number;
+    readonly tierA_context_3m_status: string;
+    readonly tierA_context_5m_available: number;
+    readonly tierA_context_5m_status: string;
+
+    // V5 Causal Structural Representation (strictly separate from Tier A & Tier C)
+    readonly v5_event_id: string;
+    readonly v5_phl_zone_id: string;
+    readonly v5_phl_retest_episode_id: string;
+    readonly v5_phl_timeframe: V5ZoneTimeframe;
+    readonly v5_phl_zone_side: 'PHL_BUY_ZONE' | 'PHL_SELL_ZONE';
+    readonly v5_phl_direction: V5Direction;
+    readonly v5_phl_zone_top: number;
+    readonly v5_phl_zone_bot: number;
+    readonly v5_phl_zone_width_atr: number | null;
+    readonly v5_phl_retest_count: number;
+    readonly v5_phl_zone_age_base_bars: number;
+    readonly v5_phl_zone_age_native_bars: number;
+    readonly v5_touch_depth_norm_raw: number;
+    readonly v5_touch_depth_norm_clamped: number;
+    readonly v5_close_depth_norm_raw: number;
+    readonly v5_close_depth_norm_clamped: number;
+    readonly v5_entry_confirmation: number;
+    readonly v5_entry_confirmation_score: number;
+    readonly v5_confirmation_bar_index: number;
+    readonly v5_confirmation_timestamp: number;
+    readonly v5_active_demand_count: number;
+    readonly v5_active_supply_count: number;
+    readonly v5_historical_demand_break_count: number;
+    readonly v5_historical_supply_break_count: number;
+    readonly v5_historical_dtfx_leg_ended_count: number;
+    readonly v5_best_overlap_phl_to_ds_ratio: number;
+    readonly v5_best_overlap_ds_zone_id: string;
+    readonly v5_best_overlap_ds_timeframe: string;
+    readonly v5_best_overlap_ds_retest_count: number;
+    readonly v5_aligned_active_ds_count: number;
+    readonly v5_opposed_active_ds_count: number;
+    readonly v5_aligned_active_ds_tf_mask: number;
+}
+
+export interface V5CandidateOutcomeRow extends V5RepresentationRow {
+    readonly symbol: string;
+    readonly timeframe: string;
+    readonly event_role: 'TRADE_CANDIDATE';
+    readonly outcome_eligible: true;
+    readonly entry_bar_index: number;
+    readonly entry_time: number;
+    readonly entry_price: number;
+    readonly atr_at_confirmation: number;
+    readonly stop_price: number;
+    readonly target_price: number;
+    readonly phl_leg_terminal_bar_index: number;
+    readonly phl_leg_terminal_reason: V5CensorReason;
+
+    readonly exit_price_60: number | null;
+    readonly net_r_60: number | null;
+    readonly outcome_60: V5HorizonOutcomeClass;
+    readonly resolved_bar_index_60: number;
+    readonly censored_60: number;
+    readonly censor_reason_60: V5CensorReason;
+
+    readonly exit_price_120: number | null;
+    readonly net_r_120: number | null;
+    readonly outcome_120: V5HorizonOutcomeClass;
+    readonly resolved_bar_index_120: number;
+    readonly censored_120: number;
+    readonly censor_reason_120: V5CensorReason;
+
+    readonly exit_price_180: number | null;
+    readonly net_r_180: number | null;
+    readonly outcome_180: V5HorizonOutcomeClass;
+    readonly resolved_bar_index_180: number;
+    readonly censored_180: number;
+    readonly censor_reason_180: V5CensorReason;
+}
+
+export type V5DtfxReductionStatus =
+    | 'ACTIVE'
+    | 'COMPLETED_BROKEN'
+    | 'COMPLETED_RETESTED_BEFORE_LEG_END'
+    | 'CENSORED_LEG_ENDED'
+    | 'CENSORED_GAP_RESET'
+    | 'CENSORED_EVICTED'
+    | 'CENSORED_END_OF_STREAM';
+
+export interface V5DtfxZoneReductionRecord {
+    readonly zoneId: string;
+    readonly phlLegId: string | null;
+    readonly zoneTimeframe: V5ZoneTimeframe;
+    readonly zoneSide: 'DEMAND' | 'SUPPLY';
+    readonly createdBaseBarIndex: number;
+    readonly terminalBaseBarIndex: number | null;
+    readonly terminalEventType: V5ZoneLifecycleEvent | null;
+    readonly retestCountWithinLeg: number;
+    readonly firstRetestBaseBarIndex: number | null;
+    readonly reductionStatus: V5DtfxReductionStatus;
+    readonly crossedPhlBoundary: boolean;
+}
+
+export interface V5DtfxReducerSummary {
+    readonly totalZonesCreated: number;
+    readonly zonesCompletedBrokenBeforeBoundary: number;
+    readonly zonesCompletedRetestedBeforeBoundary: number;
+    readonly zonesCensoredByLegEnded: number;
+    readonly zonesCensoredByGapReset: number;
+    readonly zonesCensoredByEviction: number;
+    readonly zonesCensoredByEndOfStream: number;
+    readonly crossLegLifecycleOrOutcomeCount: number;
+}
+
+export interface V5CandidateOutcomeAccounting {
+    readonly totalCandidateEvents: number;
+    readonly excludedMissingNextOpen: number;
+    readonly excludedUnwarmedAtr: number;
+    readonly eligibleCandidateRows: number;
+    readonly candidatesCompletedAllHorizons: number;
+    readonly candidatesPartiallyCensored: number;
+    readonly candidatesFullyCensored: number;
+    readonly crossLegOutcomeCount: number;
+    readonly countsByTimeframe: Readonly<Record<V5ZoneTimeframe, number>>;
+}
+
+const V5_PROHIBITED_REP_TERMS = new Set([
+    ...TIER_C_V5_QUARANTINE_LIST.map(k => k.toLowerCase()),
+    'entry_bar_index', 'entry_time', 'entry_price', 'exit_price',
+    'stop_price', 'target_price', 'net_r', 'outcome', 'censored',
+    'censor_reason', 'resolved_bar_index', 'phl_leg_terminal_bar_index'
+]);
+
+export function assertV5RepresentationZeroTierCLeakage(columns: readonly string[]): void {
+    for (const col of columns) {
+        const lower = col.toLowerCase();
+        const stripped = lower.replace(/^tiera_|^v5_/, '');
+        if (V5_PROHIBITED_REP_TERMS.has(lower) ||
+            V5_PROHIBITED_REP_TERMS.has(stripped) ||
+            /(^|_)(entry_(bar|time|price)|exit|stop|target|net_r|outcome|censored|censor_reason|resolved_bar_index)(_|$)/.test(stripped)) {
+            throw new Error(`V5 Leakage Error: prohibited Tier C column '${col}' in representation layer.`);
         }
     }
 }
