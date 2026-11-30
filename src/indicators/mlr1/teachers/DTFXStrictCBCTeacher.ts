@@ -8,6 +8,7 @@ import { stepStrictCBCWithReset } from './StrategyEventTypes';
 import {
     buildV5DtfxRetestEpisodeId,
     buildV5ZoneId,
+    buildV5ZoneLifecycleId,
     computeV5DepthMetrics,
     validateV5ZoneLifecycleRecord,
     type V5Direction,
@@ -1074,6 +1075,7 @@ export interface V5DTFXStrictCBCState {
     readonly lastProcessedBarIndex: number | null;
 
     // Leg-scoped DTFX MSS & active zones (Decision 3C)
+    readonly isLegCoupled: boolean;
     readonly currentPhlLegId: string | null;
     readonly legT: V5DTFXLegPivotBound | null;
     readonly legB: V5DTFXLegPivotBound | null;
@@ -1139,6 +1141,7 @@ export function createInitialV5DTFXStrictCBCState(): V5DTFXStrictCBCState {
         prevHtfClose: null,
         lastProcessedTimestamp: null,
         lastProcessedBarIndex: null,
+        isLegCoupled: false,
         currentPhlLegId: null,
         legT: null,
         legB: null,
@@ -1204,6 +1207,16 @@ export function assertV5DTFXStrictCBCStateConsistency(
     if (!Array.isArray(state.activeZones as unknown)) {
         throw new Error('V5 DTFX Consistency Error: activeZones must be an array.');
     }
+    if (typeof state.isLegCoupled !== 'boolean') {
+        throw new Error('V5 DTFX Consistency Error: isLegCoupled must be a boolean.');
+    }
+    if (!state.isLegCoupled && state.currentPhlLegId !== null) {
+        throw new Error('V5 DTFX Consistency Error: uncoupled state must keep currentPhlLegId null.');
+    }
+    if (state.isLegCoupled && state.currentPhlLegId === null && state.activeZones.length > 0) {
+        throw new Error('V5 DTFX Consistency Error: coupled null currentPhlLegId cannot retain active zones.');
+    }
+
     const seenV5Ids = new Set<string>();
     for (const meta of state.activeZones) {
         if (meta.symbol !== config.symbol || meta.zoneTimeframe !== config.zoneTimeframe) {
@@ -1212,21 +1225,30 @@ export function assertV5DTFXStrictCBCStateConsistency(
         if (!Number.isFinite(meta.zoneTop) || !Number.isFinite(meta.zoneBot) || meta.zoneTop <= meta.zoneBot) {
             throw new Error(`V5 DTFX Consistency Error: zone ${meta.v5ZoneId} invalid bounds.`);
         }
-        if (state.currentPhlLegId !== null && meta.phlLegId !== null && meta.phlLegId !== state.currentPhlLegId) {
-            throw new Error(`V5 DTFX Consistency Error: active zone ${meta.v5ZoneId} leg '${meta.phlLegId}' !== current '${state.currentPhlLegId}'.`);
+        if (state.isLegCoupled) {
+            if (meta.phlLegId === null || meta.phlLegId !== state.currentPhlLegId) {
+                throw new Error(
+                    `V5 DTFX Consistency Error: coupled active zone ${meta.v5ZoneId} phlLegId '${String(meta.phlLegId)}' !== '${String(state.currentPhlLegId)}'.`
+                );
+            }
+        } else if (meta.phlLegId !== null) {
+            throw new Error(`V5 DTFX Consistency Error: uncoupled zone ${meta.v5ZoneId} must have phlLegId=null.`);
         }
         if (seenV5Ids.has(meta.v5ZoneId)) {
             throw new Error(`V5 DTFX Consistency Error: duplicate v5ZoneId '${meta.v5ZoneId}'.`);
         }
         seenV5Ids.add(meta.v5ZoneId);
     }
-    if (state.legT !== null && state.currentPhlLegId !== null &&
-        (state.legT.extremumPhlLegId !== state.currentPhlLegId || state.legT.confirmationPhlLegId !== state.currentPhlLegId)) {
-        throw new Error('V5 DTFX Consistency Error: legT pivot crosses PHL leg boundary.');
-    }
-    if (state.legB !== null && state.currentPhlLegId !== null &&
-        (state.legB.extremumPhlLegId !== state.currentPhlLegId || state.legB.confirmationPhlLegId !== state.currentPhlLegId)) {
-        throw new Error('V5 DTFX Consistency Error: legB pivot crosses PHL leg boundary.');
+
+    if (state.isLegCoupled) {
+        if (state.legT !== null &&
+            (state.currentPhlLegId === null || state.legT.extremumPhlLegId !== state.currentPhlLegId || state.legT.confirmationPhlLegId !== state.currentPhlLegId)) {
+            throw new Error('V5 DTFX Consistency Error: legT pivot crosses PHL leg boundary.');
+        }
+        if (state.legB !== null &&
+            (state.currentPhlLegId === null || state.legB.extremumPhlLegId !== state.currentPhlLegId || state.legB.confirmationPhlLegId !== state.currentPhlLegId)) {
+            throw new Error('V5 DTFX Consistency Error: legB pivot crosses PHL leg boundary.');
+        }
     }
 }
 
@@ -1259,11 +1281,8 @@ function buildV5DTFXLifecycleEvent(params: {
     const retestEpisodeId = eventType === 'RETESTED'
         ? buildV5DtfxRetestEpisodeId(meta.v5ZoneId, retestCount, candle.time)
         : null;
-    const lifecycleSuffix = eventType === 'RETESTED' ? `RETESTED:R${retestCount}` : eventType;
-    const lifecycleId = `${meta.v5ZoneId}:${lifecycleSuffix}:${barIndex}`;
-    const resolvedLegId = phlLegIdOverride !== undefined
-        ? phlLegIdOverride
-        : (meta.phlLegId === '__UNBOUNDED__' ? null : meta.phlLegId);
+    const lifecycleId = buildV5ZoneLifecycleId(meta.v5ZoneId, eventType, barIndex, retestCount);
+    const resolvedLegId = phlLegIdOverride !== undefined ? phlLegIdOverride : meta.phlLegId;
 
     const record: V5DTFXLifecycleEvent = Object.freeze({
         lifecycleId,
@@ -1340,10 +1359,12 @@ export function stepDTFXStrictCBCV5(
     const zoneTf = config.zoneTimeframe as V5ZoneTimeframe;
 
     const isLegCoupled = phlLegContext !== undefined;
+    if (state.lastProcessedBarIndex !== null && state.isLegCoupled !== isLegCoupled) {
+        throw new Error('V5 DTFX Mode Error: cannot switch between PHL-coupled and uncoupled modes mid-stream.');
+    }
     const boundaryTriggered = isLegCoupled ? phlLegContext!.phlLegBoundaryTriggered : false;
-    const targetLegId: string | null = isLegCoupled
-        ? phlLegContext!.currentPhlLegId
-        : (state.currentPhlLegId ?? '__UNBOUNDED__');
+    const targetLegId: string | null = isLegCoupled ? phlLegContext!.currentPhlLegId : null;
+    const canOperateInLeg = !isLegCoupled || targetLegId !== null;
 
     const lifecycleEvents: V5DTFXLifecycleEvent[] = [];
     let demandBreaks = state.historicalDemandBreakCount;
@@ -1393,6 +1414,7 @@ export function stepDTFXStrictCBCV5(
             prevHtfClose: canonStep.nextState.prevHtfClose,
             lastProcessedTimestamp: candle.time,
             lastProcessedBarIndex: barIndex,
+            isLegCoupled,
             currentPhlLegId: isLegCoupled ? phlLegContext!.currentPhlLegId : null,
             nextNumericZoneId: state.nextNumericZoneId,
             historicalDemandBreakCount: demandBreaks,
@@ -1581,7 +1603,7 @@ export function stepDTFXStrictCBCV5(
             phaseLowPhlLegId = activeBucket.troughPhlLegId;
         }
 
-        if (targetLegId !== null) {
+        if (canOperateInLeg) {
             legPhaseHigh = legPhaseHigh === null ? htfCandle.high : Math.max(legPhaseHigh, htfCandle.high);
             legPhaseLow = legPhaseLow === null ? htfCandle.low : Math.min(legPhaseLow, htfCandle.low);
         }
@@ -1594,13 +1616,13 @@ export function stepDTFXStrictCBCV5(
                 const pTime = isCurrBucket ? activeBucket.peakChartTime : phaseHighChart!.time;
                 const extremumLeg = isCurrBucket ? activeBucket.peakPhlLegId : state.phaseHighPhlLegId;
 
-                if (targetLegId !== null && extremumLeg === targetLegId) {
+                if (canOperateInLeg && (!isLegCoupled || extremumLeg === targetLegId)) {
                     legT = {
                         price: rawPivot.price,
                         bar: pBar,
                         time: pTime,
-                        extremumPhlLegId: extremumLeg,
-                        confirmationPhlLegId: targetLegId
+                        extremumPhlLegId: isLegCoupled ? extremumLeg : null,
+                        confirmationPhlLegId: isLegCoupled ? targetLegId : null
                     };
                     legBosUpCheck = true;
                     legDir = -1;
@@ -1613,13 +1635,13 @@ export function stepDTFXStrictCBCV5(
                 const pTime = isCurrBucket ? activeBucket.troughChartTime : phaseLowChart!.time;
                 const extremumLeg = isCurrBucket ? activeBucket.troughPhlLegId : state.phaseLowPhlLegId;
 
-                if (targetLegId !== null && extremumLeg === targetLegId) {
+                if (canOperateInLeg && (!isLegCoupled || extremumLeg === targetLegId)) {
                     legB = {
                         price: rawPivot.price,
                         bar: pBar,
                         time: pTime,
-                        extremumPhlLegId: extremumLeg,
-                        confirmationPhlLegId: targetLegId
+                        extremumPhlLegId: isLegCoupled ? extremumLeg : null,
+                        confirmationPhlLegId: isLegCoupled ? targetLegId : null
                     };
                     legBosDownCheck = true;
                     legDir = 1;
@@ -1629,7 +1651,7 @@ export function stepDTFXStrictCBCV5(
             }
         }
 
-        if (htfIdx > 0 && prevHtfClose !== null && targetLegId !== null) {
+        if (htfIdx > 0 && prevHtfClose !== null && canOperateInLeg) {
             const crossoverUp = legT !== null && prevHtfClose <= legT.price && activeBucket.close > legT.price;
             const crossunderDown = legB !== null && prevHtfClose >= legB.price && activeBucket.close < legB.price;
 
@@ -1780,6 +1802,7 @@ export function stepDTFXStrictCBCV5(
         prevHtfClose,
         lastProcessedTimestamp: candle.time,
         lastProcessedBarIndex: barIndex,
+        isLegCoupled,
         currentPhlLegId: targetLegId,
         legT,
         legB,

@@ -5,6 +5,7 @@ import {
     buildV5CandidateEventId,
     buildV5PhlRetestEpisodeId,
     buildV5ZoneId,
+    buildV5ZoneLifecycleId,
     computeV5DepthMetrics,
     validateV5ZoneLifecycleRecord,
     type V5Direction,
@@ -1783,15 +1784,7 @@ export function assertV5PHLStateConsistency(state: V5PHLState, config: PHLV4Conf
     }
 }
 
-export function buildV5ZoneLifecycleId(
-    zoneId: string,
-    eventType: V5ZoneLifecycleEvent,
-    confirmationBaseBarIndex: number,
-    retestCount = 0
-): string {
-    const suffix = eventType === 'RETESTED' ? `RETESTED:R${retestCount}` : eventType;
-    return `${zoneId}:${suffix}:${confirmationBaseBarIndex}`;
-}
+export { buildV5ZoneLifecycleId };
 
 function buildV5PHLLifecycleEvent(params: {
     readonly zone: V5PHLActiveZone;
@@ -1858,7 +1851,7 @@ function buildV5PHLLifecycleEvent(params: {
         atr14Valid,
         zoneWidthAtr,
         supersededByZoneId,
-        phlLegId: zone.zoneId,
+        phlLegId: null,
         breakType: zone.breakType,
         previousLevelPrice: zone.previousLevelPrice,
         previousLevelBaseBarIndex: zone.previousLevelBaseBarIndex,

@@ -86,6 +86,25 @@ export function buildV5ZoneId(params: {
     return `${params.symbol.trim()}_${params.source}_${params.timeframe}_${params.side}_${params.createdSourceTimestamp}_${params.createdConfirmationTimestamp}`;
 }
 
+export function buildV5ZoneLifecycleId(
+    zoneId: string,
+    eventType: V5ZoneLifecycleEvent,
+    confirmationBaseBarIndex: number,
+    retestCount = 0
+): string {
+    if (typeof zoneId !== 'string' || zoneId.trim().length === 0) {
+        throw new Error('V5 LifecycleId Error: zoneId must be a non-empty string.');
+    }
+    if (!Number.isSafeInteger(confirmationBaseBarIndex) || confirmationBaseBarIndex < 0) {
+        throw new Error(`V5 LifecycleId Error: invalid confirmationBaseBarIndex ${confirmationBaseBarIndex}.`);
+    }
+    if (!Number.isSafeInteger(retestCount) || retestCount < 0 || (eventType === 'RETESTED' && retestCount < 1)) {
+        throw new Error(`V5 LifecycleId Error: invalid retestCount ${retestCount} for '${eventType}'.`);
+    }
+    const suffix = eventType === 'RETESTED' ? `RETESTED:R${retestCount}` : eventType;
+    return `${zoneId}:${suffix}:${confirmationBaseBarIndex}`;
+}
+
 export function buildV5DtfxRetestEpisodeId(
     dtfxZoneId: string,
     retestCount: number,
@@ -265,6 +284,9 @@ export function validateV5ZoneLifecycleRecord(r: V5ZoneLifecycleRecord): void {
     } else {
         if (r.eventType === 'LEG_ENDED' || r.zoneActivity === 'LEG_ENDED') {
             throw new Error('V5 Lifecycle Error: PHL cannot emit LEG_ENDED.');
+        }
+        if (r.phlLegId !== null) {
+            throw new Error('V5 Lifecycle Error: PHL records must have phlLegId=null.');
         }
         if (r.zoneSide !== 'PHL_BUY_ZONE' && r.zoneSide !== 'PHL_SELL_ZONE') {
             throw new Error(`V5 Lifecycle Error: invalid PHL zoneSide '${String(r.zoneSide)}'.`);
