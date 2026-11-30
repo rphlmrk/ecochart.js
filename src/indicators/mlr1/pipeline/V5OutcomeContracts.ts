@@ -610,7 +610,7 @@ export interface V5CandidateOutcomeRow extends V5RepresentationRow {
     readonly stop_price: number;
     readonly target_price: number;
     readonly phl_leg_terminal_bar_index: number | null;
-    readonly phl_leg_terminal_reason: 'NONE' | 'PHL_LEG_BROKEN' | 'PHL_LEG_SUPERSEDED' | 'GAP_RESET' | 'END_OF_STREAM';
+    readonly phl_leg_terminal_reason: 'NONE' | 'PHL_LEG_BROKEN' | 'PHL_LEG_SUPERSEDED' | 'GAP_RESET';
     readonly observation_cutoff_bar_index: number;
 
     readonly exit_price_60: number | null;
@@ -638,7 +638,6 @@ export interface V5CandidateOutcomeRow extends V5RepresentationRow {
 export type V5DtfxReductionStatus =
     | 'ACTIVE'
     | 'COMPLETED_BROKEN'
-    | 'COMPLETED_RETESTED_BEFORE_LEG_END'
     | 'CENSORED_LEG_ENDED'
     | 'CENSORED_GAP_RESET'
     | 'CENSORED_EVICTED'
@@ -661,11 +660,11 @@ export interface V5DtfxZoneReductionRecord {
 export interface V5DtfxReducerSummary {
     readonly totalZonesCreated: number;
     readonly zonesCompletedBrokenBeforeBoundary: number;
-    readonly zonesCompletedRetestedBeforeBoundary: number;
     readonly zonesCensoredByLegEnded: number;
     readonly zonesCensoredByGapReset: number;
     readonly zonesCensoredByEviction: number;
     readonly zonesCensoredByEndOfStream: number;
+    readonly zonesWithRetestInteractionCount: number;
     readonly crossLegLifecycleOrOutcomeCount: number;
 }
 

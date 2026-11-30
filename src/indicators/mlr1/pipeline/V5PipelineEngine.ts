@@ -44,6 +44,7 @@ import {
     assertV5RepresentationZeroTierCLeakage,
     computeV5PhlDsOverlapRatio,
     isV5PhlDsAligned,
+    validateV5ZoneLifecycleRecord,
     V5_DATASET_VERSION,
     V5_MAX_HORIZON_BARS,
     V5_STOP_ATR_MULT,
@@ -76,15 +77,20 @@ export class V5DtfxZoneLifecycleReducer {
         dtfxEvents: readonly V5DTFXLifecycleEvent[],
         activeLegByTf: Readonly<Record<V5ZoneTimeframe, string | null>>
     ): void {
-        // Atomic pre-validation pass over a staged simulation before mutating reducer state
         const simRecords = new Map(this.records);
         const simActiveIds = new Set(this.activeZoneIds);
         const simLastBar = new Map(this.lastEventBarByZoneId);
 
         for (const ev of dtfxEvents) {
+            validateV5ZoneLifecycleRecord(ev);
             if (ev.source !== 'DTFX_STRICTCBC') {
                 throw new Error(`V5 Reducer Error: expected DTFX_STRICTCBC source, got '${String(ev.source)}'.`);
             }
+            if (!Number.isSafeInteger(ev.createdBaseBarIndex) || ev.createdBaseBarIndex < 0 ||
+                !Number.isSafeInteger(ev.confirmationBaseBarIndex) || ev.confirmationBaseBarIndex < 0) {
+                throw new Error(`V5 Reducer Error: non-safe-integer bar indices on '${ev.zoneId}'.`);
+            }
+
             if (ev.eventType === 'CREATED') {
                 if (simRecords.has(ev.zoneId)) {
                     throw new Error(`V5 Reducer Error: duplicate DTFX CREATED for '${ev.zoneId}'.`);
@@ -92,8 +98,10 @@ export class V5DtfxZoneLifecycleReducer {
                 if (ev.phlLegId === null || ev.phlLegId !== activeLegByTf[ev.zoneTimeframe]) {
                     throw new Error(`V5 Reducer Error: DTFX zone '${ev.zoneId}' created with cross-leg/null phlLegId.`);
                 }
-                if (ev.confirmationBaseBarIndex !== ev.createdBaseBarIndex || ev.retestCount !== 0) {
-                    throw new Error(`V5 Reducer Error: invalid CREATED bar/retestCount on '${ev.zoneId}'.`);
+                if (ev.confirmationBaseBarIndex !== ev.createdBaseBarIndex ||
+                    ev.confirmationTimestamp !== ev.createdConfirmationTimestamp ||
+                    ev.retestCount !== 0) {
+                    throw new Error(`V5 Reducer Error: invalid CREATED bar/timestamp/retestCount on '${ev.zoneId}'.`);
                 }
                 simRecords.set(ev.zoneId, Object.freeze({
                     zoneId: ev.zoneId,
@@ -120,11 +128,17 @@ export class V5DtfxZoneLifecycleReducer {
             if (!simActiveIds.has(ev.zoneId)) {
                 throw new Error(`V5 Reducer Error: '${ev.eventType}' on already-terminated DTFX zone '${ev.zoneId}'.`);
             }
-            const prevBar = simLastBar.get(ev.zoneId)!;
-            if (ev.confirmationBaseBarIndex < prevBar || ev.confirmationBaseBarIndex < existing.createdBaseBarIndex) {
+            if (ev.zoneTimeframe !== existing.zoneTimeframe || ev.zoneSide !== existing.zoneSide) {
                 throw new Error(
-                    `V5 Reducer Error: non-monotonic '${ev.eventType}' bar (${ev.confirmationBaseBarIndex} < ${prevBar}) on '${ev.zoneId}'.`
+                    `V5 Reducer Error: '${ev.eventType}' timeframe/side (${ev.zoneTimeframe}/${ev.zoneSide}) !== original (${existing.zoneTimeframe}/${existing.zoneSide}).`
                 );
+            }
+            if (ev.createdBaseBarIndex !== existing.createdBaseBarIndex) {
+                throw new Error(`V5 Reducer Error: '${ev.eventType}' createdBaseBarIndex mismatch on '${ev.zoneId}'.`);
+            }
+            const prevBar = simLastBar.get(ev.zoneId)!;
+            if (ev.confirmationBaseBarIndex < existing.createdBaseBarIndex) {
+                throw new Error(`V5 Reducer Error: '${ev.eventType}' predates creation on '${ev.zoneId}'.`);
             }
 
             if (ev.eventType === 'RETESTED') {
@@ -144,8 +158,8 @@ export class V5DtfxZoneLifecycleReducer {
                 if (ev.phlLegId !== existing.phlLegId || activeLegByTf[ev.zoneTimeframe] !== existing.phlLegId) {
                     throw new Error(`V5 Reducer Error: DTFX break '${ev.zoneId}' crossed PHL boundary.`);
                 }
-                if (ev.confirmationBaseBarIndex <= existing.createdBaseBarIndex) {
-                    throw new Error(`V5 Reducer Error: BROKEN cannot occur on creation bar '${ev.zoneId}'.`);
+                if (ev.confirmationBaseBarIndex <= prevBar || ev.confirmationBaseBarIndex <= existing.createdBaseBarIndex) {
+                    throw new Error(`V5 Reducer Error: BROKEN bar (${ev.confirmationBaseBarIndex}) must strictly follow latest event (${prevBar}) on '${ev.zoneId}'.`);
                 }
                 simRecords.set(ev.zoneId, Object.freeze({
                     ...existing,
@@ -157,29 +171,33 @@ export class V5DtfxZoneLifecycleReducer {
                 simLastBar.set(ev.zoneId, ev.confirmationBaseBarIndex);
             } else if (ev.eventType === 'LEG_ENDED') {
                 if (ev.phlLegId === null || ev.phlLegId !== existing.phlLegId) {
-                    throw new Error(
-                        `V5 Reducer Error: LEG_ENDED phlLegId '${String(ev.phlLegId)}' !== original '${String(existing.phlLegId)}'.`
-                    );
+                    throw new Error(`V5 Reducer Error: LEG_ENDED phlLegId '${String(ev.phlLegId)}' !== original '${String(existing.phlLegId)}'.`);
                 }
                 if (activeLegByTf[ev.zoneTimeframe] === existing.phlLegId) {
-                    throw new Error(
-                        `V5 Reducer Error: LEG_ENDED on '${ev.zoneId}' while leg '${existing.phlLegId}' is still active.`
-                    );
+                    throw new Error(`V5 Reducer Error: LEG_ENDED on '${ev.zoneId}' while leg '${existing.phlLegId}' is still active.`);
                 }
-                const status = existing.retestCountWithinLeg > 0
-                    ? 'COMPLETED_RETESTED_BEFORE_LEG_END'
-                    : 'CENSORED_LEG_ENDED';
+                if (ev.confirmationBaseBarIndex <= prevBar) {
+                    throw new Error(`V5 Reducer Error: LEG_ENDED bar (${ev.confirmationBaseBarIndex}) must strictly follow latest event (${prevBar}) on '${ev.zoneId}'.`);
+                }
                 simRecords.set(ev.zoneId, Object.freeze({
                     ...existing,
                     terminalBaseBarIndex: ev.confirmationBaseBarIndex,
                     terminalEventType: 'LEG_ENDED',
-                    reductionStatus: status
+                    reductionStatus: 'CENSORED_LEG_ENDED'
                 }));
                 simActiveIds.delete(ev.zoneId);
                 simLastBar.set(ev.zoneId, ev.confirmationBaseBarIndex);
             } else if (ev.eventType === 'GAP_RESET') {
                 if (ev.phlLegId !== existing.phlLegId) {
                     throw new Error(`V5 Reducer Error: GAP_RESET phlLegId mismatch on '${ev.zoneId}'.`);
+                }
+                if (activeLegByTf[ev.zoneTimeframe] !== null) {
+                    throw new Error(
+                        `V5 Reducer Error: GAP_RESET on '${ev.zoneId}' requires ${ev.zoneTimeframe} PHL leg reset to null (got '${activeLegByTf[ev.zoneTimeframe]}').`
+                    );
+                }
+                if (ev.confirmationBaseBarIndex <= prevBar) {
+                    throw new Error(`V5 Reducer Error: GAP_RESET bar (${ev.confirmationBaseBarIndex}) must strictly follow latest event (${prevBar}) on '${ev.zoneId}'.`);
                 }
                 simRecords.set(ev.zoneId, Object.freeze({
                     ...existing,
@@ -190,8 +208,14 @@ export class V5DtfxZoneLifecycleReducer {
                 simActiveIds.delete(ev.zoneId);
                 simLastBar.set(ev.zoneId, ev.confirmationBaseBarIndex);
             } else if (ev.eventType === 'EVICTED') {
-                if (ev.phlLegId !== existing.phlLegId) {
-                    throw new Error(`V5 Reducer Error: EVICTED phlLegId mismatch on '${ev.zoneId}'.`);
+                // EVICTED occurs on capacity overflow during active leg stepping (same-bar RETESTED -> EVICTED is permitted)
+                if (ev.phlLegId === null || ev.phlLegId !== existing.phlLegId || activeLegByTf[ev.zoneTimeframe] !== existing.phlLegId) {
+                    throw new Error(
+                        `V5 Reducer Error: EVICTED cannot terminate zone '${ev.zoneId}' outside active leg '${String(activeLegByTf[ev.zoneTimeframe])}'.`
+                    );
+                }
+                if (ev.confirmationBaseBarIndex < prevBar) {
+                    throw new Error(`V5 Reducer Error: EVICTED bar (${ev.confirmationBaseBarIndex}) precedes latest event (${prevBar}) on '${ev.zoneId}'.`);
                 }
                 simRecords.set(ev.zoneId, Object.freeze({
                     ...existing,
@@ -216,14 +240,19 @@ export class V5DtfxZoneLifecycleReducer {
     }
 
     public finalizeEndOfStream(lastBarIndex: number): void {
+        if (!Number.isSafeInteger(lastBarIndex) || lastBarIndex < 0) {
+            throw new Error(`V5 Reducer EOS Error: invalid lastBarIndex ${String(lastBarIndex)}.`);
+        }
+        for (const [zId, bar] of this.lastEventBarByZoneId.entries()) {
+            if (bar > lastBarIndex) {
+                throw new Error(`V5 Reducer EOS Error: zone '${zId}' has event bar ${bar} > lastBarIndex ${lastBarIndex}.`);
+            }
+        }
         for (const zId of this.activeZoneIds) {
             const existing = this.records.get(zId)!;
-            const prevBar = this.lastEventBarByZoneId.get(zId) ?? existing.createdBaseBarIndex;
-            const termBar = Math.max(prevBar, lastBarIndex);
-            // Every active zone at end-of-stream is CENSORED_END_OF_STREAM regardless of retestCountWithinLeg
             this.records.set(zId, Object.freeze({
                 ...existing,
-                terminalBaseBarIndex: termBar,
+                terminalBaseBarIndex: lastBarIndex,
                 terminalEventType: null,
                 reductionStatus: 'CENSORED_END_OF_STREAM'
             }));
@@ -237,15 +266,15 @@ export class V5DtfxZoneLifecycleReducer {
 
     public getSummary(): V5DtfxReducerSummary {
         let zonesCompletedBrokenBeforeBoundary = 0;
-        let zonesCompletedRetestedBeforeBoundary = 0;
         let zonesCensoredByLegEnded = 0;
         let zonesCensoredByGapReset = 0;
         let zonesCensoredByEviction = 0;
         let zonesCensoredByEndOfStream = 0;
+        let zonesWithRetestInteractionCount = 0;
 
         for (const r of this.records.values()) {
+            if (r.retestCountWithinLeg > 0) zonesWithRetestInteractionCount++;
             if (r.reductionStatus === 'COMPLETED_BROKEN') zonesCompletedBrokenBeforeBoundary++;
-            else if (r.reductionStatus === 'COMPLETED_RETESTED_BEFORE_LEG_END') zonesCompletedRetestedBeforeBoundary++;
             else if (r.reductionStatus === 'CENSORED_LEG_ENDED') zonesCensoredByLegEnded++;
             else if (r.reductionStatus === 'CENSORED_GAP_RESET') zonesCensoredByGapReset++;
             else if (r.reductionStatus === 'CENSORED_EVICTED') zonesCensoredByEviction++;
@@ -255,11 +284,11 @@ export class V5DtfxZoneLifecycleReducer {
         return Object.freeze({
             totalZonesCreated: this.records.size,
             zonesCompletedBrokenBeforeBoundary,
-            zonesCompletedRetestedBeforeBoundary,
             zonesCensoredByLegEnded,
             zonesCensoredByGapReset,
             zonesCensoredByEviction,
             zonesCensoredByEndOfStream,
+            zonesWithRetestInteractionCount,
             crossLegLifecycleOrOutcomeCount: 0
         });
     }
@@ -465,19 +494,45 @@ export class V5PhlBoundaryOutcomeTracker {
     private readonly countsByTimeframe: Record<V5ZoneTimeframe, number> = { '1m': 0, '3m': 0, '5m': 0 };
 
     private recordFinalizedRow(row: V5CandidateOutcomeRow, out: V5CandidateOutcomeRow[]): void {
+        if (!Number.isSafeInteger(row.entry_bar_index) || row.entry_bar_index < 0 ||
+            !Number.isSafeInteger(row.observation_cutoff_bar_index) || row.observation_cutoff_bar_index < 0) {
+            this.crossLegCount++;
+            throw new Error(`V5 Outcome Index Error: invalid entry/cutoff bar index on '${row.v5_event_id}'.`);
+        }
+        if (row.observation_cutoff_bar_index < row.entry_bar_index) {
+            this.crossLegCount++;
+            throw new Error(`V5 Outcome Error: observation_cutoff_bar_index < entry_bar_index on '${row.v5_event_id}'.`);
+        }
         if (row.resolved_bar_index_60 > row.observation_cutoff_bar_index ||
             row.resolved_bar_index_120 > row.observation_cutoff_bar_index ||
             row.resolved_bar_index_180 > row.observation_cutoff_bar_index) {
             this.crossLegCount++;
             throw new Error(`V5 Outcome Cutoff Error on '${row.v5_event_id}'.`);
         }
-        if (row.phl_leg_terminal_bar_index !== null) {
-            const validBound = row.observation_cutoff_bar_index <= row.phl_leg_terminal_bar_index;
-            if (!validBound) {
+        if (row.phl_leg_terminal_reason === 'NONE') {
+            if (row.phl_leg_terminal_bar_index !== null) {
+                this.crossLegCount++;
+                throw new Error(`V5 Outcome Terminal Error: NONE reason requires null phl_leg_terminal_bar_index on '${row.v5_event_id}'.`);
+            }
+        } else {
+            if (row.phl_leg_terminal_bar_index === null ||
+                !Number.isSafeInteger(row.phl_leg_terminal_bar_index) ||
+                row.phl_leg_terminal_bar_index < 0 ||
+                row.phl_leg_terminal_bar_index < row.entry_bar_index) {
+                this.crossLegCount++;
+                throw new Error(`V5 Outcome Terminal Error: invalid phl_leg_terminal_bar_index on '${row.v5_event_id}'.`);
+            }
+            if (row.phl_leg_terminal_reason === 'GAP_RESET') {
+                if (row.observation_cutoff_bar_index >= row.phl_leg_terminal_bar_index) {
+                    this.crossLegCount++;
+                    throw new Error(`V5 Outcome Gap Error: GAP_RESET cutoff must precede gap bar on '${row.v5_event_id}'.`);
+                }
+            } else if (row.observation_cutoff_bar_index > row.phl_leg_terminal_bar_index) {
                 this.crossLegCount++;
                 throw new Error(`V5 Outcome Cross-Leg Error on '${row.v5_event_id}'.`);
             }
         }
+
         const cSum = row.censored_60 + row.censored_120 + row.censored_180;
         if (cSum === 0) this.completedAll++;
         else if (cSum === 3) this.fullyCensored++;
@@ -649,14 +704,33 @@ export class V5PhlBoundaryOutcomeTracker {
         });
     }
 
-    public finalizeEndOfStream(totalAcceptedBars: number): {
+    public finalizeEmptyAccounting(): V5CandidateOutcomeAccounting {
+        return Object.freeze({
+            totalCandidateEvents: this.totalCandidates,
+            excludedMissingNextOpen: this.excludedMissingNextOpen,
+            excludedUnwarmedAtr: this.excludedUnwarmedAtr,
+            eligibleCandidateRows: this.eligibleRows,
+            candidatesCompletedAllHorizons: this.completedAll,
+            candidatesPartiallyCensored: this.partiallyCensored,
+            candidatesFullyCensored: this.fullyCensored,
+            crossLegOutcomeCount: this.crossLegCount,
+            countsByTimeframe: Object.freeze({ ...this.countsByTimeframe })
+        });
+    }
+
+    public finalizeEndOfStream(lastBarIndex: number): {
         readonly remainingRows: readonly V5CandidateOutcomeRow[];
         readonly accounting: V5CandidateOutcomeAccounting;
     } {
-        const lastBar = Math.max(0, totalAcceptedBars - 1);
+        if (!Number.isSafeInteger(lastBarIndex) || lastBarIndex < 0) {
+            throw new Error(`V5 Outcome EOS Error: invalid lastBarIndex ${String(lastBarIndex)}.`);
+        }
         const finalized: V5CandidateOutcomeRow[] = [];
         for (const ev of this.pending) {
-            if (ev.entryBar >= totalAcceptedBars) {
+            if (ev.candidate.confirmationBarIndex > lastBarIndex) {
+                throw new Error(`V5 Outcome EOS Error: candidate '${ev.candidate.eventId}' exceeds lastBarIndex ${lastBarIndex}.`);
+            }
+            if (ev.entryBar > lastBarIndex) {
                 this.excludedMissingNextOpen++;
                 continue;
             }
@@ -670,28 +744,18 @@ export class V5PhlBoundaryOutcomeTracker {
                 if (ev.resolvedBarrier) {
                     return makeCompletedHorizonSnap(isBull, true, ev.barrierExitPrice, ev.barrierKind, ev.barrierHitBar, ev.barrierExitPrice, ev.entryPrice, ev.risk);
                 }
-                return makeCensoredHorizonSnap(lastBar, 'END_OF_STREAM');
+                return makeCensoredHorizonSnap(lastBarIndex, 'END_OF_STREAM');
             };
             ev.snap60 = fillOrCensor(ev.snap60);
             ev.snap120 = fillOrCensor(ev.snap120);
             ev.snap180 = fillOrCensor(ev.snap180);
-            this.recordFinalizedRow(buildOutcomeRow(ev, null, 'END_OF_STREAM', lastBar), finalized);
+            this.recordFinalizedRow(buildOutcomeRow(ev, null, 'NONE', lastBarIndex), finalized);
         }
         this.pending.length = 0;
 
         return {
             remainingRows: Object.freeze(finalized),
-            accounting: Object.freeze({
-                totalCandidateEvents: this.totalCandidates,
-                excludedMissingNextOpen: this.excludedMissingNextOpen,
-                excludedUnwarmedAtr: this.excludedUnwarmedAtr,
-                eligibleCandidateRows: this.eligibleRows,
-                candidatesCompletedAllHorizons: this.completedAll,
-                candidatesPartiallyCensored: this.partiallyCensored,
-                candidatesFullyCensored: this.fullyCensored,
-                crossLegOutcomeCount: this.crossLegCount,
-                countsByTimeframe: Object.freeze({ ...this.countsByTimeframe })
-            })
+            accounting: this.finalizeEmptyAccounting()
         };
     }
 }
@@ -1104,8 +1168,22 @@ export class V5PipelineRunner {
         );
         this.dtfxState = dtfxRes.nextState;
 
-        // 6. Update DTFX lifecycle reducer
-        this.dtfxReducer.applyEvents(dtfxRes.lifecycleEvents, {
+        // 6. Update DTFX lifecycle reducer in per-timeframe causal phase order (timeframes are independent: LEG_ENDED -> BROKEN/GAP_RESET -> CREATED -> RETESTED -> EVICTED)
+        const phaseRank: Record<string, number> = {
+            LEG_ENDED: 0,
+            BROKEN: 1,
+            GAP_RESET: 1,
+            CREATED: 2,
+            RETESTED: 3,
+            EVICTED: 4
+        };
+        const causalDtfxEvents = [...dtfxRes.lifecycleEvents].sort((a, b) =>
+            a.confirmationBaseBarIndex - b.confirmationBaseBarIndex ||
+            a.zoneTimeframe.localeCompare(b.zoneTimeframe) ||
+            (phaseRank[a.eventType] ?? 9) - (phaseRank[b.eventType] ?? 9) ||
+            a.lifecycleId.localeCompare(b.lifecycleId)
+        );
+        this.dtfxReducer.applyEvents(causalDtfxEvents, {
             '1m': phlRes.legContexts['1m'].currentPhlLegId,
             '3m': phlRes.legContexts['3m'].currentPhlLegId,
             '5m': phlRes.legContexts['5m'].currentPhlLegId
@@ -1198,8 +1276,17 @@ export class V5PipelineRunner {
         readonly dtfxReducerSummary: V5DtfxReducerSummary;
         readonly dtfxReductionRecords: readonly V5DtfxZoneReductionRecord[];
     } {
-        this.dtfxReducer.finalizeEndOfStream(Math.max(0, this.acceptedCount - 1));
-        const outFin = this.outcomeTracker.finalizeEndOfStream(this.acceptedCount);
+        if (this.acceptedCount === 0) {
+            return Object.freeze({
+                trailingOutcomeRows: Object.freeze([]),
+                candidateAccounting: this.outcomeTracker.finalizeEmptyAccounting(),
+                dtfxReducerSummary: this.dtfxReducer.getSummary(),
+                dtfxReductionRecords: this.dtfxReducer.getAllRecords()
+            });
+        }
+        const lastBarIndex = this.acceptedCount - 1;
+        this.dtfxReducer.finalizeEndOfStream(lastBarIndex);
+        const outFin = this.outcomeTracker.finalizeEndOfStream(lastBarIndex);
         return Object.freeze({
             trailingOutcomeRows: outFin.remainingRows,
             candidateAccounting: outFin.accounting,
