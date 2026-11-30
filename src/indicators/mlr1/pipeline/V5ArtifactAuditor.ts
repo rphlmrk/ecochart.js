@@ -1,0 +1,1017 @@
+import type { DatasetManifest, IntegrityAuditResults } from '../dataset/DatasetManifest';
+import { extractDataQuality, validateCandleOhlcv } from '../dataset/ObservationBackbone';
+import {
+    HTF_DIAGNOSTIC_ALLOWLIST,
+    MTF_COMPLETED_CANDLE_ALLOWLIST,
+    MTF_CONTEXT_ALLOWLIST,
+    TIER_C_V5_QUARANTINE_LIST
+} from '../dataset/DatasetSchema';
+import { ML1_CONFIG_D, ML1_CONFIG_D_3M, ML1_CONFIG_D_5M } from '../ML1FeatureConfigs';
+import { createInitialML1FeatureStateV6, stepML1FeaturesV6, validateML1ConfigV6 } from '../ML1FeatureEngine';
+import type { ML1Candle } from '../ML1FeatureTypes';
+import { validateV4MTFConfig, type ValidatedV4MTFGlobalConfig } from '../mtf/MTFConfig';
+import { createInitialV4MTFState } from '../mtf/MTFState';
+import { stepV4MTFCombined } from '../mtf/MTFFeatureEngine';
+import { alignV4MTFContext } from '../mtf/MTFAligner';
+import type { V4HTFIncompleteDiagnostic, V4MTFState, V4MTFTimeframeContext } from '../mtf/MTFTypes';
+import { parseCsvDocumentCRLF } from './V3ArtifactAuditor';
+import type { V3HorizonOutcomeClass } from './MultiHorizonOutcomeEngine';
+import {
+    getV5Canonical1mFeatureKeys,
+    getV5ContinuousColumns,
+    getV5FileNames,
+    V5_REPRESENTATION_COLUMNS,
+    V5_STRATEGY_EVENT_COLUMNS,
+    validateV5DatasetManifest
+} from './V5CsvSerializer';
+import {
+    auditV5LifecycleArtifacts,
+    V5_ZONE_LIFECYCLE_COLUMNS
+} from './V5LifecycleArtifact';
+import {
+    assertV5RepresentationZeroTierCLeakage,
+    V5_HORIZONS,
+    V5_MAX_HORIZON_BARS,
+    V5_STOP_ATR_MULT,
+    V5_TARGET_R_MULT,
+    V5_TRADE_COST_R,
+    validateV5ZoneLifecycleRecord,
+    type V5CensorReason,
+    type V5Direction,
+    type V5HorizonOutcomeClass,
+    type V5ZoneActivityState,
+    type V5ZoneLifecycleEvent,
+    type V5ZoneLifecycleRecord,
+    type V5ZoneSide,
+    type V5ZoneSource,
+    type V5ZoneTimeframe
+} from './V5OutcomeContracts';
+import { V5_3M5M_MTF_VERSION, V5DtfxZoneLifecycleReducer } from './V5PipelineEngine';
+
+export const V5_REPLAY_TOLERANCE = 1e-12;
+
+export interface V5AuditInput {
+    readonly rawCandles: readonly ML1Candle[];
+    readonly continuousCsv: string;
+    readonly representationCsv: string;
+    readonly strategyEventsCsv: string;
+    readonly lifecycleCsv: string;
+    readonly manifestJson: string;
+    readonly include3m5mMtf?: boolean;
+    readonly allowGaps?: boolean;
+}
+
+const DATA_QUALITY_KEYS = [
+    'isSourceValid', 'hasDataGap', 'isDiscontinuity', 'isDuplicate', 'isOutOfOrder', 'isUnexpectedInterval'
+] as const;
+
+const QUARANTINED_LOWER = new Set(TIER_C_V5_QUARANTINE_LIST.map(k => k.toLowerCase()));
+const VALID_AVAILABILITY = new Set<string>(['UNAVAILABLE', 'WARMING_UP', 'AVAILABLE_VALID', 'STALE']);
+const VALID_V5_OUTCOMES = new Set<string>([
+    'full_target', 'hard_stop', 'timeout_net_gain', 'timeout_net_loss', 'censored'
+]);
+const VALID_CENSOR_REASONS = new Set<string>([
+    'NONE', 'PHL_LEG_BROKEN', 'PHL_LEG_SUPERSEDED', 'GAP_RESET', 'EVICTED', 'END_OF_STREAM'
+]);
+
+const V5_HTF_CANONICAL_FEATURES: ReadonlySet<string> = (() => {
+    const res = stepML1FeaturesV6(
+        { time: 0, open: 100, high: 101, low: 99, close: 100, volume: 100, isSynthetic: false },
+        0,
+        createInitialML1FeatureStateV6(ML1_CONFIG_D_3M),
+        ML1_CONFIG_D_3M
+    );
+    const keys = Object.keys(res.observation.features);
+    if (keys.length !== 147) {
+        throw new Error(`V5ArtifactAuditor Schema Error: expected 147 HTF features, got ${keys.length}.`);
+    }
+    return new Set(keys);
+})();
+
+async function computeUtf8Sha256Hex(text: string): Promise<string> {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+function assertExactPlainObject(obj: unknown, label: string, expectedKeys: readonly string[]): Record<string, unknown> {
+    if (obj === null || typeof obj !== 'object' || Array.isArray(obj) || Object.getPrototypeOf(obj) !== Object.prototype) {
+        throw new Error(`${label} must be a plain object.`);
+    }
+    const keys = Object.keys(obj);
+    if (keys.length !== expectedKeys.length || expectedKeys.some(k => !Object.prototype.hasOwnProperty.call(obj, k))) {
+        throw new Error(`${label} keys mismatch.`);
+    }
+    return obj as Record<string, unknown>;
+}
+
+function assertRecursiveNoQuarantinedKeys(val: unknown, depth = 0): void {
+    if (depth > 4) throw new Error('Nested JSON exceeds max depth.');
+    if (val === null || typeof val === 'string' || typeof val === 'number' || typeof val === 'boolean') return;
+    if (Array.isArray(val)) {
+        for (const item of val) assertRecursiveNoQuarantinedKeys(item, depth + 1);
+        return;
+    }
+    if (typeof val === 'object') {
+        for (const k of Object.keys(val)) {
+            const lower = k.toLowerCase();
+            if (QUARANTINED_LOWER.has(lower) ||
+                /(^|_)(entry_(bar|time|price)|exit|stop|target|net_r|outcome|censored|censor_reason|resolved_bar_index|forward|future|horizon|mfe|mae)(_|$)/.test(lower)) {
+                throw new Error(`Recursive leakage guard rejected '${k}'.`);
+            }
+            assertRecursiveNoQuarantinedKeys((val as Record<string, unknown>)[k], depth + 1);
+        }
+        return;
+    }
+    throw new Error('Unsupported value in nested JSON.');
+}
+
+function parseFiniteNum(raw: string | undefined, label: string): number {
+    if (raw === undefined || raw === '') throw new Error(`Empty numeric '${label}'.`);
+    const n = Number(raw);
+    if (!Number.isFinite(n)) throw new Error(`Non-finite '${label}' (${raw}).`);
+    return n;
+}
+
+function parseIntNonNeg(raw: string | undefined, label: string): number {
+    if (raw === undefined || !/^(?:0|[1-9]\d*)$/.test(raw)) {
+        throw new Error(`Invalid non-negative integer '${label}' (${String(raw)}).`);
+    }
+    const n = Number(raw);
+    if (!Number.isSafeInteger(n) || n < 0) throw new Error(`Unsafe non-negative integer '${label}' (${raw}).`);
+    return n;
+}
+
+function parseNullableIntNonNeg(raw: string | undefined, label: string): number | null {
+    if (raw === undefined || raw === '') return null;
+    return parseIntNonNeg(raw, label);
+}
+
+function parseNullableFiniteNum(raw: string | undefined, label: string): number | null {
+    if (raw === undefined || raw === '') return null;
+    return parseFiniteNum(raw, label);
+}
+
+function parseBoolCell(raw: string | undefined, label: string): boolean {
+    if (raw === 'true') return true;
+    if (raw === 'false') return false;
+    throw new Error(`Invalid boolean '${label}' (${String(raw)}).`);
+}
+
+function validateHtfJsonPair(
+    ctxStr: string,
+    diagStr: string,
+    expectedTf: '3m' | '5m',
+    obsTs: number,
+    expectedCtx: V4MTFTimeframeContext,
+    expectedDiag: V4HTFIncompleteDiagnostic | null
+): void {
+    const durationMs = expectedTf === '3m' ? 180_000 : 300_000;
+    const expectedSrcCount = expectedTf === '3m' ? 3 : 5;
+
+    const ctxRaw = JSON.parse(ctxStr);
+    assertRecursiveNoQuarantinedKeys(ctxRaw);
+    const ctx = assertExactPlainObject(ctxRaw, `context${expectedTf}`, MTF_CONTEXT_ALLOWLIST);
+    if (ctx['timeframe'] !== expectedTf ||
+        typeof ctx['isAvailable'] !== 'boolean' ||
+        typeof ctx['isWarmupComplete'] !== 'boolean' ||
+        !VALID_AVAILABILITY.has(String(ctx['availabilityStatus']))) {
+        throw new Error(`invalid context${expectedTf} status`);
+    }
+    const featObj = ctx['features'] as Record<string, unknown>;
+    const valObj = ctx['validity'] as Record<string, unknown>;
+    if (!featObj || typeof featObj !== 'object' || Array.isArray(featObj) ||
+        !valObj || typeof valObj !== 'object' || Array.isArray(valObj)) {
+        throw new Error(`context${expectedTf} features/validity must be plain objects`);
+    }
+    let lastCompletedOpen: number | null = null;
+    if (ctx['lastCompletedCandle'] === null) {
+        if (ctx['lastCompletedOpenTimestamp'] !== null || ctx['lastCompletedCloseTimestamp'] !== null ||
+            ctx['contextAgeMs'] !== null || ctx['isAvailable'] !== false ||
+            ctx['availabilityStatus'] !== 'UNAVAILABLE' || ctx['isWarmupComplete'] !== false ||
+            Object.keys(featObj).length !== 0 || Object.keys(valObj).length !== 0) {
+            throw new Error(`null context${expectedTf}.lastCompletedCandle must have empty metadata`);
+        }
+    } else {
+        const mc = assertExactPlainObject(ctx['lastCompletedCandle'], `context${expectedTf}.lastCompletedCandle`, MTF_COMPLETED_CANDLE_ALLOWLIST);
+        const mcOpen = mc['openTimestamp'] as number;
+        const mcClose = mc['closeTimestamp'] as number;
+        const mcO = mc['open'] as number;
+        const mcH = mc['high'] as number;
+        const mcL = mc['low'] as number;
+        const mcC = mc['close'] as number;
+        const mcV = mc['volume'] as number;
+        if (mc['timeframe'] !== expectedTf || mc['completeness'] !== 'COMPLETE' ||
+            !Number.isSafeInteger(mcOpen) || mcOpen < 0 || mcOpen % durationMs !== 0 ||
+            mcClose !== mcOpen + durationMs || mcClose > obsTs ||
+            ctx['lastCompletedOpenTimestamp'] !== mcOpen || ctx['lastCompletedCloseTimestamp'] !== mcClose ||
+            ctx['contextAgeMs'] !== obsTs - mcClose || mc['sourceObservationCount'] !== expectedSrcCount ||
+            typeof mcO !== 'number' || !Number.isFinite(mcO) || mcO <= 0 ||
+            typeof mcH !== 'number' || !Number.isFinite(mcH) || mcH <= 0 ||
+            typeof mcL !== 'number' || !Number.isFinite(mcL) || mcL <= 0 ||
+            typeof mcC !== 'number' || !Number.isFinite(mcC) || mcC <= 0 ||
+            typeof mcV !== 'number' || !Number.isFinite(mcV) || mcV < 0 ||
+            mcH < mcL || mcH < Math.max(mcO, mcC) || mcL > Math.min(mcO, mcC)) {
+            throw new Error(`invalid/non-causal context${expectedTf}.lastCompletedCandle`);
+        }
+        const expectedAvail = ctx['availabilityStatus'] === 'WARMING_UP' || ctx['availabilityStatus'] === 'AVAILABLE_VALID';
+        if (ctx['isAvailable'] !== expectedAvail ||
+            ctx['isWarmupComplete'] !== (ctx['availabilityStatus'] === 'AVAILABLE_VALID')) {
+            throw new Error(`inconsistent context${expectedTf} availability/warmup status`);
+        }
+        lastCompletedOpen = mcOpen;
+        if (Object.keys(featObj).length !== V5_HTF_CANONICAL_FEATURES.size ||
+            Object.keys(valObj).length !== V5_HTF_CANONICAL_FEATURES.size) {
+            throw new Error(`context${expectedTf} must have exactly 147 features`);
+        }
+        for (const fk of V5_HTF_CANONICAL_FEATURES) {
+            if (!Object.prototype.hasOwnProperty.call(featObj, fk) || !Object.prototype.hasOwnProperty.call(valObj, fk) ||
+                typeof featObj[fk] !== 'number' || !Number.isFinite(featObj[fk] as number) || typeof valObj[fk] !== 'boolean') {
+                throw new Error(`context${expectedTf} invalid/missing '${fk}'`);
+            }
+        }
+    }
+
+    if (ctx['isAvailable'] !== expectedCtx.isAvailable ||
+        ctx['availabilityStatus'] !== expectedCtx.availabilityStatus ||
+        ctx['isWarmupComplete'] !== expectedCtx.isWarmupComplete ||
+        ctx['lastCompletedOpenTimestamp'] !== expectedCtx.lastCompletedOpenTimestamp ||
+        ctx['lastCompletedCloseTimestamp'] !== expectedCtx.lastCompletedCloseTimestamp ||
+        ctx['contextAgeMs'] !== expectedCtx.contextAgeMs) {
+        throw new Error(`REPLAY_MISMATCH: context${expectedTf} metadata diverges from independent MTF replay`);
+    }
+    if (expectedCtx.lastCompletedCandle === null) {
+        if (ctx['lastCompletedCandle'] !== null) {
+            throw new Error(`REPLAY_MISMATCH: context${expectedTf}.lastCompletedCandle expected null`);
+        }
+    } else {
+        const mc = ctx['lastCompletedCandle'] as Record<string, unknown>;
+        const ec = expectedCtx.lastCompletedCandle;
+        if (!mc || mc['openTimestamp'] !== ec.openTimestamp || mc['closeTimestamp'] !== ec.closeTimestamp ||
+            mc['sourceObservationCount'] !== ec.sourceObservationCount ||
+            Math.abs((mc['open'] as number) - ec.open) > V5_REPLAY_TOLERANCE ||
+            Math.abs((mc['high'] as number) - ec.high) > V5_REPLAY_TOLERANCE ||
+            Math.abs((mc['low'] as number) - ec.low) > V5_REPLAY_TOLERANCE ||
+            Math.abs((mc['close'] as number) - ec.close) > V5_REPLAY_TOLERANCE ||
+            Math.abs((mc['volume'] as number) - ec.volume) > V5_REPLAY_TOLERANCE) {
+            throw new Error(`REPLAY_MISMATCH: context${expectedTf}.lastCompletedCandle diverges from independent MTF replay`);
+        }
+        for (const fk of V5_HTF_CANONICAL_FEATURES) {
+            if (Math.abs((featObj[fk] as number) - expectedCtx.features[fk]) > V5_REPLAY_TOLERANCE ||
+                valObj[fk] !== expectedCtx.validity[fk]) {
+                throw new Error(`REPLAY_MISMATCH: context${expectedTf} feature '${fk}' diverges from independent MTF replay`);
+            }
+        }
+    }
+
+    const diagRaw = JSON.parse(diagStr);
+    if (diagRaw !== null) {
+        assertRecursiveNoQuarantinedKeys(diagRaw);
+        const diag = assertExactPlainObject(diagRaw, `htf${expectedTf}Diagnostic`, HTF_DIAGNOSTIC_ALLOWLIST);
+        const dOpen = diag['openTimestamp'] as number;
+        const dClose = diag['closeTimestamp'] as number;
+        const actualSrc = diag['actualSourceCount'] as number;
+        const dup = diag['duplicateCount'] as number;
+        const inv = diag['invalidSourceCount'] as number;
+        const missing = diag['missingTimestamps'] as unknown[];
+        const comp = String(diag['completeness']);
+        if (diag['timeframe'] !== expectedTf ||
+            typeof dOpen !== 'number' || !Number.isSafeInteger(dOpen) || dOpen < 0 || dOpen % durationMs !== 0 ||
+            typeof dClose !== 'number' || !Number.isSafeInteger(dClose) || dClose !== dOpen + durationMs || dClose > obsTs ||
+            diag['expectedSourceCount'] !== expectedSrcCount ||
+            typeof actualSrc !== 'number' || !Number.isSafeInteger(actualSrc) || actualSrc < 0 || actualSrc > expectedSrcCount ||
+            typeof dup !== 'number' || !Number.isSafeInteger(dup) || dup < 0 ||
+            typeof inv !== 'number' || !Number.isSafeInteger(inv) || inv < 0 ||
+            !Array.isArray(missing) || actualSrc + missing.length !== expectedSrcCount) {
+            throw new Error(`invalid htf${expectedTf}Diagnostic`);
+        }
+        if (comp !== 'INCOMPLETE_MISSING' && comp !== 'INCOMPLETE_DUPLICATE' && comp !== 'INCOMPLETE_INVALID') {
+            throw new Error(`htf${expectedTf}Diagnostic invalid completeness '${comp}'`);
+        }
+        if (inv > 0 && comp !== 'INCOMPLETE_INVALID') throw new Error('diag precedence');
+        if (inv === 0 && dup > 0 && comp !== 'INCOMPLETE_DUPLICATE') throw new Error('diag precedence');
+        if (comp === 'INCOMPLETE_INVALID' && inv <= 0) throw new Error('INCOMPLETE_INVALID requires invalidSourceCount > 0');
+        if (comp === 'INCOMPLETE_DUPLICATE' && (inv !== 0 || dup <= 0)) throw new Error('INCOMPLETE_DUPLICATE requires dup > 0 and inv === 0');
+        if (comp === 'INCOMPLETE_MISSING' && (inv !== 0 || dup !== 0 || missing.length === 0 || actualSrc >= expectedSrcCount)) {
+            throw new Error('INCOMPLETE_MISSING requires missing timestamps with zero dup/inv');
+        }
+        let prevMt = -1;
+        for (const mt of missing) {
+            if (typeof mt !== 'number' || !Number.isSafeInteger(mt) ||
+                mt < dOpen || mt >= dClose || (mt - dOpen) % 60_000 !== 0 ||
+                (prevMt !== -1 && mt <= prevMt)) {
+                throw new Error(`invalid/unsorted/duplicate missingTimestamp inside htf${expectedTf}Diagnostic`);
+            }
+            prevMt = mt;
+        }
+        if (lastCompletedOpen !== null && dClose > lastCompletedOpen) {
+            throw new Error(`htf${expectedTf}Diagnostic post-dates active candle`);
+        }
+    }
+
+    if (expectedDiag === null) {
+        if (diagRaw !== null) {
+            throw new Error(`REPLAY_MISMATCH: htf${expectedTf}Diagnostic expected null`);
+        }
+    } else {
+        if (diagRaw === null) {
+            throw new Error(`REPLAY_MISMATCH: htf${expectedTf}Diagnostic expected non-null`);
+        }
+        const diag = diagRaw as Record<string, unknown>;
+        const missing = diag['missingTimestamps'] as number[];
+        if (diag['timeframe'] !== expectedDiag.timeframe ||
+            diag['openTimestamp'] !== expectedDiag.openTimestamp ||
+            diag['closeTimestamp'] !== expectedDiag.closeTimestamp ||
+            diag['expectedSourceCount'] !== expectedDiag.expectedSourceCount ||
+            diag['actualSourceCount'] !== expectedDiag.actualSourceCount ||
+            diag['duplicateCount'] !== expectedDiag.duplicateCount ||
+            diag['invalidSourceCount'] !== expectedDiag.invalidSourceCount ||
+            diag['completeness'] !== expectedDiag.completeness ||
+            missing.length !== expectedDiag.missingTimestamps.length ||
+            missing.some((mt, i) => mt !== expectedDiag.missingTimestamps[i])) {
+            throw new Error(`REPLAY_MISMATCH: htf${expectedTf}Diagnostic diverges from independent MTF replay`);
+        }
+    }
+}
+
+function buildReplayMtfConfig(symbol: string): ValidatedV4MTFGlobalConfig {
+    return validateV4MTFConfig({
+        symbol,
+        baseTimeframe: '1m',
+        config3m: {
+            timeframe: '3m',
+            durationMs: 180_000,
+            alignment: 'UTC_HALF_OPEN',
+            expectedSourceIntervalMs: 60_000,
+            gapPolicy: 'REJECT_AND_RESET',
+            featureConfig: validateML1ConfigV6({
+                ...ML1_CONFIG_D_3M,
+                symbol,
+                emaPeriods: [...ML1_CONFIG_D_3M.emaPeriods],
+                atrPeriods: [...ML1_CONFIG_D_3M.atrPeriods],
+                rollingRangePeriods: [...ML1_CONFIG_D_3M.rollingRangePeriods],
+                momentumPeriods: [...ML1_CONFIG_D_3M.momentumPeriods],
+                volumeSmaPeriods: [...ML1_CONFIG_D_3M.volumeSmaPeriods],
+                cciPeriods: [...ML1_CONFIG_D_3M.cciPeriods],
+                volumeCandleSizePeriods: [],
+                smaPeriods: [...ML1_CONFIG_D_3M.smaPeriods]
+            })
+        },
+        config5m: {
+            timeframe: '5m',
+            durationMs: 300_000,
+            alignment: 'UTC_HALF_OPEN',
+            expectedSourceIntervalMs: 60_000,
+            gapPolicy: 'REJECT_AND_RESET',
+            featureConfig: validateML1ConfigV6({
+                ...ML1_CONFIG_D_5M,
+                symbol,
+                emaPeriods: [...ML1_CONFIG_D_5M.emaPeriods],
+                atrPeriods: [...ML1_CONFIG_D_5M.atrPeriods],
+                rollingRangePeriods: [...ML1_CONFIG_D_5M.rollingRangePeriods],
+                momentumPeriods: [...ML1_CONFIG_D_5M.momentumPeriods],
+                volumeSmaPeriods: [...ML1_CONFIG_D_5M.volumeSmaPeriods],
+                cciPeriods: [...ML1_CONFIG_D_5M.cciPeriods],
+                volumeCandleSizePeriods: [],
+                smaPeriods: [...ML1_CONFIG_D_5M.smaPeriods]
+            })
+        }
+    });
+}
+
+function parseLifecycleRecordRow(cells: readonly string[]): V5ZoneLifecycleRecord {
+    const m = new Map<string, string>();
+    for (let i = 0; i < V5_ZONE_LIFECYCLE_COLUMNS.length; i++) {
+        m.set(V5_ZONE_LIFECYCLE_COLUMNS[i], cells[i]);
+    }
+    const rec: V5ZoneLifecycleRecord = {
+        lifecycleId: m.get('lifecycleId')!,
+        zoneId: m.get('zoneId')!,
+        symbol: m.get('symbol')!,
+        source: m.get('source')! as V5ZoneSource,
+        zoneTimeframe: m.get('zoneTimeframe')! as V5ZoneTimeframe,
+        zoneSide: m.get('zoneSide')! as V5ZoneSide,
+        zoneDirection: m.get('zoneDirection')! as V5Direction,
+        eventType: m.get('eventType')! as V5ZoneLifecycleEvent,
+        eventDirection: m.get('eventDirection') === '' ? null : (m.get('eventDirection')! as V5Direction),
+        zoneActivity: m.get('zoneActivity')! as V5ZoneActivityState,
+        eventRole: 'ZONE_LIFECYCLE',
+        outcomeEligible: false,
+        retestCount: parseIntNonNeg(m.get('retestCount'), 'retestCount'),
+        retestEpisodeId: m.get('retestEpisodeId') === '' ? null : m.get('retestEpisodeId')!,
+        zoneTop: parseFiniteNum(m.get('zoneTop'), 'zoneTop'),
+        zoneBot: parseFiniteNum(m.get('zoneBot'), 'zoneBot'),
+        createdSourceTimestamp: parseIntNonNeg(m.get('createdSourceTimestamp'), 'createdSourceTimestamp'),
+        createdConfirmationTimestamp: parseIntNonNeg(m.get('createdConfirmationTimestamp'), 'createdConfirmationTimestamp'),
+        confirmationTimestamp: parseIntNonNeg(m.get('confirmationTimestamp'), 'confirmationTimestamp'),
+        createdBaseBarIndex: parseIntNonNeg(m.get('createdBaseBarIndex'), 'createdBaseBarIndex'),
+        confirmationBaseBarIndex: parseIntNonNeg(m.get('confirmationBaseBarIndex'), 'confirmationBaseBarIndex'),
+        createdNativeBarIndex: parseIntNonNeg(m.get('createdNativeBarIndex'), 'createdNativeBarIndex'),
+        confirmationNativeBarIndex: parseIntNonNeg(m.get('confirmationNativeBarIndex'), 'confirmationNativeBarIndex'),
+        zoneAgeBaseBars: parseIntNonNeg(m.get('zoneAgeBaseBars'), 'zoneAgeBaseBars'),
+        zoneAgeNativeBars: parseIntNonNeg(m.get('zoneAgeNativeBars'), 'zoneAgeNativeBars'),
+        touchDepthNormRaw: parseNullableFiniteNum(m.get('touchDepthNormRaw'), 'touchDepthNormRaw'),
+        touchDepthNormClamped: parseNullableFiniteNum(m.get('touchDepthNormClamped'), 'touchDepthNormClamped'),
+        closeDepthNormRaw: parseNullableFiniteNum(m.get('closeDepthNormRaw'), 'closeDepthNormRaw'),
+        closeDepthNormClamped: parseNullableFiniteNum(m.get('closeDepthNormClamped'), 'closeDepthNormClamped'),
+        atr14Valid: parseBoolCell(m.get('atr14Valid'), 'atr14Valid'),
+        zoneWidthAtr: parseNullableFiniteNum(m.get('zoneWidthAtr'), 'zoneWidthAtr'),
+        supersededByZoneId: m.get('supersededByZoneId') === '' ? null : m.get('supersededByZoneId')!,
+        phlLegId: m.get('phlLegId') === '' ? null : m.get('phlLegId')!
+    };
+    validateV5ZoneLifecycleRecord(rec);
+    return rec;
+}
+
+export class V5ArtifactAuditor {
+    public static async audit(params: V5AuditInput): Promise<IntegrityAuditResults> {
+        let chronologyValid = true;
+        let identityUnique = true;
+        let inputOutcomeSeparationValid = true;
+        const remarks: string[] = [];
+
+        const fail = (cat: 'chrono' | 'id' | 'sep' | 'other', msg: string): IntegrityAuditResults => {
+            if (cat === 'chrono') chronologyValid = false;
+            if (cat === 'id') identityUnique = false;
+            if (cat === 'sep') inputOutcomeSeparationValid = false;
+            remarks.push(msg);
+            return Object.freeze({
+                passed: false,
+                chronologyValid,
+                identityUnique,
+                inputOutcomeSeparationValid,
+                remarks: Object.freeze([...remarks])
+            });
+        };
+
+        try {
+            // 1. Parse and validate Manifest
+            const manifest = JSON.parse(params.manifestJson) as DatasetManifest;
+            validateV5DatasetManifest(manifest);
+
+            if (manifest.timeframe !== '1m' || manifest.buildConfig.sourceIntervalMs !== 60_000) {
+                return fail('chrono', `V5 Audit Error: requires '1m' (60000ms), got '${manifest.timeframe}' (${manifest.buildConfig.sourceIntervalMs}).`);
+            }
+
+            const manifestHasMtf = manifest.featureVersion.includes(V5_3M5M_MTF_VERSION);
+            const include3m5mMtf = params.include3m5mMtf ?? manifestHasMtf;
+            if (include3m5mMtf !== manifestHasMtf) {
+                return fail('sep', `V5 Audit Error: include3m5mMtf (${include3m5mMtf}) disagrees with manifest featureVersion '${manifest.featureVersion}'.`);
+            }
+            const allowGaps = params.allowGaps ?? false;
+            const fileNames = getV5FileNames(manifest.symbol, manifest.timeframe);
+
+            // 2. Verify SHA-256 checksums across all 4 CSV artifacts
+            const [contSha, repSha, evSha, lifeSha] = await Promise.all([
+                computeUtf8Sha256Hex(params.continuousCsv),
+                computeUtf8Sha256Hex(params.representationCsv),
+                computeUtf8Sha256Hex(params.strategyEventsCsv),
+                computeUtf8Sha256Hex(params.lifecycleCsv)
+            ]);
+            const shaChecks: ReadonlyArray<readonly [string, string]> = [
+                [fileNames.continuousFileName, contSha],
+                [fileNames.representationFileName, repSha],
+                [fileNames.strategyEventsFileName, evSha],
+                [fileNames.lifecycleFileName, lifeSha]
+            ];
+            for (const [fName, actualSha] of shaChecks) {
+                const expectedSha = manifest.fileChecksums?.[fName];
+                if (actualSha !== expectedSha) {
+                    return fail('other', `SHA-256 mismatch on '${fName}': actual ${actualSha} !== manifest ${String(expectedSha)}.`);
+                }
+            }
+
+            // 3. Validate rawCandles timeline
+            const rawCandles = params.rawCandles;
+            if (!Array.isArray(rawCandles) || rawCandles.length === 0) {
+                return fail('chrono', 'V5 Audit Error: rawCandles must be a non-empty array.');
+            }
+            if (rawCandles.length !== manifest.sourceRowCount || rawCandles.length !== manifest.acceptedObservationCount) {
+                return fail('other', `V5 Audit Error: rawCandles length (${rawCandles.length}) !== manifest accepted/source count (${manifest.acceptedObservationCount}).`);
+            }
+            const gridAnchor = rawCandles[0].time;
+            for (let i = 0; i < rawCandles.length; i++) {
+                const c = rawCandles[i];
+                if (!validateCandleOhlcv(c) || c.time < 1e12 || (c.time - gridAnchor) % 60_000 !== 0) {
+                    return fail('chrono', `V5 Audit Error: invalid or off-grid raw candle at bar ${i}.`);
+                }
+                if (i > 0) {
+                    const delta = c.time - rawCandles[i - 1].time;
+                    if (delta <= 0) return fail('chrono', `V5 Audit Error: non-increasing raw candle timestamp at bar ${i}.`);
+                    if (!allowGaps && delta !== 60_000) {
+                        return fail('chrono', `V5 Audit Error: unexpected gap (${delta}ms) at bar ${i} with allowGaps=false.`);
+                    }
+                }
+            }
+
+            // 4. Parse Continuous CSV & verify independent raw-candle 1m + MTF replay
+            const contRows = parseCsvDocumentCRLF(params.continuousCsv);
+            const contHeader = contRows[0] ?? [];
+            const canonicalFeatures = getV5Canonical1mFeatureKeys();
+            const expectedContHeaders = getV5ContinuousColumns(canonicalFeatures, include3m5mMtf);
+
+            if (contHeader.some(c => QUARANTINED_LOWER.has(c.toLowerCase())) ||
+                contHeader.includes('context15m') || contHeader.includes('htf15mDiagnostic') ||
+                contHeader.includes('context1h') || contHeader.includes('htf1hDiagnostic')) {
+                return fail('sep', 'V5 Continuous header contains forbidden 15m/1h or Tier C columns.');
+            }
+            if (contHeader.length !== expectedContHeaders.length ||
+                contHeader.some((c, i) => c !== expectedContHeaders[i])) {
+                return fail('sep', 'V5 Continuous header does not match exact ordered 150-feature V5 schema.');
+            }
+            if (contRows.length - 1 !== rawCandles.length ||
+                contRows.length - 1 !== manifest.exportAccounting.actualFileRowCounts[fileNames.continuousFileName]) {
+                return fail('other', `V5 Continuous row count (${contRows.length - 1}) !== expected (${rawCandles.length}).`);
+            }
+
+            const replayFeatureConfig = validateML1ConfigV6({
+                ...ML1_CONFIG_D,
+                symbol: manifest.symbol,
+                timeframe: '1m',
+                expectedIntervalMs: 60_000,
+                gapDiscontinuityThresholdMs: Math.max(ML1_CONFIG_D.gapDiscontinuityThresholdMs, 60_000 * 5),
+                emaPeriods: [...ML1_CONFIG_D.emaPeriods],
+                atrPeriods: [...ML1_CONFIG_D.atrPeriods],
+                rollingRangePeriods: [...ML1_CONFIG_D.rollingRangePeriods],
+                momentumPeriods: [...ML1_CONFIG_D.momentumPeriods],
+                volumeSmaPeriods: [...ML1_CONFIG_D.volumeSmaPeriods],
+                cciPeriods: [...ML1_CONFIG_D.cciPeriods],
+                volumeCandleSizePeriods: [...ML1_CONFIG_D.volumeCandleSizePeriods],
+                enableVAM: ML1_CONFIG_D.enableVAM,
+                smaPeriods: [...ML1_CONFIG_D.smaPeriods],
+                enableMACD: ML1_CONFIG_D.enableMACD,
+                bbPeriod: ML1_CONFIG_D.bbPeriod,
+                bbStdMult: ML1_CONFIG_D.bbStdMult
+            });
+            let replayFeatureState = createInitialML1FeatureStateV6(replayFeatureConfig);
+            const replayMtfConfig = include3m5mMtf ? buildReplayMtfConfig(manifest.symbol) : null;
+            let replayMtfState: V4MTFState | null = replayMtfConfig ? createInitialV4MTFState(replayMtfConfig) : null;
+
+            const seenObsIds = new Set<string>();
+            const obsIdByBar = new Array<string>(rawCandles.length);
+            const atr14ByBar = new Array<number>(rawCandles.length);
+            const atrValidByBar = new Array<boolean>(rawCandles.length);
+            const fixedOffset = 11;
+            const featCount = canonicalFeatures.length;
+
+            for (let rowIdx = 0; rowIdx < rawCandles.length; rowIdx++) {
+                const cells = contRows[rowIdx + 1];
+                if (!cells || cells.length !== expectedContHeaders.length) {
+                    return fail('other', `V5 Continuous row ${rowIdx} column count mismatch.`);
+                }
+                const obsId = cells[0];
+                if (!obsId || obsId.trim() === '' || seenObsIds.has(obsId)) {
+                    return fail('id', `V5 Continuous row ${rowIdx} has invalid/duplicate observation_id '${obsId}'.`);
+                }
+                seenObsIds.add(obsId);
+                obsIdByBar[rowIdx] = obsId;
+
+                const candle = rawCandles[rowIdx];
+                const srcTs = parseIntNonNeg(cells[1], 'source_timestamp');
+                const obsTs = parseIntNonNeg(cells[2], 'observation_timestamp');
+                if (srcTs !== candle.time || obsTs !== srcTs + 60_000) {
+                    return fail('chrono', `V5 Continuous row ${rowIdx} timestamp mismatch.`);
+                }
+                const o = parseFiniteNum(cells[3], 'open');
+                const h = parseFiniteNum(cells[4], 'high');
+                const l = parseFiniteNum(cells[5], 'low');
+                const c = parseFiniteNum(cells[6], 'close');
+                const v = parseFiniteNum(cells[7], 'volume');
+                if (Math.abs(o - candle.open) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(h - candle.high) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(l - candle.low) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(c - candle.close) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(v - candle.volume) > V5_REPLAY_TOLERANCE) {
+                    return fail('other', `V5 Continuous row ${rowIdx} OHLCV diverges from raw candle.`);
+                }
+                if (cells[8] !== manifest.symbol || cells[9] !== '1m') {
+                    return fail('sep', `V5 Continuous row ${rowIdx} symbol/timeframe mismatch.`);
+                }
+
+                const dq = assertExactPlainObject(JSON.parse(cells[10]), 'data_quality', DATA_QUALITY_KEYS);
+                const replayCandle: ML1Candle = Object.freeze({
+                    time: candle.time,
+                    open: candle.open,
+                    high: candle.high,
+                    low: candle.low,
+                    close: candle.close,
+                    volume: candle.volume,
+                    isSynthetic: false as const
+                });
+                const featStep = stepML1FeaturesV6(replayCandle, rowIdx, replayFeatureState, replayFeatureConfig);
+                replayFeatureState = featStep.nextState;
+                const expectedDq = extractDataQuality(featStep.observation);
+                for (const dk of DATA_QUALITY_KEYS) {
+                    if (dq[dk] !== expectedDq[dk]) {
+                        return fail('other', `V5 Continuous row ${rowIdx} data_quality.${dk} diverges from replay.`);
+                    }
+                }
+                if (dq['isSourceValid'] !== true) {
+                    return fail('other', `V5 Continuous row ${rowIdx} data_quality.isSourceValid !== true.`);
+                }
+
+                for (let f = 0; f < featCount; f++) {
+                    const fk = canonicalFeatures[f];
+                    const parsedVal = parseFiniteNum(cells[fixedOffset + f], fk);
+                    const parsedValid = parseBoolCell(cells[fixedOffset + featCount + f], `valid_${fk}`);
+                    const expVal = featStep.observation.features[fk];
+                    const expValid = featStep.observation.validity[fk];
+                    if (!Number.isFinite(expVal) || Math.abs(parsedVal - expVal) > V5_REPLAY_TOLERANCE) {
+                        return fail('other', `V5 Continuous row ${rowIdx} feature '${fk}' diverges from replay (${parsedVal} vs ${expVal}).`);
+                    }
+                    if (parsedValid !== expValid) {
+                        return fail('other', `V5 Continuous row ${rowIdx} validity 'valid_${fk}' diverges from replay (${parsedValid} vs ${expValid}).`);
+                    }
+                }
+                atr14ByBar[rowIdx] = featStep.observation.features['ATR_14'];
+                atrValidByBar[rowIdx] = featStep.observation.validity['ATR_14'] === true;
+
+                if (include3m5mMtf && replayMtfState !== null && replayMtfConfig !== null) {
+                    const combined = stepV4MTFCombined(replayCandle, true, replayMtfState, replayMtfConfig, rowIdx);
+                    replayMtfState = combined.nextState;
+                    const expectedAligned = alignV4MTFContext(obsTs, manifest.symbol, replayMtfState, replayMtfConfig);
+                    validateHtfJsonPair(
+                        cells[cells.length - 4],
+                        cells[cells.length - 3],
+                        '3m',
+                        obsTs,
+                        expectedAligned.context3m,
+                        replayMtfState.state3m.aggregation.lastDiagnostic
+                    );
+                    validateHtfJsonPair(
+                        cells[cells.length - 2],
+                        cells[cells.length - 1],
+                        '5m',
+                        obsTs,
+                        expectedAligned.context5m,
+                        replayMtfState.state5m.aggregation.lastDiagnostic
+                    );
+                }
+            }
+
+            // 5. Lifecycle CSV audit + independent V5DtfxZoneLifecycleReducer replay
+            const continuousBaseTimestamps = rawCandles.map(c => c.time);
+            const lifeAudit = await auditV5LifecycleArtifacts({
+                lifecycleCsv: params.lifecycleCsv,
+                manifestJson: params.manifestJson,
+                continuousBaseTimestamps,
+                allowGaps
+            });
+            if (!lifeAudit.passed) {
+                return fail('chrono', `V5 Lifecycle audit failed: ${lifeAudit.remarks.join('; ')}`);
+            }
+
+            const lifeRows = parseCsvDocumentCRLF(params.lifecycleCsv);
+            const lifeHdr = lifeRows[0] ?? [];
+            if (lifeHdr.length !== V5_ZONE_LIFECYCLE_COLUMNS.length ||
+                lifeHdr.some((c, i) => c !== V5_ZONE_LIFECYCLE_COLUMNS[i])) {
+                return fail('other', 'V5_ZoneLifecycle.csv header mismatch.');
+            }
+
+            const phlByBar = new Map<number, V5ZoneLifecycleRecord[]>();
+            const dtfxByBar = new Map<number, V5ZoneLifecycleRecord[]>();
+            for (let r = 1; r < lifeRows.length; r++) {
+                const rec = parseLifecycleRecordRow(lifeRows[r]);
+                const bucket = rec.source === 'PHL' ? phlByBar : dtfxByBar;
+                const list = bucket.get(rec.confirmationBaseBarIndex);
+                if (list) list.push(rec);
+                else bucket.set(rec.confirmationBaseBarIndex, [rec]);
+            }
+
+            const activeLegByTf: Record<V5ZoneTimeframe, string | null> = { '1m': null, '3m': null, '5m': null };
+            const phlZoneTerminals = new Map<string, {
+                readonly bar: number;
+                readonly reason: 'PHL_LEG_BROKEN' | 'PHL_LEG_SUPERSEDED' | 'GAP_RESET';
+            }>();
+            const reducer = new V5DtfxZoneLifecycleReducer();
+            const dtfxPhaseRank: Record<string, number> = {
+                LEG_ENDED: 0,
+                BROKEN: 1,
+                GAP_RESET: 1,
+                CREATED: 2,
+                RETESTED: 3,
+                EVICTED: 4
+            };
+
+            for (let b = 0; b < rawCandles.length; b++) {
+                const phlEvents = phlByBar.get(b) ?? [];
+                for (const tf of ['1m', '3m', '5m'] as const) {
+                    const tfPhl = phlEvents.filter(ev => ev.zoneTimeframe === tf);
+                    const gapEv = tfPhl.find(ev => ev.eventType === 'GAP_RESET');
+                    if (gapEv) {
+                        activeLegByTf[tf] = null;
+                        phlZoneTerminals.set(gapEv.zoneId, { bar: b, reason: 'GAP_RESET' });
+                        continue;
+                    }
+                    for (const ev of tfPhl) {
+                        if (ev.eventType === 'BROKEN') {
+                            phlZoneTerminals.set(ev.zoneId, { bar: b, reason: 'PHL_LEG_BROKEN' });
+                        } else if (ev.eventType === 'SUPERSEDED') {
+                            phlZoneTerminals.set(ev.zoneId, { bar: b, reason: 'PHL_LEG_SUPERSEDED' });
+                        }
+                    }
+                    const createdEv = tfPhl.find(ev => ev.eventType === 'CREATED');
+                    if (createdEv) {
+                        activeLegByTf[tf] = createdEv.zoneId;
+                    } else if (tfPhl.some(ev => ev.eventType === 'BROKEN' || ev.eventType === 'SUPERSEDED' || ev.eventType === 'EVICTED')) {
+                        activeLegByTf[tf] = null;
+                    }
+                }
+
+                const dtfxEvents = (dtfxByBar.get(b) ?? []).slice().sort((a, z) =>
+                    a.confirmationBaseBarIndex - z.confirmationBaseBarIndex ||
+                    a.zoneTimeframe.localeCompare(z.zoneTimeframe) ||
+                    (dtfxPhaseRank[a.eventType] ?? 9) - (dtfxPhaseRank[z.eventType] ?? 9) ||
+                    a.lifecycleId.localeCompare(z.lifecycleId)
+                );
+                reducer.applyEvents(dtfxEvents, activeLegByTf);
+            }
+            reducer.finalizeEndOfStream(rawCandles.length - 1);
+
+            const replayedSummary = reducer.getSummary();
+            const manifestReducer = manifest.v5OutcomeAndCensoringAccounting!.dtfxReducerSummary;
+            const reducerFields = [
+                'totalZonesCreated',
+                'zonesCompletedBrokenBeforeBoundary',
+                'zonesCensoredByLegEnded',
+                'zonesCensoredByGapReset',
+                'zonesCensoredByEviction',
+                'zonesCensoredByEndOfStream',
+                'zonesWithRetestInteractionCount',
+                'crossLegLifecycleOrOutcomeCount'
+            ] as const;
+            for (const k of reducerFields) {
+                if (replayedSummary[k] !== manifestReducer[k]) {
+                    return fail('other', `V5 DTFX reducer replay mismatch on '${k}': replayed ${replayedSummary[k]} !== manifest ${manifestReducer[k]}.`);
+                }
+            }
+
+            // 6. Representation & StrategyEvents Headers, Zero Tier C Leakage & 1:1 Parity
+            const repRows = parseCsvDocumentCRLF(params.representationCsv);
+            const evRows = parseCsvDocumentCRLF(params.strategyEventsCsv);
+            const repHdr = repRows[0] ?? [];
+            const evHdr = evRows[0] ?? [];
+
+            if (repHdr.length !== V5_REPRESENTATION_COLUMNS.length ||
+                repHdr.some((c, i) => c !== V5_REPRESENTATION_COLUMNS[i])) {
+                return fail('sep', 'V5 Representation header mismatch.');
+            }
+            assertV5RepresentationZeroTierCLeakage(repHdr);
+
+            if (evHdr.length !== V5_STRATEGY_EVENT_COLUMNS.length ||
+                evHdr.some((c, i) => c !== V5_STRATEGY_EVENT_COLUMNS[i])) {
+                return fail('chrono', 'V5 StrategyEvents header mismatch.');
+            }
+
+            const repDataCount = repRows.length - 1;
+            const evDataCount = evRows.length - 1;
+            const manifestCand = manifest.v5OutcomeAndCensoringAccounting!.candidateAccounting;
+            if (repDataCount !== evDataCount ||
+                repDataCount !== manifestCand.eligibleCandidateRows ||
+                repDataCount !== manifest.exportAccounting.actualFileRowCounts[fileNames.representationFileName] ||
+                evDataCount !== manifest.exportAccounting.actualFileRowCounts[fileNames.strategyEventsFileName]) {
+                return fail('other', `Representation/StrategyEvents row count mismatch (rep=${repDataCount}, ev=${evDataCount}, manifest=${manifestCand.eligibleCandidateRows}).`);
+            }
+
+            const seenEventIds = new Set<string>();
+            let completedAll = 0;
+            let partiallyCensored = 0;
+            let fullyCensored = 0;
+            const countsByTf: Record<V5ZoneTimeframe, number> = { '1m': 0, '3m': 0, '5m': 0 };
+            const lastBarIndex = rawCandles.length - 1;
+
+            for (let r = 1; r <= evDataCount; r++) {
+                const repCells = repRows[r];
+                const evCells = evRows[r];
+                if (!repCells || repCells.length !== V5_REPRESENTATION_COLUMNS.length) {
+                    return fail('sep', `V5 Representation row ${r} column count mismatch.`);
+                }
+                if (!evCells || evCells.length !== V5_STRATEGY_EVENT_COLUMNS.length) {
+                    return fail('other', `V5 StrategyEvents row ${r} column count mismatch.`);
+                }
+
+                const repMap = new Map<string, string>();
+                for (let c = 0; c < V5_REPRESENTATION_COLUMNS.length; c++) {
+                    repMap.set(V5_REPRESENTATION_COLUMNS[c], repCells[c]);
+                }
+                const evMap = new Map<string, string>();
+                for (let c = 0; c < V5_STRATEGY_EVENT_COLUMNS.length; c++) {
+                    evMap.set(V5_STRATEGY_EVENT_COLUMNS[c], evCells[c]);
+                }
+
+                for (const col of V5_REPRESENTATION_COLUMNS) {
+                    if (repMap.get(col) !== evMap.get(col)) {
+                        return fail('sep', `1:1 parity mismatch on column '${col}' at row ${r}.`);
+                    }
+                }
+
+                const eventId = evMap.get('v5_event_id')!;
+                if (!eventId || eventId.trim() === '' || seenEventIds.has(eventId)) {
+                    return fail('id', `Invalid or duplicate v5_event_id '${eventId}' at row ${r}.`);
+                }
+                seenEventIds.add(eventId);
+
+                if (evMap.get('symbol') !== manifest.symbol || evMap.get('timeframe') !== '1m' ||
+                    evMap.get('event_role') !== 'TRADE_CANDIDATE' || evMap.get('outcome_eligible') !== 'true') {
+                    return fail('sep', `Invalid symbol/timeframe/role/eligibility on '${eventId}'.`);
+                }
+
+                const phlTf = evMap.get('v5_phl_timeframe') as V5ZoneTimeframe;
+                if (phlTf !== '1m' && phlTf !== '3m' && phlTf !== '5m') {
+                    return fail('other', `Invalid v5_phl_timeframe '${String(phlTf)}' on '${eventId}'.`);
+                }
+                countsByTf[phlTf]++;
+
+                const phlSide = evMap.get('v5_phl_zone_side')!;
+                const phlDir = evMap.get('v5_phl_direction')!;
+                if ((phlSide === 'PHL_BUY_ZONE' && phlDir !== 'bull') ||
+                    (phlSide === 'PHL_SELL_ZONE' && phlDir !== 'bear') ||
+                    (phlSide !== 'PHL_BUY_ZONE' && phlSide !== 'PHL_SELL_ZONE')) {
+                    return fail('other', `Invalid PHL zone side/direction (${phlSide}/${phlDir}) on '${eventId}'.`);
+                }
+
+                const confBar = parseIntNonNeg(evMap.get('v5_confirmation_bar_index'), 'v5_confirmation_bar_index');
+                const confTs = parseIntNonNeg(evMap.get('v5_confirmation_timestamp'), 'v5_confirmation_timestamp');
+                if (confBar >= rawCandles.length || confTs !== rawCandles[confBar].time) {
+                    return fail('chrono', `Confirmation bar/timestamp mismatch on '${eventId}'.`);
+                }
+                if (evMap.get('tierA_observation_id') !== obsIdByBar[confBar]) {
+                    return fail('id', `tierA_observation_id mismatch on '${eventId}'.`);
+                }
+
+                const tierAAtr = parseFiniteNum(evMap.get('tierA_atr_14'), 'tierA_atr_14');
+                const atrAtConf = parseFiniteNum(evMap.get('atr_at_confirmation'), 'atr_at_confirmation');
+                if (!atrValidByBar[confBar] ||
+                    tierAAtr <= 0 ||
+                    Math.abs(tierAAtr - atr14ByBar[confBar]) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(atrAtConf - tierAAtr) > V5_REPLAY_TOLERANCE) {
+                    return fail('other', `ATR mismatch or unwarmed ATR on '${eventId}'.`);
+                }
+
+                const entryBar = parseIntNonNeg(evMap.get('entry_bar_index'), 'entry_bar_index');
+                const entryTime = parseIntNonNeg(evMap.get('entry_time'), 'entry_time');
+                const entryPrice = parseFiniteNum(evMap.get('entry_price'), 'entry_price');
+                if (entryBar !== confBar + 1 || entryBar >= rawCandles.length ||
+                    entryTime !== rawCandles[entryBar].time || entryTime <= confTs ||
+                    Math.abs(entryPrice - rawCandles[entryBar].open) > V5_REPLAY_TOLERANCE) {
+                    return fail('chrono', `Entry bar/time/price mismatch on '${eventId}'.`);
+                }
+
+                const isBull = phlDir === 'bull';
+                const stopDist = atrAtConf * V5_STOP_ATR_MULT;
+                const targetDist = stopDist * V5_TARGET_R_MULT;
+                const expStop = isBull ? entryPrice - stopDist : entryPrice + stopDist;
+                const expTarget = isBull ? entryPrice + targetDist : entryPrice - targetDist;
+                const stopPrice = parseFiniteNum(evMap.get('stop_price'), 'stop_price');
+                const targetPrice = parseFiniteNum(evMap.get('target_price'), 'target_price');
+                if (Math.abs(stopPrice - expStop) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(targetPrice - expTarget) > V5_REPLAY_TOLERANCE) {
+                    return fail('other', `Stop/target price mismatch on '${eventId}'.`);
+                }
+
+                // Reconcile PHL leg boundary & observation cutoff against lifecycle CSV
+                const phlZoneId = evMap.get('v5_phl_zone_id')!;
+                const phlTerm = phlZoneTerminals.get(phlZoneId);
+                const h180End = entryBar + V5_MAX_HORIZON_BARS - 1;
+                let expTermReason: 'NONE' | 'PHL_LEG_BROKEN' | 'PHL_LEG_SUPERSEDED' | 'GAP_RESET' = 'NONE';
+                let expTermBar: number | null = null;
+                let expCutoff = Math.min(h180End, lastBarIndex);
+
+                if (phlTerm && (phlTerm.reason === 'GAP_RESET' ? phlTerm.bar <= h180End : phlTerm.bar < h180End)) {
+                    expTermReason = phlTerm.reason;
+                    expTermBar = phlTerm.bar;
+                    expCutoff = phlTerm.reason === 'GAP_RESET' ? phlTerm.bar - 1 : phlTerm.bar;
+                }
+
+                const actTermBar = parseNullableIntNonNeg(evMap.get('phl_leg_terminal_bar_index'), 'phl_leg_terminal_bar_index');
+                const actTermReason = evMap.get('phl_leg_terminal_reason')!;
+                const actCutoff = parseIntNonNeg(evMap.get('observation_cutoff_bar_index'), 'observation_cutoff_bar_index');
+                if (actTermReason !== expTermReason || actTermBar !== expTermBar || actCutoff !== expCutoff) {
+                    return fail(
+                        'chrono',
+                        `Boundary/cutoff mismatch on '${eventId}': got (${actTermReason}, ${String(actTermBar)}, ${actCutoff}), expected (${expTermReason}, ${String(expTermBar)}, ${expCutoff}).`
+                    );
+                }
+
+                // Independent raw-candle replay across [entryBar .. expCutoff]
+                let resolvedBarrier = false;
+                let barrierKind: 'hard_stop' | 'full_target' = 'hard_stop';
+                let barrierExitPrice = 0;
+                let barrierHitBar = -1;
+
+                for (let f = entryBar; f <= expCutoff; f++) {
+                    const b = rawCandles[f];
+                    if (isBull) {
+                        if (b.open <= expStop) { barrierExitPrice = b.open; barrierKind = 'hard_stop'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.open >= expTarget) { barrierExitPrice = b.open; barrierKind = 'full_target'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.low <= expStop) { barrierExitPrice = expStop; barrierKind = 'hard_stop'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.high >= expTarget) { barrierExitPrice = expTarget; barrierKind = 'full_target'; resolvedBarrier = true; barrierHitBar = f; break; }
+                    } else {
+                        if (b.open >= expStop) { barrierExitPrice = b.open; barrierKind = 'hard_stop'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.open <= expTarget) { barrierExitPrice = b.open; barrierKind = 'full_target'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.high >= expStop) { barrierExitPrice = expStop; barrierKind = 'hard_stop'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.low <= expTarget) { barrierExitPrice = expTarget; barrierKind = 'full_target'; resolvedBarrier = true; barrierHitBar = f; break; }
+                    }
+                }
+
+                let rowCensoredCount = 0;
+                for (const h of V5_HORIZONS) {
+                    const hEnd = entryBar + h - 1;
+                    const actOutcome = evMap.get(`outcome_${h}`) as V5HorizonOutcomeClass;
+                    const actExit = parseNullableFiniteNum(evMap.get(`exit_price_${h}`), `exit_price_${h}`);
+                    const actNetR = parseNullableFiniteNum(evMap.get(`net_r_${h}`), `net_r_${h}`);
+                    const actResBar = parseIntNonNeg(evMap.get(`resolved_bar_index_${h}`), `resolved_bar_index_${h}`);
+                    const actCensored = parseIntNonNeg(evMap.get(`censored_${h}`), `censored_${h}`);
+                    const actCensorReason = evMap.get(`censor_reason_${h}`) as V5CensorReason;
+
+                    if (!VALID_V5_OUTCOMES.has(actOutcome) || !VALID_CENSOR_REASONS.has(actCensorReason) ||
+                        (actCensored !== 0 && actCensored !== 1) || actResBar > expCutoff) {
+                        return fail('other', `Invalid H${h} outcome/censor schema on '${eventId}'.`);
+                    }
+
+                    let expCensored = 0;
+                    let expCensorReason: V5CensorReason = 'NONE';
+                    let expOutcome: V5HorizonOutcomeClass;
+                    let expExitPrice: number | null;
+                    let expNetR: number | null;
+                    let expResBar: number;
+
+                    if (expCutoff >= hEnd) {
+                        const hitWithinH = resolvedBarrier && barrierHitBar <= hEnd;
+                        expResBar = hitWithinH ? barrierHitBar : hEnd;
+                        const px = hitWithinH ? barrierExitPrice : rawCandles[hEnd].close;
+                        expExitPrice = px;
+                        const grossR = isBull
+                            ? (px - entryPrice) / stopDist
+                            : (entryPrice - px) / stopDist;
+                        expNetR = grossR - V5_TRADE_COST_R;
+                        expOutcome = hitWithinH
+                            ? barrierKind
+                            : (expNetR > 0 ? 'timeout_net_gain' : 'timeout_net_loss') as V3HorizonOutcomeClass;
+                    } else if (expTermReason !== 'GAP_RESET' && resolvedBarrier) {
+                        expResBar = barrierHitBar;
+                        const px = barrierExitPrice;
+                        expExitPrice = px;
+                        const grossR = isBull
+                            ? (px - entryPrice) / stopDist
+                            : (entryPrice - px) / stopDist;
+                        expNetR = grossR - V5_TRADE_COST_R;
+                        expOutcome = barrierKind;
+                    } else {
+                        expCensored = 1;
+                        expCensorReason = expTermReason === 'NONE' ? 'END_OF_STREAM' : expTermReason;
+                        expOutcome = 'censored';
+                        expExitPrice = null;
+                        expNetR = null;
+                        expResBar = expCutoff;
+                    }
+
+                    if (actCensored !== expCensored ||
+                        actCensorReason !== expCensorReason ||
+                        actOutcome !== expOutcome ||
+                        actResBar !== expResBar) {
+                        return fail(
+                            'other',
+                            `H${h} outcome/censor mismatch on '${eventId}': got (${actOutcome}, cens=${actCensored}, ${actCensorReason}, bar=${actResBar}), expected (${expOutcome}, cens=${expCensored}, ${expCensorReason}, bar=${expResBar}).`
+                        );
+                    }
+                    if (expCensored === 1) {
+                        if (actExit !== null || actNetR !== null) {
+                            return fail('other', `H${h} censored row must have null exit_price/net_r on '${eventId}'.`);
+                        }
+                    } else {
+                        if (actExit === null || actNetR === null ||
+                            Math.abs(actExit - expExitPrice!) > V5_REPLAY_TOLERANCE ||
+                            Math.abs(actNetR - expNetR!) > V5_REPLAY_TOLERANCE) {
+                            return fail('other', `H${h} numeric replay mismatch on '${eventId}'.`);
+                        }
+                    }
+
+                    rowCensoredCount += expCensored;
+                }
+
+                if (rowCensoredCount === 0) completedAll++;
+                else if (rowCensoredCount === 3) fullyCensored++;
+                else partiallyCensored++;
+            }
+
+            if (completedAll !== manifestCand.candidatesCompletedAllHorizons ||
+                partiallyCensored !== manifestCand.candidatesPartiallyCensored ||
+                fullyCensored !== manifestCand.candidatesFullyCensored ||
+                countsByTf['1m'] !== manifestCand.countsByTimeframe['1m'] ||
+                countsByTf['3m'] !== manifestCand.countsByTimeframe['3m'] ||
+                countsByTf['5m'] !== manifestCand.countsByTimeframe['5m']) {
+                return fail('other', 'StrategyEvents censoring/timeframe counts disagree with manifest candidateAccounting.');
+            }
+
+            return Object.freeze({
+                passed: true,
+                chronologyValid: true,
+                identityUnique: true,
+                inputOutcomeSeparationValid: true,
+                remarks: Object.freeze([])
+            });
+        } catch (e: any) {
+            return fail('other', e?.message || String(e));
+        }
+    }
+}

@@ -60,6 +60,7 @@ import {
     type V5HorizonSnapshot,
     type V5PhlRetestCandidateRecord,
     type V5TierAConfirmationBaseline,
+    type V5ZoneLifecycleRecord,
     type V5ZoneTimeframe
 } from './V5OutcomeContracts';
 
@@ -74,7 +75,7 @@ export class V5DtfxZoneLifecycleReducer {
     private readonly lastEventBarByZoneId = new Map<string, number>();
 
     public applyEvents(
-        dtfxEvents: readonly V5DTFXLifecycleEvent[],
+        dtfxEvents: readonly V5ZoneLifecycleRecord[],
         activeLegByTf: Readonly<Record<V5ZoneTimeframe, string | null>>
     ): void {
         const simRecords = new Map(this.records);
@@ -85,6 +86,9 @@ export class V5DtfxZoneLifecycleReducer {
             validateV5ZoneLifecycleRecord(ev);
             if (ev.source !== 'DTFX_STRICTCBC') {
                 throw new Error(`V5 Reducer Error: expected DTFX_STRICTCBC source, got '${String(ev.source)}'.`);
+            }
+            if (ev.zoneSide !== 'DEMAND' && ev.zoneSide !== 'SUPPLY') {
+                throw new Error(`V5 Reducer Error: invalid DTFX zoneSide '${String(ev.zoneSide)}'.`);
             }
             if (!Number.isSafeInteger(ev.createdBaseBarIndex) || ev.createdBaseBarIndex < 0 ||
                 !Number.isSafeInteger(ev.confirmationBaseBarIndex) || ev.confirmationBaseBarIndex < 0) {

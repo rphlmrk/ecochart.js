@@ -115,4 +115,27 @@ export interface DatasetManifest {
         readonly phlSupersededCount: number;
         readonly phlGapResetCount: number;
     };
+    readonly v5OutcomeAndCensoringAccounting?: {
+        readonly candidateAccounting: {
+            readonly totalCandidateEvents: number;
+            readonly excludedMissingNextOpen: number;
+            readonly excludedUnwarmedAtr: number;
+            readonly eligibleCandidateRows: number;
+            readonly candidatesCompletedAllHorizons: number;
+            readonly candidatesPartiallyCensored: number;
+            readonly candidatesFullyCensored: number;
+            readonly crossLegOutcomeCount: number;
+            readonly countsByTimeframe: Readonly<Record<'1m' | '3m' | '5m', number>>;
+        };
+        readonly dtfxReducerSummary: {
+            readonly totalZonesCreated: number;
+            readonly zonesCompletedBrokenBeforeBoundary: number;
+            readonly zonesCensoredByLegEnded: number;
+            readonly zonesCensoredByGapReset: number;
+            readonly zonesCensoredByEviction: number;
+            readonly zonesCensoredByEndOfStream: number;
+            readonly zonesWithRetestInteractionCount: number;
+            readonly crossLegLifecycleOrOutcomeCount: number;
+        };
+    };
 }

@@ -252,8 +252,9 @@ export function runPhaseDV5Step3AAcceptanceTests(): boolean {
         const rFull = calmById.get('C_FULL')!;
         assert(rFull.phl_leg_terminal_bar_index === null && rFull.phl_leg_terminal_reason === 'NONE' &&
             rFull.observation_cutoff_bar_index === 180 &&
+            rFull.outcome_60 === 'timeout_net_gain' && rFull.outcome_120 === 'timeout_net_gain' && rFull.outcome_180 === 'timeout_net_gain' &&
             rFull.censored_60 === 0 && rFull.censored_120 === 0 && rFull.censored_180 === 0 &&
-            rFull.censor_reason_180 === 'NONE' &&
+            rFull.censor_reason_60 === 'NONE' && rFull.censor_reason_120 === 'NONE' && rFull.censor_reason_180 === 'NONE' &&
             rFull.exit_price_60 === 100.5 && rFull.exit_price_120 === 100.5 && rFull.exit_price_180 === 100.5 &&
             Math.abs(rFull.net_r_60 - expTimeoutNetR) < 1e-12 &&
             Math.abs(rFull.net_r_120 - expTimeoutNetR) < 1e-12 &&
@@ -272,9 +273,9 @@ export function runPhaseDV5Step3AAcceptanceTests(): boolean {
             'H60 complete + H120/H180 censored mismatch');
 
         const rP120 = calmById.get('C_P120')!;
-        assert(rP120.censored_60 === 0 && rP120.censor_reason_60 === 'NONE' && rP120.exit_price_60 === 100.5 &&
+        assert(rP120.outcome_60 === 'timeout_net_gain' && rP120.censored_60 === 0 && rP120.censor_reason_60 === 'NONE' && rP120.exit_price_60 === 100.5 &&
             Math.abs(rP120.net_r_60 - expTimeoutNetR) < 1e-12 &&
-            rP120.censored_120 === 0 && rP120.censor_reason_120 === 'NONE' && rP120.exit_price_120 === 100.5 &&
+            rP120.outcome_120 === 'timeout_net_gain' && rP120.censored_120 === 0 && rP120.censor_reason_120 === 'NONE' && rP120.exit_price_120 === 100.5 &&
             Math.abs(rP120.net_r_120 - expTimeoutNetR) < 1e-12 &&
             rP120.censored_180 === 1 && rP120.outcome_180 === 'censored' && rP120.censor_reason_180 === 'PHL_LEG_BROKEN' &&
             rP120.exit_price_180 === null && rP120.net_r_180 === null && rP120.resolved_bar_index_180 === 140 &&
@@ -304,7 +305,8 @@ export function runPhaseDV5Step3AAcceptanceTests(): boolean {
         assert(rSl.outcome_60 === 'hard_stop' && rSl.outcome_120 === 'hard_stop' && rSl.outcome_180 === 'hard_stop' &&
             rSl.resolved_bar_index_60 === 12 && rSl.resolved_bar_index_120 === 12 && rSl.resolved_bar_index_180 === 12 &&
             rSl.censored_60 === 0 && rSl.censored_120 === 0 && rSl.censored_180 === 0 &&
-            rSl.censor_reason_60 === 'NONE' && rSl.exit_price_60 === 97 && rSl.exit_price_120 === 97 && rSl.exit_price_180 === 97 &&
+            rSl.censor_reason_60 === 'NONE' && rSl.censor_reason_120 === 'NONE' && rSl.censor_reason_180 === 'NONE' &&
+            rSl.exit_price_60 === 97 && rSl.exit_price_120 === 97 && rSl.exit_price_180 === 97 &&
             Math.abs(rSl.net_r_60 - (-1.05)) < 1e-12 && Math.abs(rSl.net_r_120 - (-1.05)) < 1e-12 && Math.abs(rSl.net_r_180 - (-1.05)) < 1e-12,
             'Stop before boundary mismatch');
 
@@ -322,6 +324,7 @@ export function runPhaseDV5Step3AAcceptanceTests(): boolean {
         assert(rSameTp.outcome_60 === 'full_target' && rSameTp.outcome_120 === 'full_target' && rSameTp.outcome_180 === 'full_target' &&
             rSameTp.resolved_bar_index_60 === 25 && rSameTp.resolved_bar_index_120 === 25 && rSameTp.resolved_bar_index_180 === 25 &&
             rSameTp.censored_60 === 0 && rSameTp.censored_120 === 0 && rSameTp.censored_180 === 0 &&
+            rSameTp.censor_reason_60 === 'NONE' && rSameTp.censor_reason_120 === 'NONE' && rSameTp.censor_reason_180 === 'NONE' &&
             rSameTp.exit_price_60 === 106 && rSameTp.exit_price_120 === 106 && rSameTp.exit_price_180 === 106 &&
             Math.abs(rSameTp.net_r_60 - 1.95) < 1e-12 && Math.abs(rSameTp.net_r_120 - 1.95) < 1e-12 && Math.abs(rSameTp.net_r_180 - 1.95) < 1e-12,
             'Same-bar boundary barrier hit mismatch');
