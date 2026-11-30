@@ -102,6 +102,12 @@ export interface DatasetManifest {
         readonly dtfxBrokenCount: number;
         readonly dtfxEvictedCount: number;
         readonly dtfxGapResetCount: number;
+        readonly dtfxLegEndedCount: number;
+        readonly dtfxLegEndedByTimeframe?: {
+            readonly '1m': number;
+            readonly '3m': number;
+            readonly '5m': number;
+        };
         readonly phlCreatedCount: number;
         readonly phlRetestedCount: number;
         readonly phlBrokenCount: number;

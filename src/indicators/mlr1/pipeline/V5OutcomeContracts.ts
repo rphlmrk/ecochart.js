@@ -45,13 +45,14 @@ export type V5ZoneSide = 'DEMAND' | 'SUPPLY' | 'PHL_BUY_ZONE' | 'PHL_SELL_ZONE';
 export type V5Direction = 'bull' | 'bear';
 export type V5EventRole = 'TRADE_CANDIDATE' | 'ZONE_LIFECYCLE';
 
-// DTFX cannot emit SUPERSEDED by design; PHL can emit all six
+// DTFX cannot emit SUPERSEDED; PHL cannot emit LEG_ENDED
 export type V5DTFXLifecycleEventType =
     | 'CREATED'
     | 'RETESTED'
     | 'BROKEN'
     | 'EVICTED'
-    | 'GAP_RESET';
+    | 'GAP_RESET'
+    | 'LEG_ENDED';
 
 export type V5ZoneLifecycleEvent = V5DTFXLifecycleEventType | 'SUPERSEDED';
 
@@ -60,7 +61,8 @@ export type V5ZoneActivityState =
     | 'BROKEN'
     | 'EVICTED'
     | 'SUPERSEDED'
-    | 'GAP_RESET';
+    | 'GAP_RESET'
+    | 'LEG_ENDED';
 
 // Re-export V4 Tier A confirmation type without altering its fields
 export type V5TierAConfirmationBaseline = V4TierAAtConfirmation;
@@ -147,6 +149,7 @@ export interface V5ZoneLifecycleRecord {
     readonly atr14Valid: boolean;
     readonly zoneWidthAtr: number | null;
     readonly supersededByZoneId: string | null;
+    readonly phlLegId: string | null;
 }
 
 export interface V5PhlRetestCandidateRecord {
@@ -225,7 +228,7 @@ export function isV5PhlDsAligned(
 
 const VALID_V5_SOURCES = new Set<string>(['DTFX_STRICTCBC', 'PHL']);
 const VALID_V5_TIMEFRAMES = new Set<string>(['1m', '3m', '5m']);
-const VALID_V5_LIFECYCLE_EVENTS = new Set<string>(['CREATED', 'RETESTED', 'BROKEN', 'EVICTED', 'SUPERSEDED', 'GAP_RESET']);
+const VALID_V5_LIFECYCLE_EVENTS = new Set<string>(['CREATED', 'RETESTED', 'BROKEN', 'EVICTED', 'SUPERSEDED', 'GAP_RESET', 'LEG_ENDED']);
 
 export function validateV5ZoneLifecycleRecord(r: V5ZoneLifecycleRecord): void {
     if (!r || typeof r !== 'object') {
@@ -256,7 +259,13 @@ export function validateV5ZoneLifecycleRecord(r: V5ZoneLifecycleRecord): void {
         if (r.zoneSide !== 'DEMAND' && r.zoneSide !== 'SUPPLY') {
             throw new Error(`V5 Lifecycle Error: invalid DTFX zoneSide '${String(r.zoneSide)}'.`);
         }
+        if (r.eventType === 'LEG_ENDED' && (typeof r.phlLegId !== 'string' || r.phlLegId.trim().length === 0)) {
+            throw new Error('V5 Lifecycle Error: DTFX LEG_ENDED requires a non-empty phlLegId.');
+        }
     } else {
+        if (r.eventType === 'LEG_ENDED' || r.zoneActivity === 'LEG_ENDED') {
+            throw new Error('V5 Lifecycle Error: PHL cannot emit LEG_ENDED.');
+        }
         if (r.zoneSide !== 'PHL_BUY_ZONE' && r.zoneSide !== 'PHL_SELL_ZONE') {
             throw new Error(`V5 Lifecycle Error: invalid PHL zoneSide '${String(r.zoneSide)}'.`);
         }
@@ -274,7 +283,8 @@ export function validateV5ZoneLifecycleRecord(r: V5ZoneLifecycleRecord): void {
         BROKEN: 'BROKEN',
         EVICTED: 'EVICTED',
         SUPERSEDED: 'SUPERSEDED',
-        GAP_RESET: 'GAP_RESET'
+        GAP_RESET: 'GAP_RESET',
+        LEG_ENDED: 'LEG_ENDED'
     };
     if (r.zoneActivity !== expectedActivity[r.eventType]) {
         throw new Error(`V5 Lifecycle Error: eventType '${r.eventType}' requires zoneActivity '${expectedActivity[r.eventType]}', got '${String(r.zoneActivity)}'.`);
@@ -344,6 +354,12 @@ export interface V5ZoneLifecycleAccountingSummary {
     readonly dtfxBrokenCount: number;
     readonly dtfxEvictedCount: number;
     readonly dtfxGapResetCount: number;
+    readonly dtfxLegEndedCount: number;
+    readonly dtfxLegEndedByTimeframe: {
+        readonly '1m': number;
+        readonly '3m': number;
+        readonly '5m': number;
+    };
     readonly phlCreatedCount: number;
     readonly phlRetestedCount: number;
     readonly phlBrokenCount: number;
@@ -355,7 +371,8 @@ export interface V5ZoneLifecycleAccountingSummary {
 export function summarizeV5ZoneLifecycleAccounting(
     records: readonly V5ZoneLifecycleRecord[]
 ): V5ZoneLifecycleAccountingSummary {
-    let dtfxCreatedCount = 0, dtfxRetestedCount = 0, dtfxBrokenCount = 0, dtfxEvictedCount = 0, dtfxGapResetCount = 0;
+    let dtfxCreatedCount = 0, dtfxRetestedCount = 0, dtfxBrokenCount = 0, dtfxEvictedCount = 0, dtfxGapResetCount = 0, dtfxLegEndedCount = 0;
+    const dtfxLegEndedByTf = { '1m': 0, '3m': 0, '5m': 0 };
     let phlCreatedCount = 0, phlRetestedCount = 0, phlBrokenCount = 0, phlEvictedCount = 0, phlSupersededCount = 0, phlGapResetCount = 0;
 
     for (const r of records) {
@@ -366,6 +383,10 @@ export function summarizeV5ZoneLifecycleAccounting(
             else if (r.eventType === 'BROKEN') dtfxBrokenCount++;
             else if (r.eventType === 'EVICTED') dtfxEvictedCount++;
             else if (r.eventType === 'GAP_RESET') dtfxGapResetCount++;
+            else if (r.eventType === 'LEG_ENDED') {
+                dtfxLegEndedCount++;
+                dtfxLegEndedByTf[r.zoneTimeframe]++;
+            }
         } else if (r.source === 'PHL') {
             if (r.eventType === 'CREATED') phlCreatedCount++;
             else if (r.eventType === 'RETESTED') phlRetestedCount++;
@@ -384,6 +405,8 @@ export function summarizeV5ZoneLifecycleAccounting(
         dtfxBrokenCount,
         dtfxEvictedCount,
         dtfxGapResetCount,
+        dtfxLegEndedCount,
+        dtfxLegEndedByTimeframe: Object.freeze({ ...dtfxLegEndedByTf }),
         phlCreatedCount,
         phlRetestedCount,
         phlBrokenCount,
@@ -395,17 +418,26 @@ export function summarizeV5ZoneLifecycleAccounting(
 
 export function assertV5ZoneLifecycleManifestReconciliation(
     records: readonly V5ZoneLifecycleRecord[],
-    manifestAccounting: V5ZoneLifecycleAccountingSummary
+    manifestAccounting: Omit<V5ZoneLifecycleAccountingSummary, 'dtfxLegEndedByTimeframe'> & {
+        readonly dtfxLegEndedByTimeframe?: V5ZoneLifecycleAccountingSummary['dtfxLegEndedByTimeframe'];
+    }
 ): void {
     const actual = summarizeV5ZoneLifecycleAccounting(records);
-    const keys: readonly (keyof V5ZoneLifecycleAccountingSummary)[] = [
-        'dtfxCreatedCount', 'dtfxRetestedCount', 'dtfxBrokenCount', 'dtfxEvictedCount', 'dtfxGapResetCount',
+    const scalarKeys = [
+        'dtfxCreatedCount', 'dtfxRetestedCount', 'dtfxBrokenCount', 'dtfxEvictedCount', 'dtfxGapResetCount', 'dtfxLegEndedCount',
         'phlCreatedCount', 'phlRetestedCount', 'phlBrokenCount', 'phlEvictedCount', 'phlSupersededCount', 'phlGapResetCount'
-    ];
-    for (const k of keys) {
+    ] as const;
+    for (const k of scalarKeys) {
         if (actual[k] !== manifestAccounting[k]) {
             throw new Error(
                 `V5 Lifecycle Reconciliation Error: manifest.${k} (${manifestAccounting[k]}) !== actual CSV count (${actual[k]}).`
+            );
+        }
+    }
+    for (const tf of ['1m', '3m', '5m'] as const) {
+        if (actual.dtfxLegEndedByTimeframe[tf] !== manifestAccounting.dtfxLegEndedByTimeframe?.[tf]) {
+            throw new Error(
+                `V5 Lifecycle Reconciliation Error: manifest.dtfxLegEndedByTimeframe['${tf}'] (${manifestAccounting.dtfxLegEndedByTimeframe?.[tf]}) !== actual (${actual.dtfxLegEndedByTimeframe[tf]}).`
             );
         }
     }

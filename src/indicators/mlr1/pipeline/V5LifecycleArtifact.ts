@@ -59,7 +59,8 @@ export const V5_ZONE_LIFECYCLE_COLUMNS: readonly (keyof V5ZoneLifecycleRecord)[]
     'closeDepthNormClamped',
     'atr14Valid',
     'zoneWidthAtr',
-    'supersededByZoneId'
+    'supersededByZoneId',
+    'phlLegId'
 ]);
 
 export function getV5LifecycleFileNames(symbol: string, interval: string) {
@@ -443,7 +444,8 @@ export async function auditV5LifecycleArtifacts(params: {
                 closeDepthNormClamped: parseNullableFloatDecimalStrict(m.get('closeDepthNormClamped'), 'closeDepthNormClamped'),
                 atr14Valid: parseBoolStrict(m.get('atr14Valid'), 'atr14Valid'),
                 zoneWidthAtr: parseNullableFloatDecimalStrict(m.get('zoneWidthAtr'), 'zoneWidthAtr'),
-                supersededByZoneId: m.get('supersededByZoneId') === '' ? null : m.get('supersededByZoneId')!
+                supersededByZoneId: m.get('supersededByZoneId') === '' ? null : m.get('supersededByZoneId')!,
+                phlLegId: m.get('phlLegId') === '' ? null : m.get('phlLegId')!
             };
 
             validateV5ZoneLifecycleRecord(rec);

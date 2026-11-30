@@ -289,7 +289,7 @@ export async function runPhaseAV5DtfxAcceptanceTests(): Promise<boolean> {
             if (i === 4) {
                 assert(res.lifecycleEvents.length === 1 && res.lifecycleEvents[0].eventType === 'CREATED', 'Bar 4 must create 1 zone');
                 targetV5ZoneId = res.lifecycleEvents[0].zoneId;
-                targetNumericId = stRet.cbcState.activeZones.find(z => stRet.zoneMetaByNumericId[z.zoneId]?.v5ZoneId === targetV5ZoneId)!.zoneId;
+                targetNumericId = stRet.cbcState.activeZones.find(z => stRet.activeZones.find(m => m.numericZoneId === z.zoneId)?.v5ZoneId === targetV5ZoneId)!.zoneId;
                 assert(res.lifecycleEvents[0].zoneTop === 105 && res.lifecycleEvents[0].zoneBot === 98, 'Expected bounds [98, 105]');
             }
             if (i >= 5 && i <= 14) {
@@ -297,7 +297,7 @@ export async function runPhaseAV5DtfxAcceptanceTests(): Promise<boolean> {
                     `Unexpected zone creation/removal at bar ${i}`);
                 const canonZone = stRet.cbcState.activeZones.find(z => z.zoneId === targetNumericId);
                 assert(canonZone !== undefined, `Canonical target zone missing at bar ${i}`);
-                const meta = stRet.zoneMetaByNumericId[targetNumericId];
+                const meta = stRet.activeZones.find(m => m.numericZoneId === targetNumericId);
                 assert(meta !== undefined && meta.v5ZoneId === targetV5ZoneId && meta.zoneTop === 105 && meta.zoneBot === 98,
                     `Metadata mismatch at bar ${i}`);
                 if (expectedCanonicalAtBar.has(i)) {
@@ -327,7 +327,7 @@ export async function runPhaseAV5DtfxAcceptanceTests(): Promise<boolean> {
             targetBroken[0].zoneActivity === 'BROKEN' &&
             targetBroken[0].retestCount === 4 &&
             !stRet.cbcState.activeZones.some(z => z.zoneId === targetNumericId) &&
-            stRet.zoneMetaByNumericId[targetNumericId] === undefined &&
+            !stRet.activeZones.some(m => m.numericZoneId === targetNumericId) &&
             !getV5DTFXActiveZoneViews({ '1m': stRet, '3m': stRet, '5m': stRet }, 15, ['1m']).some(v => v.meta.v5ZoneId === targetV5ZoneId),
             'Bar 15 must emit BROKEN (bear, retestCount=4) for target zone and remove it from active state');
 
@@ -543,6 +543,148 @@ export async function runPhaseAV5DtfxAcceptanceTests(): Promise<boolean> {
             allowGaps: true
         });
         assert(gapAudit.passed, `Post-gap native index restart audit failed: ${gapAudit.remarks.join('; ')}`);
+    });
+
+    await runTest('7. Step 2 Decision 3C: Matched-TF PHL-coupled DTFX, cross-leg pivot isolation, LEG_ENDED & manifest accounting', async () => {
+        const {
+            createDefaultV5PHLMultiConfigs,
+            createInitialV5PHLMultiState,
+            stepPHLV5Multi
+        } = await import('../indicators/mlr1/teachers/ProtectedHighsLowsTeacher');
+        const {
+            assertV5ZoneLifecycleManifestReconciliation,
+            summarizeV5ZoneLifecycleAccounting
+        } = await import('../indicators/mlr1/pipeline/V5OutcomeContracts');
+
+        const phlCfgs = createDefaultV5PHLMultiConfigs('SOLUSDT', '1m', dt);
+        const dtfxCfgs = createDefaultV5DTFXStrictCBCMultiConfigs('SOLUSDT', '1m', dt);
+
+        // Use a multi-scale wave (600-bar macro, 200-bar medium, 25-bar micro) so 1m/3m/5m PHL legs & DTFX zones all exercise CREATED, RETESTED, BROKEN & LEG_ENDED
+        const longWave: ML1Candle[] = [];
+        let lwPrice = 200;
+        for (let i = 0; i < 3000; i++) {
+            const macro = Math.floor(i / 600) % 2 === 0 ? 1 : -1;
+            const med = (i % 200) < 130 ? macro : -0.75 * macro;
+            const micro = (i % 25) < 15 ? med : -0.7 * med;
+            const open = lwPrice;
+            const close = Math.max(20, open + micro * 0.65);
+            longWave.push({
+                time: t0 + i * dt,
+                open,
+                high: Math.max(open, close) + 0.45,
+                low: Math.min(open, close) - 0.45,
+                close,
+                volume: 100 + (i % 7) * 15,
+                isSynthetic: false
+            });
+            lwPrice = close;
+        }
+        let phlSt = createInitialV5PHLMultiState();
+        let dtfxSt = createInitialV5DTFXStrictCBCMultiState();
+        const combinedLifecycle = [];
+        const dtfxOnlyLifecycle = [];
+
+        let cpIdx = -1;
+        let cpPhlJson = '';
+        let cpDtfxJson = '';
+        const tailAfterCp = [];
+
+        for (let i = 0; i < longWave.length; i++) {
+            const phlRes = stepPHLV5Multi(longWave[i], i, phlSt, phlCfgs, false, 1.5);
+            phlSt = phlRes.nextState;
+
+            const dtfxRes = stepDTFXStrictCBCV5Multi(longWave[i], i, dtfxSt, dtfxCfgs, false, 1.5, phlRes.legContexts);
+            dtfxSt = dtfxRes.nextState;
+
+            combinedLifecycle.push(...phlRes.lifecycleEvents, ...dtfxRes.lifecycleEvents);
+            dtfxOnlyLifecycle.push(...dtfxRes.lifecycleEvents);
+
+            // Invariant: after every step, every active DTFX zone must belong to its TF's currentPhlLegId
+            for (const tf of ['1m', '3m', '5m'] as const) {
+                const curLeg = phlRes.legContexts[tf].currentPhlLegId;
+                assert(dtfxSt[tf].currentPhlLegId === curLeg, `${tf} DTFX currentPhlLegId out of sync`);
+                for (const az of dtfxSt[tf].activeZones) {
+                    assert(curLeg !== null && az.phlLegId === curLeg, `${tf} active DTFX zone escaped PHL leg`);
+                }
+                if (phlRes.legContexts[tf].phlLegBoundaryTriggered) {
+                    // On boundary bar, any LEG_ENDED event must carry previousPhlLegId and eventDirection=null
+                    for (const le of dtfxRes.lifecycleEvents.filter(e => e.zoneTimeframe === tf && e.eventType === 'LEG_ENDED')) {
+                        assert(le.eventDirection === null && le.zoneActivity === 'LEG_ENDED' &&
+                            le.phlLegId === phlRes.legContexts[tf].previousPhlLegId,
+                            `${tf} LEG_ENDED must carry previousPhlLegId and null eventDirection`);
+                    }
+                }
+            }
+
+            if (cpIdx === -1 && i > 400 && getV5DTFXActiveZoneViews(dtfxSt, i).length >= 2) {
+                cpIdx = i;
+                cpPhlJson = JSON.stringify(phlSt);
+                cpDtfxJson = JSON.stringify(dtfxSt);
+            } else if (cpIdx !== -1 && i > cpIdx) {
+                tailAfterCp.push(...dtfxRes.lifecycleEvents);
+            }
+        }
+
+        const acc = summarizeV5ZoneLifecycleAccounting(combinedLifecycle);
+        assert(acc.dtfxLegEndedCount > 0 &&
+            acc.dtfxLegEndedByTimeframe['1m'] > 0 &&
+            acc.dtfxLegEndedByTimeframe['3m'] > 0 &&
+            acc.dtfxLegEndedByTimeframe['5m'] > 0,
+            `Expected LEG_ENDED across 1m/3m/5m (got ${JSON.stringify(acc.dtfxLegEndedByTimeframe)})`);
+        assertV5ZoneLifecycleManifestReconciliation(combinedLifecycle, acc);
+
+        // Verify LEG_ENDED never increments historical demand/supply break counters
+        const totalDtfxBroken = dtfxSt['1m'].historicalDemandBreakCount + dtfxSt['1m'].historicalSupplyBreakCount +
+            dtfxSt['3m'].historicalDemandBreakCount + dtfxSt['3m'].historicalSupplyBreakCount +
+            dtfxSt['5m'].historicalDemandBreakCount + dtfxSt['5m'].historicalSupplyBreakCount;
+        assert(totalDtfxBroken === acc.dtfxBrokenCount, 'LEG_ENDED must never increment historical break counters');
+
+        // Checkpoint parity with PHL leg coupling
+        assert(cpIdx > 0, 'Expected coupled checkpoint');
+        let rPhlSt = JSON.parse(cpPhlJson);
+        let rDtfxSt = JSON.parse(cpDtfxJson);
+        const rTail = [];
+        for (let i = cpIdx + 1; i < longWave.length; i++) {
+            const pRes = stepPHLV5Multi(longWave[i], i, rPhlSt, phlCfgs, false, 1.5);
+            rPhlSt = pRes.nextState;
+            const dRes = stepDTFXStrictCBCV5Multi(longWave[i], i, rDtfxSt, dtfxCfgs, false, 1.5, pRes.legContexts);
+            rDtfxSt = dRes.nextState;
+            rTail.push(...dRes.lifecycleEvents);
+        }
+        assert(JSON.stringify(rTail) === JSON.stringify(tailAfterCp) && JSON.stringify(rDtfxSt) === JSON.stringify(dtfxSt),
+            'Coupled 3C DTFX checkpoint parity mismatch');
+
+        // Explicit cross-leg pivot rejection test:
+        // Pivot forms in Leg 1, confirms after Leg 2 starts -> MUST NOT create a zone in Leg 2!
+        const cfg1 = dtfxCfgs[0];
+        let legSt = createInitialV5DTFXStrictCBCState();
+        const leg1Ctx = { currentPhlLegId: 'LEG_1', previousPhlLegId: null, phlLegBoundaryTriggered: true, boundaryEventType: 'CREATED' as const };
+        const leg2Ctx = { currentPhlLegId: 'LEG_2', previousPhlLegId: 'LEG_1', phlLegBoundaryTriggered: true, boundaryEventType: 'CREATED' as const };
+        const stayLeg2 = { currentPhlLegId: 'LEG_2', previousPhlLegId: 'LEG_2', phlLegBoundaryTriggered: false, boundaryEventType: null };
+
+        // Bar 0..1 in LEG_1 (forms high=105 at bar 1); Bar 2 enters LEG_2 and flips down confirming high=105 (extremum in LEG_1!);
+        // Bar 3 breaks above 105 in LEG_2 -> MUST NOT admit LEG_1's high=105!
+        const pivotBars: Array<[number, number, number, number]> = [
+            [100, 102, 99, 101],
+            [101, 105, 100, 104],
+            [104, 104.5, 98, 99],
+            [99, 106, 98.5, 105.5]
+        ];
+        const createdInLeg2 = [];
+        for (let i = 0; i < pivotBars.length; i++) {
+            const [o, h, l, c] = pivotBars[i];
+            const ctx = i === 0 ? leg1Ctx : i === 1 ? { ...leg1Ctx, previousPhlLegId: 'LEG_1', phlLegBoundaryTriggered: false, boundaryEventType: null } : i === 2 ? leg2Ctx : stayLeg2;
+            const res = stepDTFXStrictCBCV5({ time: t0 + i * dt, open: o, high: h, low: l, close: c, volume: 100, isSynthetic: false }, i, legSt, cfg1, false, 1.5, ctx);
+            legSt = res.nextState;
+            createdInLeg2.push(...res.lifecycleEvents.filter(e => e.eventType === 'CREATED'));
+        }
+        assert(createdInLeg2.length === 0, 'Pivot with extremum in LEG_1 confirmed in LEG_2 must not create a LEG_2 DTFX zone');
+
+        // Wait-until-next-leg: while currentPhlLegId === null, zero DTFX zones may be created
+        const nullLegCtx = { currentPhlLegId: null, previousPhlLegId: 'LEG_2', phlLegBoundaryTriggered: true, boundaryEventType: 'BROKEN' as const };
+        const nullRes = stepDTFXStrictCBCV5({ time: t0 + 4 * dt, open: 105.5, high: 108, low: 105, close: 107.5, volume: 100, isSynthetic: false }, 4, legSt, cfg1, false, 1.5, nullLegCtx);
+        assert(nullRes.lifecycleEvents.filter(e => e.eventType === 'CREATED').length === 0 && nullRes.nextState.activeZones.length === 0,
+            'Wait-until-next-leg must forbid zone creation while currentPhlLegId is null');
     });
 
     console.log(`\nPhase A (V5 DTFX Lifecycle) Acceptance: ${passed} passed, ${failed} failed.\n`);

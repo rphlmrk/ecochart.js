@@ -1858,6 +1858,7 @@ function buildV5PHLLifecycleEvent(params: {
         atr14Valid,
         zoneWidthAtr,
         supersededByZoneId,
+        phlLegId: zone.zoneId,
         breakType: zone.breakType,
         previousLevelPrice: zone.previousLevelPrice,
         previousLevelBaseBarIndex: zone.previousLevelBaseBarIndex,
