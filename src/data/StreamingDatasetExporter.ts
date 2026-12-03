@@ -1343,6 +1343,13 @@ function formatV5LifecycleCsvRow(r: V5ZoneLifecycleRecord): string {
     );
 }
 
+/**
+ * Streams all 5 V5 dataset artifacts (4 CSVs + Manifest.json) with O(1) lifecycle/candidate
+ * memory and exact chunkSizeBytes framing. By default (requireFullAudit !== true), it uses
+ * bounded-memory incremental SHA-256 checksums and manifest validation without reading CSVs
+ * back into RAM; setting requireFullAudit: true opts into full read-back verification via
+ * V5ArtifactAuditor and requires both readFile and deleteFile on the sink.
+ */
 export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest): Promise<V5StreamingExportResult> {
     const { rawCandleBuffer, symbol, interval, intervalMs, sink } = request;
     if (!(rawCandleBuffer instanceof Float64Array) || rawCandleBuffer.length === 0 || rawCandleBuffer.length % 6 !== 0) {
@@ -1448,8 +1455,9 @@ export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest):
     };
 
     try {
-        if (request.requireFullAudit === true && typeof sink.readFile !== 'function') {
-            throw new Error('V5 Streaming Export Error: requireFullAudit=true requires a readable StreamingSink.');
+        if (request.requireFullAudit === true &&
+            (typeof sink.readFile !== 'function' || typeof sink.deleteFile !== 'function')) {
+            throw new Error('V5 Streaming Export Error: requireFullAudit=true requires both readFile and deleteFile on StreamingSink.');
         }
 
         const contWriter = await mkByteStreamWriter(fileNames.continuousFileName);
@@ -1555,13 +1563,10 @@ export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest):
         validateV5DatasetManifest(manifest);
         const manifestJson = JSON.stringify(manifest, null, 2);
 
-        // Manifest is written strictly LAST after all 4 CSVs succeed
-        await sink.openFile(fileNames.manifestFileName);
-        openFiles.add(fileNames.manifestFileName);
-        createdFiles.add(fileNames.manifestFileName);
-        await sink.writeChunk(fileNames.manifestFileName, encoder.encode(manifestJson));
-        await sink.closeFile(fileNames.manifestFileName);
-        openFiles.delete(fileNames.manifestFileName);
+        // Manifest is written strictly LAST after all 4 CSVs close, respecting chunkLimit bytes
+        const manifestWriter = await mkByteStreamWriter(fileNames.manifestFileName);
+        await manifestWriter.writeHeader(manifestJson);
+        await manifestWriter.close();
 
         // Full artifact audit ONLY when explicitly opted in via requireFullAudit === true
         let auditStatus: V5StreamingAuditStatus = 'CHECKSUM_AND_MANIFEST_VALIDATED_ONLY';
@@ -1718,9 +1723,14 @@ export async function exportV5BrowserToFolderOrOpfs(params: {
             },
             closeFile: async (fileName: string) => {
                 const writable = writableMap.get(fileName);
-                if (writable) {
-                    writableMap.delete(fileName);
+                if (!writable) return;
+                try {
                     await writable.close();
+                } catch (closeErr) {
+                    try { await writable.abort(); } catch {}
+                    throw closeErr;
+                } finally {
+                    writableMap.delete(fileName);
                 }
             },
             readFile: async (fileName: string) => {
@@ -1737,7 +1747,11 @@ export async function exportV5BrowserToFolderOrOpfs(params: {
                     writableMap.delete(fileName);
                     try { await writable.abort(); } catch {}
                 }
-                await targetDirHandle.removeEntry(fileName);
+                try {
+                    await targetDirHandle.removeEntry(fileName);
+                } catch (e: any) {
+                    if (e?.name !== 'NotFoundError') throw e;
+                }
             }
         };
 
