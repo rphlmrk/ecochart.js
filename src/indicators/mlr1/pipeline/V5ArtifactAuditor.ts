@@ -762,6 +762,16 @@ export class V5ArtifactAuditor {
             }
 
             // Row-order-independent PHL lifecycle ordering checks (uses bar indices, not CSV row order)
+            for (const barKey of phlByBar.keys()) {
+                if (barKey < 0 || barKey >= rawCandles.length) {
+                    return fail('chrono', `PHL lifecycle event bar ${barKey} out of rawCandles range.`);
+                }
+            }
+            for (const barKey of dtfxByBar.keys()) {
+                if (barKey < 0 || barKey >= rawCandles.length) {
+                    return fail('chrono', `DTFX lifecycle event bar ${barKey} out of rawCandles range.`);
+                }
+            }
             for (const [epId, ep] of phlRetestByEpisodeId.entries()) {
                 const cBar = phlCreatedBarByZoneId.get(ep.zoneId);
                 if (cBar === undefined || ep.bar <= cBar) {
@@ -774,6 +784,12 @@ export class V5ArtifactAuditor {
                 const evBar = phlEvictedByZoneIdPre.get(ep.zoneId);
                 if (evBar !== undefined && ep.bar >= evBar) {
                     return fail('chrono', `PHL RETESTED '${epId}' at bar ${ep.bar} occurs on/after EVICTED bar ${evBar}.`);
+                }
+            }
+            for (const [zId, terminal] of phlTerminalByZoneIdPre.entries()) {
+                const cBar = phlCreatedBarByZoneId.get(zId);
+                if (cBar === undefined || terminal.bar <= cBar) {
+                    return fail('chrono', `PHL terminal '${terminal.eventType}' for '${zId}' lacks prior CREATED or occurs on/before creation bar.`);
                 }
             }
             for (const [zId, evBar] of phlEvictedByZoneIdPre.entries()) {
@@ -794,8 +810,26 @@ export class V5ArtifactAuditor {
                 readonly reason: 'PHL_LEG_BROKEN' | 'PHL_LEG_SUPERSEDED' | 'GAP_RESET';
             }>();
             const phlEvictedByZoneId = new Map<string, number>();
-            // Artifact consistency verification via production reducer/tracker replay from parsed CSV & raw candles (not an independent second algorithm).
+            // Artifact consistency verification via production V5DtfxZoneLifecycleReducer replay (not an independent second algorithm)
             const reducer = new V5DtfxZoneLifecycleReducer();
+            const phlPhaseRank: Record<string, number> = {
+                RETESTED: 0,
+                GAP_RESET: 1,
+                EVICTED: 2,
+                BROKEN: 2,
+                SUPERSEDED: 2,
+                CREATED: 3
+            };
+            const orderedPhlBars = [...phlByBar.keys()].sort((a, b) => a - b);
+            const phlReplayMap = new Map<number, V5ZoneLifecycleRecord[]>();
+            for (const b of orderedPhlBars) {
+                phlReplayMap.set(
+                    b,
+                    [...phlByBar.get(b)!].sort((x, y) =>
+                        (phlPhaseRank[x.eventType] ?? 9) - (phlPhaseRank[y.eventType] ?? 9) || x.zoneId.localeCompare(y.zoneId)
+                    )
+                );
+            }
             const dtfxPhaseRank: Record<string, number> = {
                 LEG_ENDED: 0,
                 BROKEN: 1,
@@ -806,7 +840,7 @@ export class V5ArtifactAuditor {
             };
 
             for (let b = 0; b < rawCandles.length; b++) {
-                const phlEvents = phlByBar.get(b) ?? [];
+                const phlEvents = phlReplayMap.get(b) ?? [];
                 for (const tf of ['1m', '3m', '5m'] as const) {
                     const tfPhl = phlEvents.filter(ev => ev.zoneTimeframe === tf);
                     const sameBarTerminatedIds = new Set<string>();

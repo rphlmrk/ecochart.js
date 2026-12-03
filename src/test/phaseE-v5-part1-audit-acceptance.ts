@@ -15,7 +15,7 @@ import {
 import { V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
 import { buildCompletedNativeIndexTimeline } from '../indicators/mlr1/pipeline/V5LifecycleArtifact';
 import { parseCsvDocumentCRLF, serializeCsvRecord } from '../indicators/mlr1/pipeline/V3ArtifactAuditor';
-import type { V5CandidateOutcomeRow, V5ZoneLifecycleRecord } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
+import { computeV5DepthMetrics, type V5CandidateOutcomeRow, type V5ZoneLifecycleRecord } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
 
 function assert(condition: boolean, msg: string): asserts condition {
     if (!condition) throw new Error(`[PhaseEV5Part1Failed] ${msg}`);
@@ -328,7 +328,7 @@ export async function runPhaseEV5Part1AuditAcceptanceTests(): Promise<boolean> {
 
     assert(
         manifestObj.v5OutcomeAndCensoringAccounting!.dtfxReducerSummary.zonesWithRetestInteractionCount > 0,
-        'Precondition: zonesWithRetestInteractionCount must be > 0'
+        'Precondition for Test 10: fixture must have zonesWithRetestInteractionCount > 0'
     );
     const manifestRejectCases: Array<[string, (m: any) => void]> = [
         ['5. Validator rejects negative candidate count', m => { m.v5OutcomeAndCensoringAccounting.candidateAccounting.excludedMissingNextOpen = -1; m.v5OutcomeAndCensoringAccounting.candidateAccounting.eligibleCandidateRows += 1; }],
@@ -409,46 +409,182 @@ export async function runPhaseEV5Part1AuditAcceptanceTests(): Promise<boolean> {
         });
     });
 
-    await runTest('25a. Contract-aligned PHL EVICTED: valid EVICTED (incl. RETESTED before EVICTED & cutoff<=evictBar) passes', async () => {
-        const lifeParsed = parseCsvDocumentCRLF(lifecycleCsv);
-        const hdr = lifeParsed[0];
-        const phlCreatedRow = lifeParsed.find((r, idx) => idx > 0 && r[hdr.indexOf('source')] === 'PHL' && r[hdr.indexOf('eventType')] === 'CREATED')!;
-        const evictZId = `${phlCreatedRow[hdr.indexOf('zoneId')]}_EVTEST`;
-        const cBar = Number(phlCreatedRow[hdr.indexOf('confirmationBaseBarIndex')]);
-        const cRow = [...phlCreatedRow];
-        cRow[hdr.indexOf('zoneId')] = evictZId;
-        cRow[hdr.indexOf('lifecycleId')] = `${evictZId}:CREATED:${cBar}`;
-        const tfStr = cRow[hdr.indexOf('zoneTimeframe')] as '1m' | '3m' | '5m';
-        const tfMs = tfStr === '1m' ? 60_000 : tfStr === '3m' ? 180_000 : 300_000;
-        const nativeTl = buildCompletedNativeIndexTimeline(candles.map(c => c.time), tfMs, dt, false);
-        const eRow = [...cRow];
-        eRow[hdr.indexOf('lifecycleId')] = `${evictZId}:EVICTED:${cBar + 2}`;
-        eRow[hdr.indexOf('eventType')] = 'EVICTED';
-        eRow[hdr.indexOf('zoneActivity')] = 'EVICTED';
-        eRow[hdr.indexOf('eventDirection')] = '';
-        eRow[hdr.indexOf('confirmationBaseBarIndex')] = String(cBar + 2);
-        eRow[hdr.indexOf('confirmationTimestamp')] = String(Number(cRow[hdr.indexOf('createdConfirmationTimestamp')]) + 2 * dt);
-        eRow[hdr.indexOf('confirmationNativeBarIndex')] = String(nativeTl[cBar + 2]);
-        eRow[hdr.indexOf('zoneAgeBaseBars')] = '2';
-        eRow[hdr.indexOf('zoneAgeNativeBars')] = String(nativeTl[cBar + 2] - Number(cRow[hdr.indexOf('createdNativeBarIndex')]));
+    // Build a shortened sub-fixture from candles[0..streamLen-1] containing completedNoneCand and its originating PHL zone
+    const buildEvictBoundaryFixture = async (streamLen: number) => {
+        const subCandles = candles.slice(0, streamLen);
+        const subCfg = createV5PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt });
+        const subRun = new V5PipelineRunner(subCfg);
+        const subCache = new MTFV5SerializerCache();
+        const subLife: V5ZoneLifecycleRecord[] = [];
+        const subRows: V5CandidateOutcomeRow[] = [];
+        const subCont: string[] = [buildV5ContinuousHeader(featureKeys, true)];
+        for (let i = 0; i < subCandles.length; i++) {
+            const st = subRun.stepCandle(subCandles[i]);
+            subCont.push(formatV5ContinuousRow(st, featureKeys, subCache, true));
+            subLife.push(...st.lifecycleEvents);
+            subRows.push(...st.completedOutcomeRows);
+        }
+        const subFin = subRun.finalize();
+        subRows.push(...subFin.trailingOutcomeRows);
+        subRows.sort((a, b) => a.v5_confirmation_bar_index - b.v5_confirmation_bar_index || a.v5_event_id.localeCompare(b.v5_event_id));
+        return { subCandles, subCfg, subRun, subFin, subLife, subRows, subContCsv: subCont.join('\r\n') };
+    };
 
-        // Also test row-order independence: place EVICTED row BEFORE CREATED row in CSV!
-        const validEvictCsv = [...lifeParsed, eRow, cRow].map(r => serializeCsvRecord(r)).join('\r\n');
-        const mValidEvict = JSON.parse(manifestJson);
-        mValidEvict.fileChecksums[fileNames.lifecycleFileName] = await sha256Hex(validEvictCsv);
-        mValidEvict.exportAccounting.actualFileRowCounts[fileNames.lifecycleFileName] += 2;
-        mValidEvict.exportAccounting.tierBConfirmedTeacherEventCount += 2;
-        mValidEvict.zoneLifecycleAccounting.phlCreatedCount += 1;
-        mValidEvict.zoneLifecycleAccounting.phlEvictedCount += 1;
-        const passEvict = await V5ArtifactAuditor.audit({
-            manifestJson: JSON.stringify(mValidEvict, null, 2),
-            continuousCsv, lifecycleCsv: validEvictCsv, representationCsv, strategyEventsCsv,
-            rawCandles: candles, pipelineConfig: cfg
+    const completedNoneCand =
+        candidateRows.find(r => {
+            if (r.phl_leg_terminal_reason !== 'NONE' || r.censored_180 !== 0) return false;
+            const cut = r.observation_cutoff_bar_index;
+            if (cut + 3 > candles.length) return false;
+            return !lifecycleRecords.some(e =>
+                e.zoneTimeframe === r.v5_phl_timeframe &&
+                e.confirmationBaseBarIndex >= cut - 1 &&
+                e.confirmationBaseBarIndex <= cut + 2
+            );
+        }) ??
+        candidateRows.find(r => {
+            if (r.phl_leg_terminal_reason !== 'NONE' || r.censored_180 !== 0) return false;
+            const cut = r.observation_cutoff_bar_index;
+            if (cut + 3 > candles.length) return false;
+            return !lifecycleRecords.some(e =>
+                ((e.source === 'PHL' && e.zoneTimeframe === r.v5_phl_timeframe) ||
+                    (e.source === 'DTFX_STRICTCBC' && e.phlLegId === r.v5_phl_zone_id)) &&
+                e.confirmationBaseBarIndex >= cut - 1 &&
+                e.confirmationBaseBarIndex <= cut + 2
+            );
+        }) ??
+        candidateRows.find(r => r.phl_leg_terminal_reason === 'NONE' && r.censored_180 === 0 && r.observation_cutoff_bar_index + 3 <= candles.length);
+    assert(completedNoneCand !== undefined, 'Expected completed H180 candidate with terminal_reason=NONE');
+
+    const injectPhlEvictedAtBar = async (evictBar: number, subLen: number, placeBeforeCreated = false) => {
+        const sub = await buildEvictBoundaryFixture(subLen);
+        const targetZoneId = completedNoneCand.v5_phl_zone_id;
+        const subCandidate = sub.subRows.find(r => r.v5_event_id === completedNoneCand.v5_event_id);
+        assert(subCandidate !== undefined, 'Sub-fixture must contain the target candidate outcome.');
+        assert(
+            subCandidate.v5_phl_zone_id === targetZoneId &&
+            subCandidate.observation_cutoff_bar_index === completedNoneCand.observation_cutoff_bar_index,
+            'Sub-fixture candidate zone/cutoff must match the target candidate.'
+        );
+        assert(
+            subCandidate.phl_leg_terminal_reason === 'NONE' && subCandidate.censored_180 === 0,
+            'Sub-fixture must contain the completed, uncensored H180 candidate.'
+        );
+        const targetCreated = sub.subLife.find(e => e.source === 'PHL' && e.zoneId === targetZoneId && e.eventType === 'CREATED');
+        const targetRetest = sub.subLife.find(
+            e => e.source === 'PHL' && e.zoneId === targetZoneId && e.eventType === 'RETESTED' && e.retestEpisodeId === subCandidate.v5_phl_retest_episode_id
+        );
+        assert(
+            targetCreated !== undefined && targetRetest !== undefined &&
+            targetCreated.zoneId === subCandidate.v5_phl_zone_id &&
+            targetRetest.zoneId === subCandidate.v5_phl_zone_id,
+            'Target CREATED, RETESTED episode, and candidate must share the same PHL zoneId.'
+        );
+        const allZoneRetests = sub.subLife.filter(e => e.source === 'PHL' && e.zoneId === targetZoneId && e.eventType === 'RETESTED');
+        const latestRetestCount = allZoneRetests[allZoneRetests.length - 1]?.retestCount ?? targetRetest.retestCount;
+
+        const tfMs = targetCreated.zoneTimeframe === '5m' ? 300_000 : targetCreated.zoneTimeframe === '3m' ? 180_000 : 60_000;
+        const natTl = buildCompletedNativeIndexTimeline(sub.subCandles.map(c => c.time), tfMs, dt, false);
+        const confNat = natTl[evictBar];
+        const depth = computeV5DepthMetrics(targetCreated.zoneTop, targetCreated.zoneBot, sub.subCandles[evictBar].close, targetCreated.zoneDirection);
+
+        // Read exact ATR at evictBar from Continuous CSV
+        const contRows = parseCsvDocumentCRLF(sub.subContCsv);
+        const atrValid = contRows[evictBar + 1][contRows[0].indexOf('valid_ATR_14')] === 'true';
+        const atrVal = Number(contRows[evictBar + 1][contRows[0].indexOf('ATR_14')]);
+        const validAtr = atrValid && atrVal > 0;
+
+        const evictedRec: V5ZoneLifecycleRecord = {
+            lifecycleId: `${targetZoneId}:EVICTED:${evictBar}`,
+            zoneId: targetZoneId,
+            symbol: 'SOLUSDT',
+            source: 'PHL',
+            zoneTimeframe: targetCreated.zoneTimeframe,
+            zoneSide: targetCreated.zoneSide,
+            zoneDirection: targetCreated.zoneDirection,
+            eventType: 'EVICTED',
+            eventDirection: null,
+            zoneActivity: 'EVICTED',
+            eventRole: 'ZONE_LIFECYCLE',
+            outcomeEligible: false,
+            retestCount: latestRetestCount,
+            retestEpisodeId: null,
+            zoneTop: targetCreated.zoneTop,
+            zoneBot: targetCreated.zoneBot,
+            createdSourceTimestamp: targetCreated.createdSourceTimestamp,
+            createdConfirmationTimestamp: targetCreated.createdConfirmationTimestamp,
+            confirmationTimestamp: sub.subCandles[evictBar].time,
+            createdBaseBarIndex: targetCreated.createdBaseBarIndex,
+            confirmationBaseBarIndex: evictBar,
+            createdNativeBarIndex: targetCreated.createdNativeBarIndex,
+            confirmationNativeBarIndex: confNat,
+            zoneAgeBaseBars: evictBar - targetCreated.createdBaseBarIndex,
+            zoneAgeNativeBars: confNat - targetCreated.createdNativeBarIndex,
+            touchDepthNormRaw: null,
+            touchDepthNormClamped: null,
+            closeDepthNormRaw: depth.raw,
+            closeDepthNormClamped: depth.clamped,
+            atr14Valid: validAtr,
+            zoneWidthAtr: validAtr ? (targetCreated.zoneTop - targetCreated.zoneBot) / atrVal : null,
+            supersededByZoneId: null,
+            phlLegId: null
+        };
+
+        // Build clean lifecycle list (preserving other records up to subLen, placing EVICTED before CREATED if testing row-order independence)
+        const baseLife = sub.subLife.filter(r => !(r.source === 'PHL' && r.zoneId === targetZoneId && (r.eventType === 'BROKEN' || r.eventType === 'SUPERSEDED')));
+        const finalLife = placeBeforeCreated ? [evictedRec, ...baseLife] : [...baseLife, evictedRec];
+
+        const lCsv = serializeV5ZoneLifecycleCsv(finalLife);
+        const rCsv = serializeV5RepresentationCsv(sub.subRows);
+        const eCsv = serializeV5StrategyEventsCsv(sub.subRows);
+        const mObj = buildV5DatasetManifest({
+            runner: sub.subRun,
+            config: sub.subCfg,
+            totalRawCandles: sub.subCandles.length,
+            startTimestamp: sub.subCandles[0].time,
+            endTimestamp: sub.subCandles[sub.subCandles.length - 1].time,
+            candidateAccounting: sub.subFin.candidateAccounting,
+            dtfxReducerSummary: sub.subFin.dtfxReducerSummary,
+            lifecycleRecords: finalLife,
+            continuousRowCount: sub.subCandles.length,
+            representationRowCount: sub.subRows.length,
+            strategyEventRowCount: sub.subRows.length,
+            auditResults: passAuditStub,
+            fileChecksums: {
+                continuousSha256: await sha256Hex(sub.subContCsv),
+                representationSha256: await sha256Hex(rCsv),
+                strategyEventsSha256: await sha256Hex(eCsv),
+                lifecycleSha256: await sha256Hex(lCsv)
+            },
+            buildTimestamp: 1_700_000_000_000
         });
-        assert(passEvict.passed, `Valid PHL EVICTED must pass regardless of row order: ${passEvict.remarks.join('; ')}`);
+
+        return V5ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(mObj, null, 2),
+            continuousCsv: sub.subContCsv, lifecycleCsv: lCsv, representationCsv: rCsv, strategyEventsCsv: eCsv,
+            rawCandles: sub.subCandles, pipelineConfig: sub.subCfg
+        });
+    };
+
+    await runTest('25a. PHL EVICTED with candidate outcome cutoff < evictBar (and EVICTED row before CREATED) PASSES', async () => {
+        const cutoff = completedNoneCand.observation_cutoff_bar_index;
+        const res = await injectPhlEvictedAtBar(cutoff + 2, cutoff + 3, true);
+        assert(res.passed, `Expected cutoff < evictBar to pass: ${res.remarks.join('; ')}`);
     });
 
-    await runTest('25b. PHL RETESTED on/after EVICTED bar rejected independently of CSV row order', async () => {
+    await runTest('25b. PHL EVICTED with candidate outcome cutoff === evictBar PASSES', async () => {
+        const cutoff = completedNoneCand.observation_cutoff_bar_index;
+        const res = await injectPhlEvictedAtBar(cutoff, cutoff + 1, false);
+        assert(res.passed, `Expected cutoff === evictBar to pass: ${res.remarks.join('; ')}`);
+    });
+
+    await runTest('25c. PHL EVICTED with candidate outcome cutoff > evictBar REJECTS', async () => {
+        const cutoff = completedNoneCand.observation_cutoff_bar_index;
+        const res = await injectPhlEvictedAtBar(cutoff - 1, cutoff + 1, false);
+        assert(!res.passed && res.remarks.some(r => r.includes('post-eviction outcomes')),
+            `Expected cutoff > evictBar rejection, got: ${res.remarks.join('; ')}`);
+    });
+
+    await runTest('25d. PHL RETESTED on/after EVICTED bar rejected independently of CSV row order', async () => {
         const lifeParsed = parseCsvDocumentCRLF(lifecycleCsv);
         const hdr = lifeParsed[0];
         const termZones = new Set(
@@ -462,39 +598,52 @@ export async function runPhaseEV5Part1AuditAcceptanceTests(): Promise<boolean> {
         )!;
         const rZoneId = phlRetestRow[hdr.indexOf('zoneId')];
         const rBar = Number(phlRetestRow[hdr.indexOf('confirmationBaseBarIndex')]);
-        // Inject EVICTED at same bar rBar on rZoneId (placed after RETESTED row)
         const eRow = [...phlRetestRow];
         eRow[hdr.indexOf('lifecycleId')] = `${rZoneId}:EVICTED:${rBar}`;
         eRow[hdr.indexOf('eventType')] = 'EVICTED';
         eRow[hdr.indexOf('zoneActivity')] = 'EVICTED';
         eRow[hdr.indexOf('eventDirection')] = '';
         eRow[hdr.indexOf('retestEpisodeId')] = '';
-        await expectAuditRejectWithValidHashes('PHL RETESTED on EVICTED bar', {
-            life: [...lifeParsed, eRow].map(r => serializeCsvRecord(r)).join('\r\n'),
-            manifestPatch: m => {
-                m.exportAccounting.actualFileRowCounts[fileNames.lifecycleFileName] += 1;
-                m.exportAccounting.tierBConfirmedTeacherEventCount += 1;
-                m.zoneLifecycleAccounting.phlEvictedCount += 1;
-            }
+        const lCsv = [...lifeParsed, eRow].map(r => serializeCsvRecord(r)).join('\r\n');
+        const mObj = JSON.parse(manifestJson);
+        mObj.fileChecksums[fileNames.lifecycleFileName] = await sha256Hex(lCsv);
+        mObj.exportAccounting.actualFileRowCounts[fileNames.lifecycleFileName] += 1;
+        mObj.exportAccounting.tierBConfirmedTeacherEventCount += 1;
+        mObj.zoneLifecycleAccounting.phlEvictedCount += 1;
+        const res = await V5ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(mObj, null, 2),
+            continuousCsv, lifecycleCsv: lCsv, representationCsv, strategyEventsCsv,
+            rawCandles: candles, pipelineConfig: cfg
         });
+        assert(!res.passed && res.remarks.some(r => r.includes('on/after EVICTED bar')),
+            `Expected 'on/after EVICTED bar' rejection, got: ${res.remarks.join('; ')}`);
     });
 
-    await runTest('25c. PHL EVICTED contradicting candidate outcomes (cutoff > evictBar or PHL_LEG_BROKEN) rejected', async () => {
+    await runTest('25e. PHL EVICTED contradicting PHL_LEG_BROKEN candidate rejected', async () => {
         const lifeParsed = parseCsvDocumentCRLF(lifecycleCsv);
         const hdr = lifeParsed[0];
-        const phlBrokenRow = lifeParsed.findIndex((r, idx) => idx > 0 && r[hdr.indexOf('source')] === 'PHL' && r[hdr.indexOf('eventType')] === 'BROKEN');
+        const brokenCand = candidateRows.find(r => r.phl_leg_terminal_reason === 'PHL_LEG_BROKEN');
+        assert(brokenCand !== undefined, 'Expected candidate with phl_leg_terminal_reason=PHL_LEG_BROKEN');
+        const phlBrokenRow = lifeParsed.findIndex(
+            (r, idx) => idx > 0 && r[hdr.indexOf('source')] === 'PHL' && r[hdr.indexOf('eventType')] === 'BROKEN' && r[hdr.indexOf('zoneId')] === brokenCand.v5_phl_zone_id
+        );
         assert(phlBrokenRow > 0, 'Expected PHL BROKEN row');
         const badEvictRows = lifeParsed.map(r => [...r]);
         badEvictRows[phlBrokenRow][hdr.indexOf('eventType')] = 'EVICTED';
         badEvictRows[phlBrokenRow][hdr.indexOf('zoneActivity')] = 'EVICTED';
         badEvictRows[phlBrokenRow][hdr.indexOf('eventDirection')] = '';
-        await expectAuditRejectWithValidHashes('PHL EVICTED contradicting PHL_LEG_BROKEN candidate', {
-            life: badEvictRows.map(r => serializeCsvRecord(r)).join('\r\n'),
-            manifestPatch: m => {
-                m.zoneLifecycleAccounting.phlBrokenCount -= 1;
-                m.zoneLifecycleAccounting.phlEvictedCount += 1;
-            }
+        const lCsv = badEvictRows.map(r => serializeCsvRecord(r)).join('\r\n');
+        const mObj = JSON.parse(manifestJson);
+        mObj.fileChecksums[fileNames.lifecycleFileName] = await sha256Hex(lCsv);
+        mObj.zoneLifecycleAccounting.phlBrokenCount -= 1;
+        mObj.zoneLifecycleAccounting.phlEvictedCount += 1;
+        const res = await V5ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(mObj, null, 2),
+            continuousCsv, lifecycleCsv: lCsv, representationCsv, strategyEventsCsv,
+            rawCandles: candles, pipelineConfig: cfg
         });
+        assert(!res.passed && res.remarks.some(r => r.includes('cannot have post-eviction outcomes or be labelled PHL_LEG_BROKEN')),
+            `Expected PHL_LEG_BROKEN contradiction rejection, got: ${res.remarks.join('; ')}`);
     });
 
     await runTest('26. Duplicate PHL retestEpisodeId (consistent manifest accounting) rejected specifically by duplicate check', async () => {
