@@ -1,5 +1,6 @@
-import type { DatasetManifest, ExportAccounting, IntegrityAuditResults } from '../dataset/DatasetManifest';
-import { createDatasetManifest, evaluateDatasetUptime } from '../dataset/ObservationBackbone';
+import type { DatasetManifest, ExportAccounting, IntegrityAuditResults, MissingDataStatistics } from '../dataset/DatasetManifest';
+import type { IntegrityPolicy } from '../dataset/DatasetConfig';
+import { createDatasetManifest, evaluateDatasetUptime, type BackboneStats, type RawSourceTimestampBounds } from '../dataset/ObservationBackbone';
 import { ML1_CONFIG_D, ML1_CONFIG_D_VERSION } from '../ML1FeatureConfigs';
 import { createInitialML1FeatureStateV6, stepML1FeaturesV6 } from '../ML1FeatureEngine';
 import {
@@ -904,6 +905,236 @@ export function buildV5DatasetManifest(params: {
     });
 
     validateV5DatasetManifest(finalizedManifest, lifecycleRecords);
+    return finalizedManifest;
+}
+
+export function createEmptyV5ZoneLifecycleAccounting(): {
+    dtfxCreatedCount: number;
+    dtfxRetestedCount: number;
+    dtfxBrokenCount: number;
+    dtfxEvictedCount: number;
+    dtfxGapResetCount: number;
+    dtfxLegEndedCount: number;
+    dtfxLegEndedByTimeframe: { '1m': number; '3m': number; '5m': number };
+    phlCreatedCount: number;
+    phlRetestedCount: number;
+    phlBrokenCount: number;
+    phlEvictedCount: number;
+    phlSupersededCount: number;
+    phlGapResetCount: number;
+} {
+    return {
+        dtfxCreatedCount: 0,
+        dtfxRetestedCount: 0,
+        dtfxBrokenCount: 0,
+        dtfxEvictedCount: 0,
+        dtfxGapResetCount: 0,
+        dtfxLegEndedCount: 0,
+        dtfxLegEndedByTimeframe: { '1m': 0, '3m': 0, '5m': 0 },
+        phlCreatedCount: 0,
+        phlRetestedCount: 0,
+        phlBrokenCount: 0,
+        phlEvictedCount: 0,
+        phlSupersededCount: 0,
+        phlGapResetCount: 0
+    };
+}
+
+export function accumulateV5ZoneLifecycleAccounting(
+    acc: ReturnType<typeof createEmptyV5ZoneLifecycleAccounting>,
+    r: V5ZoneLifecycleRecord
+): void {
+    if (r.source === 'DTFX_STRICTCBC') {
+        if (r.eventType === 'CREATED') acc.dtfxCreatedCount++;
+        else if (r.eventType === 'RETESTED') acc.dtfxRetestedCount++;
+        else if (r.eventType === 'BROKEN') acc.dtfxBrokenCount++;
+        else if (r.eventType === 'EVICTED') acc.dtfxEvictedCount++;
+        else if (r.eventType === 'GAP_RESET') acc.dtfxGapResetCount++;
+        else if (r.eventType === 'LEG_ENDED') {
+            acc.dtfxLegEndedCount++;
+            acc.dtfxLegEndedByTimeframe[r.zoneTimeframe]++;
+        }
+    } else if (r.source === 'PHL') {
+        if (r.eventType === 'CREATED') acc.phlCreatedCount++;
+        else if (r.eventType === 'RETESTED') acc.phlRetestedCount++;
+        else if (r.eventType === 'BROKEN') acc.phlBrokenCount++;
+        else if (r.eventType === 'EVICTED') acc.phlEvictedCount++;
+        else if (r.eventType === 'SUPERSEDED') acc.phlSupersededCount++;
+        else if (r.eventType === 'GAP_RESET') acc.phlGapResetCount++;
+    } else {
+        throw new Error(`V5 Accounting Error: unknown source '${String(r.source)}'.`);
+    }
+}
+
+export function buildV5StreamingDatasetManifest(params: {
+    readonly symbol: string;
+    readonly timeframe: string;
+    readonly intervalMs: number;
+    readonly include3m5mMtf: boolean;
+    readonly requireContiguous: boolean;
+    readonly startTimestamp: number;
+    readonly endTimestamp: number;
+    readonly stats: BackboneStats;
+    readonly integrityPolicy: IntegrityPolicy;
+    readonly continuousRowCount: number;
+    readonly lifecycleCount: number;
+    readonly zoneLifecycleAccounting: V5ZoneLifecycleAccountingSummary;
+    readonly candidateRowCount: number;
+    readonly candidateAccounting: V5CandidateOutcomeAccounting;
+    readonly dtfxReducerSummary: V5DtfxReducerSummary;
+    readonly fileChecksums: Readonly<Record<string, string>>;
+    readonly sourceTimestampBounds?: RawSourceTimestampBounds;
+    readonly mtfStats?: Partial<MissingDataStatistics>;
+    readonly buildTimestamp?: number;
+}): DatasetManifest {
+    if (typeof params.symbol !== 'string' || params.symbol.trim().length === 0 ||
+        typeof params.timeframe !== 'string' || params.timeframe.trim().length === 0 ||
+        !Number.isSafeInteger(params.intervalMs) || params.intervalMs <= 0 ||
+        typeof params.include3m5mMtf !== 'boolean' || typeof params.requireContiguous !== 'boolean') {
+        throw new Error('V5 Streaming Manifest Error: invalid symbol/timeframe/intervalMs/boolean settings.');
+    }
+    assertNonNegativeSafeInt(params.continuousRowCount, 'continuousRowCount');
+    assertNonNegativeSafeInt(params.lifecycleCount, 'lifecycleCount');
+    assertNonNegativeSafeInt(params.candidateRowCount, 'candidateRowCount');
+
+    const fileNames = getV5FileNames(params.symbol, params.timeframe);
+    assertV5CandidateAccountingEquations(params.candidateAccounting);
+    assertV5DtfxReducerSummary(params.dtfxReducerSummary);
+    if (params.candidateAccounting.eligibleCandidateRows !== params.candidateRowCount) {
+        throw new Error('V5 Streaming Manifest Error: eligibleCandidateRows !== candidateRowCount.');
+    }
+    if (params.continuousRowCount !== params.stats.acceptedObservationCount) {
+        throw new Error(
+            `V5 Streaming Manifest Error: continuousRowCount (${params.continuousRowCount}) !== stats.acceptedObservationCount (${params.stats.acceptedObservationCount}).`
+        );
+    }
+
+    const frozenLifeAcct: V5ZoneLifecycleAccountingSummary = {
+        ...params.zoneLifecycleAccounting,
+        dtfxLegEndedByTimeframe: { ...params.zoneLifecycleAccounting.dtfxLegEndedByTimeframe }
+    };
+    assertV5LifecycleVsReducerConsistency(frozenLifeAcct, params.dtfxReducerSummary, params.candidateAccounting);
+
+    const uptime = evaluateDatasetUptime(
+        params.stats,
+        params.integrityPolicy,
+        params.intervalMs,
+        params.sourceTimestampBounds ?? {
+            startTimestamp: params.startTimestamp,
+            endTimestamp: params.endTimestamp
+        }
+    );
+    if (params.requireContiguous && (!uptime.isUptimeValid || params.stats.missingIntervalCount > 0)) {
+        throw new Error('V5 Streaming Manifest Error: contiguous export rejected stream with missing intervals.');
+    }
+
+    const expectedFiles = [
+        fileNames.continuousFileName,
+        fileNames.representationFileName,
+        fileNames.strategyEventsFileName,
+        fileNames.lifecycleFileName
+    ];
+    assertExactStringMapKeys(params.fileChecksums, expectedFiles, 'fileChecksums');
+    for (const f of expectedFiles) {
+        if (typeof params.fileChecksums[f] !== 'string' || !/^[0-9a-f]{64}$/.test(params.fileChecksums[f])) {
+            throw new Error(`V5 Streaming Manifest Error: invalid SHA-256 for '${f}'.`);
+        }
+    }
+
+    const exportAccounting: ExportAccounting = Object.freeze({
+        rawSourceCandleCount: params.stats.sourceRowCount,
+        acceptedSourceObservationCount: params.stats.acceptedObservationCount,
+        rejectedSourceObservationCount: params.stats.rejectedObservationCount,
+        tierAContinuousObservationCount: params.continuousRowCount,
+        tierAEventRepresentationRowCount: params.candidateRowCount,
+        tierBConfirmedTeacherEventCount: params.lifecycleCount,
+        tierCOutcomeRowCount: params.candidateRowCount,
+        actualFileRowCounts: Object.freeze({
+            [fileNames.continuousFileName]: params.continuousRowCount,
+            [fileNames.representationFileName]: params.candidateRowCount,
+            [fileNames.strategyEventsFileName]: params.candidateRowCount,
+            [fileNames.lifecycleFileName]: params.lifecycleCount
+        })
+    });
+    assertV5ExportAccountingContract(exportAccounting, fileNames, params.candidateAccounting, params.lifecycleCount);
+
+    const featureConfigVersion = params.include3m5mMtf
+        ? `${ML1_CONFIG_D_VERSION}+${V5_3M5M_MTF_VERSION}`
+        : ML1_CONFIG_D_VERSION;
+
+    const frozenBuildConfig = Object.freeze({
+        symbol: params.symbol,
+        baseTimeframe: params.timeframe,
+        datasetVersion: V5_DATASET_VERSION,
+        representationSchemaVersion: V5_REPRESENTATION_SCHEMA_VERSION,
+        modelInputSchemaVersion: V5_MODEL_INPUT_SCHEMA_VERSION,
+        sourceIntervalMs: params.intervalMs,
+        featureConfigVersion,
+        teacherVersion: V5_TEACHER_VERSION,
+        outcomeConfigVersion: V5_OUTCOME_CONFIG_VERSION,
+        dateRange: Object.freeze({ startTimestamp: params.startTimestamp, endTimestamp: params.endTimestamp }),
+        integrityPolicy: Object.freeze({ ...params.integrityPolicy }),
+        exportConfig: Object.freeze({
+            exportTierA: true,
+            exportTierB: true,
+            exportTierC: true,
+            separateFiles: true
+        })
+    });
+
+    const frozenAuditResults: IntegrityAuditResults = Object.freeze({
+        passed: true,
+        chronologyValid: true,
+        identityUnique: true,
+        inputOutcomeSeparationValid: true,
+        remarks: Object.freeze([
+            `V5 Pipeline (PHL Entry Zones + DTFX D/S Context, 3m/5m MTF, PHL-boundary censoring): ` +
+                `${params.candidateAccounting.totalCandidateEvents} candidates, ${params.candidateAccounting.eligibleCandidateRows} eligible ` +
+                `(all=${params.candidateAccounting.candidatesCompletedAllHorizons}, partial=${params.candidateAccounting.candidatesPartiallyCensored}, full=${params.candidateAccounting.candidatesFullyCensored}), ` +
+                `excluded(missingOpen=${params.candidateAccounting.excludedMissingNextOpen}, unwarmedAtr=${params.candidateAccounting.excludedUnwarmedAtr}).`,
+            `DTFX Reducer: created=${params.dtfxReducerSummary.totalZonesCreated}, broken=${params.dtfxReducerSummary.zonesCompletedBrokenBeforeBoundary}, ` +
+                `legEnded=${params.dtfxReducerSummary.zonesCensoredByLegEnded}, gapReset=${params.dtfxReducerSummary.zonesCensoredByGapReset}, ` +
+                `evicted=${params.dtfxReducerSummary.zonesCensoredByEviction}, eos=${params.dtfxReducerSummary.zonesCensoredByEndOfStream}.`,
+            `SHA-256 ${fileNames.continuousFileName}: ${params.fileChecksums[fileNames.continuousFileName]}`,
+            `SHA-256 ${fileNames.representationFileName}: ${params.fileChecksums[fileNames.representationFileName]}`,
+            `SHA-256 ${fileNames.strategyEventsFileName}: ${params.fileChecksums[fileNames.strategyEventsFileName]}`,
+            `SHA-256 ${fileNames.lifecycleFileName}: ${params.fileChecksums[fileNames.lifecycleFileName]}`
+        ])
+    });
+
+    const baseManifest = createDatasetManifest(
+        `DS_${params.symbol}_${params.timeframe}_V${V5_DATASET_VERSION}`,
+        'BINANCE_SPOT',
+        frozenBuildConfig,
+        params.stats,
+        uptime,
+        frozenAuditResults,
+        exportAccounting,
+        params.mtfStats
+    );
+
+    const withTs = params.buildTimestamp === undefined
+        ? baseManifest
+        : { ...baseManifest, buildTimestamp: params.buildTimestamp };
+
+    const finalizedManifest: DatasetManifest = deepFreeze({
+        ...withTs,
+        teacherTimeframes: { phl: ['1m', '3m', '5m'], dtfxStrictCbc: ['1m', '3m', '5m'] },
+        fileChecksums: {
+            [fileNames.continuousFileName]: params.fileChecksums[fileNames.continuousFileName],
+            [fileNames.representationFileName]: params.fileChecksums[fileNames.representationFileName],
+            [fileNames.strategyEventsFileName]: params.fileChecksums[fileNames.strategyEventsFileName],
+            [fileNames.lifecycleFileName]: params.fileChecksums[fileNames.lifecycleFileName]
+        },
+        zoneLifecycleAccounting: frozenLifeAcct,
+        v5PipelineSettings: { requireContiguous: params.requireContiguous, include3m5mMtf: params.include3m5mMtf },
+        v5OutcomeAndCensoringAccounting: {
+            candidateAccounting: { ...params.candidateAccounting, countsByTimeframe: { ...params.candidateAccounting.countsByTimeframe } },
+            dtfxReducerSummary: { ...params.dtfxReducerSummary }
+        }
+    });
+
+    validateV5DatasetManifest(finalizedManifest);
     return finalizedManifest;
 }
 

@@ -37,15 +37,27 @@ import { favoritesManager } from './data/FavoritesManager';
 import { DataWorkerClient } from './workers/DataWorkerClient';
 import { TimeframeResampler } from './data/TimeframeResampler';
 export { alertManager } from './alerts/AlertManager';
-import { AIExporter, DatasetAuditor } from './data/AIExporter';
+import { AIExporter, createVerifiedV4DatasetArchive, createVerifiedV5DatasetArchive, DatasetAuditor } from './data/AIExporter';
 import {
     StreamingDatasetExporter,
+    exportV5BrowserToFolderOrOpfs,
+    exportV5ToFolderOrOpfs,
     runV3StreamingExportParityTest,
     runV4StreamingExportParityTest
 } from './data/StreamingDatasetExporter';
-export { AIExporter, DatasetAuditor, StreamingDatasetExporter, runV3StreamingExportParityTest, runV4StreamingExportParityTest };
+export {
+    AIExporter,
+    DatasetAuditor,
+    StreamingDatasetExporter,
+    createVerifiedV4DatasetArchive,
+    createVerifiedV5DatasetArchive,
+    exportV5ToFolderOrOpfs,
+    runV3StreamingExportParityTest,
+    runV4StreamingExportParityTest
+};
 import { BackgroundDataMiner } from './data/BackgroundDataMiner';
 import type { V4DTFXStrictCBCTimeframe } from './indicators/mlr1/teachers/DTFXStrictCBCTeacher';
+import type { V5ZoneTimeframe } from './indicators/mlr1/pipeline/V5OutcomeContracts';
 import { AlertUI } from './alerts/AlertUI';
 import { runMilestone1AcceptanceSuite } from './test/milestone1-acceptance';
 export { runMilestone1AcceptanceSuite };
@@ -117,6 +129,7 @@ import { runPhaseBV5PhlAcceptanceTests } from './test/phaseB-v5-phl-acceptance';
 import { runPhaseCV5ChartAcceptanceTests } from './test/phaseC-v5-chart-acceptance';
 import { runPhaseDV5Step3AAcceptanceTests } from './test/phaseD-v5-pipeline-censoring-acceptance';
 import { runPhaseEV5Part1AuditAcceptanceTests } from './test/phaseE-v5-part1-audit-acceptance';
+import { runPhaseEV5ExportAcceptanceTests } from './test/phaseE-v5-export-acceptance';
 export {
     runPhase1V6AcceptanceTests,
     runPhase2V4MTFAcceptanceTests,
@@ -126,7 +139,8 @@ export {
     runPhaseBV5PhlAcceptanceTests,
     runPhaseCV5ChartAcceptanceTests,
     runPhaseDV5Step3AAcceptanceTests,
-    runPhaseEV5Part1AuditAcceptanceTests
+    runPhaseEV5Part1AuditAcceptanceTests,
+    runPhaseEV5ExportAcceptanceTests
 };
 
 const auditBoundButtons = new WeakSet<HTMLElement>();
@@ -149,6 +163,10 @@ function candlesFromFlatBuffer(buffer: Float64Array): ML1Candle[] {
         });
     }
     return candles;
+}
+
+export function resolveAiExportVersion(rawValue: string | null | undefined): 4 | 5 {
+    return rawValue === '4' ? 4 : 5;
 }
 
 export interface SavedPaneState {
@@ -5085,8 +5103,10 @@ export class WorkspaceManager {
                 alert(`Unsupported chart interval for export: ${exportInterval}`);
                 return;
             }
+            const versionSelect = document.getElementById('select-ai-dataset-version') as HTMLSelectElement | null;
+            const exportVersion = resolveAiExportVersion(versionSelect?.value);
             if (exportInterval !== '1m') {
-                alert('V4 Multi-Teacher Dataset export requires a 1m base chart.');
+                alert(`V${exportVersion} Dataset export requires a 1m base chart.`);
                 return;
             }
             const VALID_V4_DTFX_TFS = new Set<V4DTFXStrictCBCTimeframe>(['1m', '3m', '5m']);
@@ -5176,35 +5196,93 @@ export class WorkspaceManager {
                 }
                 const mtfV4Check = document.getElementById('check-ai-v4-3m5m-mtf') as HTMLInputElement | null;
                 const include3m5mMtf = exportInterval === '1m' && (mtfV4Check?.checked ?? true);
+                const sourceBounds = customStartMs !== undefined && customEndMs !== undefined
+                    ? { startTimestamp: customStartMs, endTimestamp: customEndMs }
+                    : undefined;
 
-                if (loadingTitle) {
-                    loadingTitle.textContent = 'Streaming 4-File V4 Multi-Teacher Dataset...';
-                }
-                if (loadingDetail) loadingDetail.textContent = 'Processing V4 1m/3m/5m features & writing chunks...';
-
-                const streamResult = await StreamingDatasetExporter.exportV4ToFolderOrOpfs({
-                    rawCandleBuffer,
-                    symbol: exportSymbol,
-                    interval: exportInterval,
-                    intervalMs,
-                    include3m5mMtf,
-                    phlTimeframes: ['1m', '3m', '5m'] as const, // Contract: PHL is fixed at 1m, 3m, 5m (ps=8)
-                    dtfxStrictCbcTimeframes: selectedV4DtfxTfs,
-                    rootDirHandle: selectedDirHandle,
-                    sourceTimestampBounds: customStartMs !== undefined && customEndMs !== undefined
-                        ? { startTimestamp: customStartMs, endTimestamp: customEndMs }
-                        : undefined,
-                    signal: exportAbortController.signal,
-                    onProgress: (pct: number, detail: string) => {
-                        if (progressFill) progressFill.style.width = `${pct}%`;
-                        if (progressPct) progressPct.textContent = `${pct}%`;
-                        if (loadingDetail) loadingDetail.textContent = detail;
+                if (exportVersion === 5) {
+                    if (loadingTitle) {
+                        loadingTitle.textContent = 'Streaming 5-File V5 PHL+DTFX Dataset...';
                     }
-                });
-                rawCandleBuffer = null;
-                console.log('✅ Streaming V4 Export Complete:', streamResult);
-                if (loadingDetail) {
-                    loadingDetail.textContent = `Exported ${streamResult.telemetry.totalEvents} events (${streamResult.telemetry.durationMs}ms, peak heap ${streamResult.telemetry.peakHeapMB ?? 'N/A'} MB).`;
+                    if (loadingDetail) loadingDetail.textContent = 'Processing V5 1m/3m/5m PHL + DTFX lifecycle & censoring...';
+
+                    if (selectedDirHandle || StreamingDatasetExporter.isOpfsSupported()) {
+                        const streamV5Result = await exportV5BrowserToFolderOrOpfs({
+                            rawCandleBuffer,
+                            symbol: exportSymbol,
+                            interval: exportInterval,
+                            intervalMs,
+                            include3m5mMtf,
+                            timeframes: selectedV4DtfxTfs as readonly V5ZoneTimeframe[],
+                            requireContiguous: false,
+                            rootDirHandle: selectedDirHandle,
+                            sourceTimestampBounds: sourceBounds,
+                            signal: exportAbortController.signal,
+                            onProgress: (pct: number, detail: string) => {
+                                if (progressFill) progressFill.style.width = `${pct}%`;
+                                if (progressPct) progressPct.textContent = `${pct}%`;
+                                if (loadingDetail) loadingDetail.textContent = detail;
+                            }
+                        });
+                        rawCandleBuffer = null;
+                        console.log('✅ Streaming V5 Export Complete:', streamV5Result);
+                        if (loadingDetail) {
+                            loadingDetail.textContent = `Exported V5 ${streamV5Result.telemetry.totalEvents} candidates (${streamV5Result.telemetry.durationMs}ms, peak heap ${streamV5Result.telemetry.peakHeapMB ?? 'N/A'} MB).`;
+                        }
+                    } else {
+                        const zipBytes = await createVerifiedV5DatasetArchive({
+                            rawCandleBuffer,
+                            symbol: exportSymbol,
+                            interval: exportInterval,
+                            intervalMs,
+                            include3m5mMtf,
+                            timeframes: selectedV4DtfxTfs as readonly V5ZoneTimeframe[],
+                            requireContiguous: false,
+                            sourceTimestampBounds: sourceBounds
+                        });
+                        rawCandleBuffer = null;
+                        const blob = new Blob([zipBytes as unknown as BlobPart], { type: 'application/zip' });
+                        const url = URL.createObjectURL(blob);
+                        const a = document.createElement('a');
+                        a.href = url;
+                        a.download = `MLR1_${exportSymbol}_${exportInterval}_V5_Dataset.zip`;
+                        document.body.appendChild(a);
+                        a.click();
+                        setTimeout(() => {
+                            if (a.parentNode) document.body.removeChild(a);
+                            URL.revokeObjectURL(url);
+                        }, 1500);
+                        console.log('✅ Verified V5 ZIP Export Complete');
+                        if (loadingDetail) loadingDetail.textContent = 'Downloaded verified V5 ZIP dataset archive.';
+                    }
+                } else {
+                    if (loadingTitle) {
+                        loadingTitle.textContent = 'Streaming 4-File V4 Multi-Teacher Dataset...';
+                    }
+                    if (loadingDetail) loadingDetail.textContent = 'Processing V4 1m/3m/5m features & writing chunks...';
+
+                    const streamResult = await StreamingDatasetExporter.exportV4ToFolderOrOpfs({
+                        rawCandleBuffer,
+                        symbol: exportSymbol,
+                        interval: exportInterval,
+                        intervalMs,
+                        include3m5mMtf,
+                        phlTimeframes: ['1m', '3m', '5m'] as const, // Contract: PHL is fixed at 1m, 3m, 5m (ps=8)
+                        dtfxStrictCbcTimeframes: selectedV4DtfxTfs,
+                        rootDirHandle: selectedDirHandle,
+                        sourceTimestampBounds: sourceBounds,
+                        signal: exportAbortController.signal,
+                        onProgress: (pct: number, detail: string) => {
+                            if (progressFill) progressFill.style.width = `${pct}%`;
+                            if (progressPct) progressPct.textContent = `${pct}%`;
+                            if (loadingDetail) loadingDetail.textContent = detail;
+                        }
+                    });
+                    rawCandleBuffer = null;
+                    console.log('✅ Streaming V4 Export Complete:', streamResult);
+                    if (loadingDetail) {
+                        loadingDetail.textContent = `Exported ${streamResult.telemetry.totalEvents} events (${streamResult.telemetry.durationMs}ms, peak heap ${streamResult.telemetry.peakHeapMB ?? 'N/A'} MB).`;
+                    }
                 }
                 resetTopbarButton();
                 setTimeout(() => {
@@ -6186,5 +6264,6 @@ export class WorkspaceManager {
         (window as any).runPhaseCV5ChartAcceptanceTests = runPhaseCV5ChartAcceptanceTests;
         (window as any).runPhaseDV5Step3AAcceptanceTests = runPhaseDV5Step3AAcceptanceTests;
         (window as any).runPhaseEV5Part1AuditAcceptanceTests = runPhaseEV5Part1AuditAcceptanceTests;
+        (window as any).runPhaseEV5ExportAcceptanceTests = runPhaseEV5ExportAcceptanceTests;
     }
 }

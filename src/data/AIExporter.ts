@@ -60,6 +60,26 @@ import {
     getV5LifecycleFileNames,
     serializeV5ZoneLifecycleCsv
 } from '../indicators/mlr1/pipeline/V5LifecycleArtifact';
+import { createV5PipelineConfig, V5PipelineRunner } from '../indicators/mlr1/pipeline/V5PipelineEngine';
+import {
+    buildV5ContinuousHeader,
+    buildV5DatasetManifest,
+    buildV5RepresentationHeader,
+    buildV5StrategyEventHeader,
+    formatV5ContinuousRow,
+    formatV5RepresentationRow,
+    formatV5StrategyEventRow,
+    getV5Canonical1mFeatureKeys,
+    getV5FileNames,
+    MTFV5SerializerCache,
+    validateV5DatasetManifest
+} from '../indicators/mlr1/pipeline/V5CsvSerializer';
+import { V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
+import {
+    type V5CandidateOutcomeRow,
+    type V5ZoneLifecycleRecord,
+    type V5ZoneTimeframe
+} from '../indicators/mlr1/pipeline/V5OutcomeContracts';
 
 export class SourceIntegrityError extends Error {
     public readonly sourceReport: RawSourceAccountingReport;
@@ -832,4 +852,207 @@ export async function buildV5DtfxLifecycleExportArtifacts(params: {
         lifecycleSha256
     };
 }
+
+// =========================================================================
+// V5 Complete Export & Verified ZIP Archive Builder
+// =========================================================================
+
+export interface V5ExportOptions {
+    readonly rawCandleBuffer: Float64Array;
+    readonly symbol: string;
+    readonly interval: string;
+    readonly intervalMs: number;
+    readonly timeframes?: readonly V5ZoneTimeframe[];
+    readonly include3m5mMtf?: boolean;
+    readonly requireContiguous?: boolean;
+    readonly sourceTimestampBounds?: RawSourceTimestampBounds;
+    readonly buildTimestamp?: number;
+}
+
+export interface V5ExportArtifacts {
+    readonly manifest: DatasetManifest;
+    readonly manifestJson: string;
+    readonly continuousCsv: string;
+    readonly lifecycleCsv: string;
+    readonly representationCsv: string;
+    readonly strategyEventsCsv: string;
+    readonly fileNames: ReturnType<typeof getV5FileNames>;
+    readonly fileChecksums: Readonly<Record<string, string>>;
+    readonly auditResult: IntegrityAuditResults;
+}
+
+async function computeCsvSha256Hex(text: string): Promise<string> {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+    return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+export async function buildV5ExportArtifacts(options: V5ExportOptions): Promise<V5ExportArtifacts> {
+    const { rawCandleBuffer, symbol, interval, intervalMs } = options;
+    if (!(rawCandleBuffer instanceof Float64Array) || rawCandleBuffer.length === 0 || rawCandleBuffer.length % 6 !== 0) {
+        throw new Error('V5 Export Error: malformed or empty candle buffer.');
+    }
+
+    const include3m5mMtf = options.include3m5mMtf ?? true;
+    const requireContiguous = options.requireContiguous ?? true;
+    const config = createV5PipelineConfig({
+        symbol,
+        interval,
+        intervalMs,
+        include3m5mMtf,
+        timeframes: options.timeframes,
+        requireContiguous,
+        sourceTimestampBounds: options.sourceTimestampBounds
+    });
+    const runner = new V5PipelineRunner(config);
+    const mtfCache = new MTFV5SerializerCache();
+    const featureKeys = getV5Canonical1mFeatureKeys();
+    const totalCandles = rawCandleBuffer.length / 6;
+    const rawCandles: ML1Candle[] = [];
+
+    const contLines: string[] = [buildV5ContinuousHeader(featureKeys, include3m5mMtf)];
+    const repLines: string[] = [buildV5RepresentationHeader()];
+    const evLines: string[] = [buildV5StrategyEventHeader()];
+    const lifecycleRecords: V5ZoneLifecycleRecord[] = [];
+    const candidateRows: V5CandidateOutcomeRow[] = [];
+
+    let startTimestamp = 0;
+    let endTimestamp = 0;
+
+    for (let i = 0; i < totalCandles; i++) {
+        const off = i * 6;
+        const candle: ML1Candle = {
+            time: rawCandleBuffer[off],
+            open: rawCandleBuffer[off + 1],
+            high: rawCandleBuffer[off + 2],
+            low: rawCandleBuffer[off + 3],
+            close: rawCandleBuffer[off + 4],
+            volume: rawCandleBuffer[off + 5],
+            isSynthetic: false
+        };
+        rawCandles.push(candle);
+
+        const step = runner.stepCandle(candle);
+        if (i === 0) {
+            startTimestamp = step.sourceTimestamp;
+        }
+        endTimestamp = step.sourceTimestamp;
+
+        contLines.push(formatV5ContinuousRow(step, featureKeys, mtfCache, include3m5mMtf));
+        lifecycleRecords.push(...step.lifecycleEvents);
+
+        for (const row of step.completedOutcomeRows) {
+            candidateRows.push(row);
+            repLines.push(formatV5RepresentationRow(row).csvLine);
+            evLines.push(formatV5StrategyEventRow(row));
+        }
+    }
+
+    const fin = runner.finalize();
+    for (const row of fin.trailingOutcomeRows) {
+        candidateRows.push(row);
+        repLines.push(formatV5RepresentationRow(row).csvLine);
+        evLines.push(formatV5StrategyEventRow(row));
+    }
+
+    const continuousCsv = contLines.join('\r\n');
+    const lifecycleCsv = serializeV5ZoneLifecycleCsv(lifecycleRecords);
+    const representationCsv = repLines.join('\r\n');
+    const strategyEventsCsv = evLines.join('\r\n');
+    const fileNames = getV5FileNames(symbol, interval);
+
+    const continuousSha256 = await computeCsvSha256Hex(continuousCsv);
+    const lifecycleSha256 = await computeCsvSha256Hex(lifecycleCsv);
+    const representationSha256 = await computeCsvSha256Hex(representationCsv);
+    const strategyEventsSha256 = await computeCsvSha256Hex(strategyEventsCsv);
+
+    const fileChecksums: Record<string, string> = {
+        [fileNames.continuousFileName]: continuousSha256,
+        [fileNames.lifecycleFileName]: lifecycleSha256,
+        [fileNames.representationFileName]: representationSha256,
+        [fileNames.strategyEventsFileName]: strategyEventsSha256
+    };
+
+    const passAuditStub: IntegrityAuditResults = {
+        passed: true,
+        chronologyValid: true,
+        identityUnique: true,
+        inputOutcomeSeparationValid: true,
+        remarks: []
+    };
+
+    const manifest = buildV5DatasetManifest({
+        runner,
+        config,
+        totalRawCandles: totalCandles,
+        startTimestamp,
+        endTimestamp,
+        candidateAccounting: fin.candidateAccounting,
+        dtfxReducerSummary: fin.dtfxReducerSummary,
+        lifecycleRecords,
+        continuousRowCount: runner.getAcceptedCount(),
+        representationRowCount: candidateRows.length,
+        strategyEventRowCount: candidateRows.length,
+        auditResults: passAuditStub,
+        fileChecksums: {
+            continuousSha256,
+            representationSha256,
+            strategyEventsSha256,
+            lifecycleSha256
+        },
+        buildTimestamp: options.buildTimestamp
+    });
+    validateV5DatasetManifest(manifest, lifecycleRecords);
+    const manifestJson = JSON.stringify(manifest, null, 2);
+
+    const auditResult = await V5ArtifactAuditor.audit({
+        manifestJson,
+        continuousCsv,
+        lifecycleCsv,
+        representationCsv,
+        strategyEventsCsv,
+        rawCandles,
+        pipelineConfig: config
+    });
+    if (!auditResult.passed) {
+        throw new Error(`V5 Export Audit Failed: ${auditResult.remarks.join('; ')}`);
+    }
+
+    return {
+        manifest,
+        manifestJson,
+        continuousCsv,
+        lifecycleCsv,
+        representationCsv,
+        strategyEventsCsv,
+        fileNames,
+        fileChecksums,
+        auditResult
+    };
+}
+
+export async function createVerifiedV5DatasetArchive(options: V5ExportOptions): Promise<Uint8Array> {
+    const artifacts = await buildV5ExportArtifacts(options);
+    const zip = new JSZip();
+    const fixedDate = new Date(artifacts.manifest.buildTimestamp);
+    const entries: Array<{ name: string; content: string }> = [
+        { name: artifacts.fileNames.continuousFileName, content: artifacts.continuousCsv },
+        { name: artifacts.fileNames.lifecycleFileName, content: artifacts.lifecycleCsv },
+        { name: artifacts.fileNames.representationFileName, content: artifacts.representationCsv },
+        { name: artifacts.fileNames.strategyEventsFileName, content: artifacts.strategyEventsCsv },
+        { name: artifacts.fileNames.manifestFileName, content: artifacts.manifestJson }
+    ];
+    for (const e of entries) {
+        zip.file(e.name, e.content, { date: fixedDate });
+    }
+    const bytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } });
+    const reopened = await JSZip.loadAsync(bytes);
+    for (const e of entries) {
+        const extracted = await reopened.file(e.name)?.async('string');
+        if (extracted !== e.content) {
+            throw new Error(`V5 Archive Verification Error: ZIP round-trip mismatch on '${e.name}'.`);
+        }
+    }
+    return bytes;
+}
+
 

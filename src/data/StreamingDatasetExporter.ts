@@ -13,7 +13,6 @@ import {
     MTF15mSerializerCache
 } from '../indicators/mlr1/pipeline/V3CsvSerializer';
 import { V3_DATASET_VERSION } from '../indicators/mlr1/pipeline/MultiHorizonOutcomeEngine';
-import { parseSingleCsvRecord, V3ArtifactAuditor } from '../indicators/mlr1/pipeline/V3ArtifactAuditor';
 import type { DTFXStrictCBCTimeframe, V4DTFXStrictCBCTimeframe } from '../indicators/mlr1/teachers/DTFXStrictCBCTeacher';
 import type { PHLTimeframe } from '../indicators/mlr1/teachers/ProtectedHighsLowsTeacher';
 import { V4_DATASET_VERSION } from '../indicators/mlr1/pipeline/V4OutcomeContracts';
@@ -31,6 +30,32 @@ import {
 } from '../indicators/mlr1/pipeline/V4CsvSerializer';
 import { V4ArtifactAuditor } from '../indicators/mlr1/pipeline/V4ArtifactAuditor';
 import { AIExporter, buildV4ExportArtifacts } from './AIExporter';
+import type { ML1Candle } from '../indicators/mlr1/ML1FeatureTypes';
+import { createV5PipelineConfig, V5PipelineRunner } from '../indicators/mlr1/pipeline/V5PipelineEngine';
+import {
+    accumulateV5ZoneLifecycleAccounting,
+    buildV5ContinuousHeader,
+    buildV5RepresentationHeader,
+    buildV5StrategyEventHeader,
+    buildV5StreamingDatasetManifest,
+    createEmptyV5ZoneLifecycleAccounting,
+    formatV5ContinuousRow,
+    formatV5RepresentationRow,
+    formatV5StrategyEventRow,
+    getV5Canonical1mFeatureKeys,
+    getV5FileNames,
+    MTFV5SerializerCache,
+    validateV5DatasetManifest
+} from '../indicators/mlr1/pipeline/V5CsvSerializer';
+import { V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
+import { V5_ZONE_LIFECYCLE_COLUMNS } from '../indicators/mlr1/pipeline/V5LifecycleArtifact';
+import { parseSingleCsvRecord, serializeCsvRecord, V3ArtifactAuditor } from '../indicators/mlr1/pipeline/V3ArtifactAuditor';
+import {
+    V5_DATASET_VERSION,
+    validateV5ZoneLifecycleRecord,
+    type V5ZoneLifecycleRecord,
+    type V5ZoneTimeframe
+} from '../indicators/mlr1/pipeline/V5OutcomeContracts';
 
 const STREAMING_BATCH_ROWS = 500;
 
@@ -1261,3 +1286,528 @@ export async function runV4StreamingExportParityTest(candleCount = 900): Promise
     console.log(`✅ Streaming V4 Parity PASSED (${candleCount} candles): 100% byte-for-byte CSV + SHA-256 + manifest parity!`);
     return true;
 }
+
+// =========================================================================
+// V5 Streaming Dataset Exporter (O(1) Lifecycle/Candidate Memory + Byte Chunks)
+// =========================================================================
+
+export interface StreamingSink {
+    openFile(fileName: string): Promise<void>;
+    writeChunk(fileName: string, data: Uint8Array): Promise<void>;
+    closeFile(fileName: string): Promise<void>;
+    readFile?(fileName: string): Promise<string>;
+}
+
+export interface V5StreamingExportRequest {
+    readonly rawCandleBuffer: Float64Array;
+    readonly symbol: string;
+    readonly interval: string;
+    readonly intervalMs: number;
+    readonly sink: StreamingSink;
+    readonly timeframes?: readonly V5ZoneTimeframe[];
+    readonly include3m5mMtf?: boolean;
+    readonly requireContiguous?: boolean;
+    readonly sourceTimestampBounds?: RawSourceTimestampBounds;
+    readonly buildTimestamp?: number;
+    readonly chunkSizeBytes?: number;
+    readonly yieldIntervalCandles?: number;
+    readonly requireFullAudit?: boolean;
+    readonly signal?: AbortSignal;
+    readonly onProgress?: (processed: number, total: number) => void;
+}
+
+export type V5StreamingAuditStatus =
+    | 'FULL_ARTIFACT_AUDIT_PASSED'
+    | 'CHECKSUM_AND_MANIFEST_VALIDATED_ONLY';
+
+export interface V5StreamingExportResult {
+    readonly manifest: DatasetManifest;
+    readonly manifestJson: string;
+    readonly fileNames: ReturnType<typeof getV5FileNames>;
+    readonly fileChecksums: Readonly<Record<string, string>>;
+    readonly totalCandles: number;
+    readonly lifecycleCount: number;
+    readonly candidateCount: number;
+    readonly auditStatus: V5StreamingAuditStatus;
+    readonly auditRemarks: readonly string[];
+}
+
+function formatV5LifecycleCsvRow(r: V5ZoneLifecycleRecord): string {
+    validateV5ZoneLifecycleRecord(r);
+    return serializeCsvRecord(
+        V5_ZONE_LIFECYCLE_COLUMNS.map(col => {
+            const v = r[col];
+            return v === null || v === undefined ? '' : String(v);
+        })
+    );
+}
+
+export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest): Promise<V5StreamingExportResult> {
+    const { rawCandleBuffer, symbol, interval, intervalMs, sink } = request;
+    if (!(rawCandleBuffer instanceof Float64Array) || rawCandleBuffer.length === 0 || rawCandleBuffer.length % 6 !== 0) {
+        throw new Error('V5 Streaming Export Error: malformed or empty candle buffer.');
+    }
+
+    const include3m5mMtf = request.include3m5mMtf ?? true;
+    const requireContiguous = request.requireContiguous ?? true;
+    const chunkLimit = Math.max(256, Math.floor(request.chunkSizeBytes ?? 512 * 1024));
+    const yieldEvery = Math.max(100, request.yieldIntervalCandles ?? 2000);
+
+    const config = createV5PipelineConfig({
+        symbol,
+        interval,
+        intervalMs,
+        include3m5mMtf,
+        timeframes: request.timeframes,
+        requireContiguous,
+        sourceTimestampBounds: request.sourceTimestampBounds
+    });
+    const runner = new V5PipelineRunner(config);
+    const mtfCache = new MTFV5SerializerCache();
+    const featureKeys = getV5Canonical1mFeatureKeys();
+    const fileNames = getV5FileNames(symbol, interval);
+    const totalCandles = rawCandleBuffer.length / 6;
+
+    const encoder = new TextEncoder();
+    const openFiles = new Set<string>();
+
+    // Exact byte-buffered writer: measures encoded UTF-8 bytes and emits slices of <= chunkLimit bytes
+    const mkByteStreamWriter = async (fileName: string) => {
+        await sink.openFile(fileName);
+        openFiles.add(fileName);
+        const sha = new IncrementalSha256();
+        let pendingChunks: Uint8Array[] = [];
+        let pendingBytes = 0;
+        let wroteHeader = false;
+        let closed = false;
+
+        const emitExactSlices = async (flushAll: boolean) => {
+            if (pendingBytes === 0) return;
+            const merged = new Uint8Array(pendingBytes);
+            let off = 0;
+            for (const c of pendingChunks) {
+                merged.set(c, off);
+                off += c.byteLength;
+            }
+
+            let cursor = 0;
+            while (pendingBytes - cursor >= chunkLimit) {
+                const slice = merged.subarray(cursor, cursor + chunkLimit);
+                sha.update(slice);
+                await sink.writeChunk(fileName, slice);
+                cursor += chunkLimit;
+            }
+            if (flushAll) {
+                if (cursor < pendingBytes) {
+                    const tail = merged.subarray(cursor);
+                    sha.update(tail);
+                    await sink.writeChunk(fileName, tail);
+                }
+                pendingChunks = [];
+                pendingBytes = 0;
+            } else {
+                const rem = merged.subarray(cursor);
+                pendingChunks = rem.byteLength > 0 ? [new Uint8Array(rem)] : [];
+                pendingBytes = rem.byteLength;
+            }
+        };
+
+        const appendText = async (text: string) => {
+            const bytes = encoder.encode(text);
+            if (bytes.byteLength === 0) return;
+            pendingChunks.push(bytes);
+            pendingBytes += bytes.byteLength;
+            if (pendingBytes >= chunkLimit) {
+                await emitExactSlices(false);
+            }
+        };
+
+        return {
+            writeHeader: async (headerLine: string) => {
+                wroteHeader = true;
+                await appendText(headerLine);
+            },
+            writeDataRow: async (rowLine: string) => {
+                const prefix = wroteHeader ? '\r\n' : '';
+                wroteHeader = true;
+                await appendText(prefix + rowLine);
+            },
+            close: async (): Promise<string> => {
+                if (!closed) {
+                    await emitExactSlices(true);
+                    await sink.closeFile(fileName);
+                    openFiles.delete(fileName);
+                    closed = true;
+                }
+                return sha.digestHex();
+            }
+        };
+    };
+
+    try {
+        const contWriter = await mkByteStreamWriter(fileNames.continuousFileName);
+        const lifeWriter = await mkByteStreamWriter(fileNames.lifecycleFileName);
+        const repWriter = await mkByteStreamWriter(fileNames.representationFileName);
+        const evWriter = await mkByteStreamWriter(fileNames.strategyEventsFileName);
+
+        await contWriter.writeHeader(buildV5ContinuousHeader(featureKeys, include3m5mMtf));
+        await lifeWriter.writeHeader(serializeCsvRecord(V5_ZONE_LIFECYCLE_COLUMNS as readonly string[]));
+        await repWriter.writeHeader(buildV5RepresentationHeader());
+        await evWriter.writeHeader(buildV5StrategyEventHeader());
+
+        // O(1) incremental counters (no retained lifecycleRecords or candidateRows arrays)
+        const lifeAccounting = createEmptyV5ZoneLifecycleAccounting();
+        let lifecycleCount = 0;
+        let candidateCount = 0;
+        let startTimestamp = 0;
+        let endTimestamp = 0;
+
+        for (let i = 0; i < totalCandles; i++) {
+            if (request.signal?.aborted) {
+                throw new Error('V5 Export cancelled by user.');
+            }
+            const off = i * 6;
+            const candle: ML1Candle = {
+                time: rawCandleBuffer[off],
+                open: rawCandleBuffer[off + 1],
+                high: rawCandleBuffer[off + 2],
+                low: rawCandleBuffer[off + 3],
+                close: rawCandleBuffer[off + 4],
+                volume: rawCandleBuffer[off + 5],
+                isSynthetic: false
+            };
+
+            const step = runner.stepCandle(candle);
+            if (i === 0) {
+                startTimestamp = step.sourceTimestamp;
+            }
+            endTimestamp = step.sourceTimestamp;
+
+            await contWriter.writeDataRow(formatV5ContinuousRow(step, featureKeys, mtfCache, include3m5mMtf));
+
+            for (const le of step.lifecycleEvents) {
+                await lifeWriter.writeDataRow(formatV5LifecycleCsvRow(le));
+                accumulateV5ZoneLifecycleAccounting(lifeAccounting, le);
+                lifecycleCount++;
+            }
+            for (const row of step.completedOutcomeRows) {
+                await repWriter.writeDataRow(formatV5RepresentationRow(row).csvLine);
+                await evWriter.writeDataRow(formatV5StrategyEventRow(row));
+                candidateCount++;
+            }
+
+            if ((i + 1) % yieldEvery === 0) {
+                request.onProgress?.(i + 1, totalCandles);
+                await new Promise(resolve => setTimeout(resolve, 0));
+            }
+        }
+
+        if (request.signal?.aborted) {
+            throw new Error('V5 Export cancelled by user.');
+        }
+
+        const fin = runner.finalize();
+        for (const row of fin.trailingOutcomeRows) {
+            await repWriter.writeDataRow(formatV5RepresentationRow(row).csvLine);
+            await evWriter.writeDataRow(formatV5StrategyEventRow(row));
+            candidateCount++;
+        }
+
+        const contSha = await contWriter.close();
+        const lifeSha = await lifeWriter.close();
+        const repSha = await repWriter.close();
+        const evSha = await evWriter.close();
+
+        const fileChecksums: Record<string, string> = {
+            [fileNames.continuousFileName]: contSha,
+            [fileNames.lifecycleFileName]: lifeSha,
+            [fileNames.representationFileName]: repSha,
+            [fileNames.strategyEventsFileName]: evSha
+        };
+
+        const manifest = buildV5StreamingDatasetManifest({
+            symbol,
+            timeframe: interval,
+            intervalMs,
+            include3m5mMtf,
+            requireContiguous,
+            startTimestamp,
+            endTimestamp,
+            stats: runner.getStats(),
+            integrityPolicy: config.integrityPolicy,
+            continuousRowCount: runner.getAcceptedCount(),
+            lifecycleCount,
+            zoneLifecycleAccounting: lifeAccounting,
+            candidateRowCount: candidateCount,
+            candidateAccounting: fin.candidateAccounting,
+            dtfxReducerSummary: fin.dtfxReducerSummary,
+            fileChecksums,
+            sourceTimestampBounds: config.sourceTimestampBounds,
+            buildTimestamp: request.buildTimestamp
+        });
+        validateV5DatasetManifest(manifest);
+        const manifestJson = JSON.stringify(manifest, null, 2);
+
+        // Write manifest only after all 4 CSVs succeed
+        await sink.openFile(fileNames.manifestFileName);
+        openFiles.add(fileNames.manifestFileName);
+        await sink.writeChunk(fileNames.manifestFileName, encoder.encode(manifestJson));
+        await sink.closeFile(fileNames.manifestFileName);
+        openFiles.delete(fileNames.manifestFileName);
+
+        // Full artifact audit when sink supports read-back
+        let auditStatus: V5StreamingAuditStatus = 'CHECKSUM_AND_MANIFEST_VALIDATED_ONLY';
+        let auditRemarks: readonly string[] = Object.freeze([]);
+        if (typeof sink.readFile === 'function') {
+            const rawCandles: ML1Candle[] = [];
+            for (let i = 0; i < totalCandles; i++) {
+                const off = i * 6;
+                rawCandles.push({
+                    time: rawCandleBuffer[off],
+                    open: rawCandleBuffer[off + 1],
+                    high: rawCandleBuffer[off + 2],
+                    low: rawCandleBuffer[off + 3],
+                    close: rawCandleBuffer[off + 4],
+                    volume: rawCandleBuffer[off + 5],
+                    isSynthetic: false
+                });
+            }
+            const res = await V5ArtifactAuditor.audit({
+                manifestJson: await sink.readFile(fileNames.manifestFileName),
+                continuousCsv: await sink.readFile(fileNames.continuousFileName),
+                lifecycleCsv: await sink.readFile(fileNames.lifecycleFileName),
+                representationCsv: await sink.readFile(fileNames.representationFileName),
+                strategyEventsCsv: await sink.readFile(fileNames.strategyEventsFileName),
+                rawCandles,
+                pipelineConfig: config
+            });
+            if (!res.passed) {
+                throw new Error(`V5 Streaming Artifact Audit Failed: ${res.remarks.join('; ')}`);
+            }
+            auditStatus = 'FULL_ARTIFACT_AUDIT_PASSED';
+            auditRemarks = res.remarks;
+        } else if (request.requireFullAudit === true) {
+            throw new Error('V5 Streaming Export Error: requireFullAudit=true requires a readable StreamingSink.');
+        }
+
+        request.onProgress?.(totalCandles, totalCandles);
+
+        return {
+            manifest,
+            manifestJson,
+            fileNames,
+            fileChecksums,
+            totalCandles,
+            lifecycleCount,
+            candidateCount,
+            auditStatus,
+            auditRemarks
+        };
+    } catch (err) {
+        for (const f of Array.from(openFiles)) {
+            try { await sink.closeFile(f); } catch {}
+        }
+        throw err;
+    }
+}
+
+export async function exportV5BrowserToFolderOrOpfs(params: {
+    readonly rawCandleBuffer: Float64Array;
+    readonly symbol: string;
+    readonly interval: string;
+    readonly intervalMs: number;
+    readonly include3m5mMtf?: boolean;
+    readonly timeframes?: readonly V5ZoneTimeframe[];
+    readonly rootDirHandle?: any;
+    readonly destinationFolderName?: string;
+    readonly buildTimestamp?: number;
+    readonly requireContiguous?: boolean;
+    readonly sourceTimestampBounds?: RawSourceTimestampBounds;
+    readonly signal?: AbortSignal;
+    readonly onProgress?: (pct: number, detail: string) => void;
+}): Promise<{
+    readonly destinationType: 'directory_picker' | 'opfs';
+    readonly folderName: string;
+    readonly manifest: DatasetManifest;
+    readonly fileChecksums: Readonly<Record<string, string>>;
+    readonly telemetry: {
+        readonly durationMs: number;
+        readonly peakHeapMB: number | null;
+        readonly postExportHeapMB: number | null;
+        readonly totalCandles: number;
+        readonly totalEvents: number;
+    };
+}> {
+    const startPerf = performance.now();
+    let peakHeapMB = getHeapUsedMB();
+    const updatePeakHeap = () => {
+        const h = getHeapUsedMB();
+        if (h !== null && (peakHeapMB === null || h > peakHeapMB)) peakHeapMB = h;
+    };
+
+    const { rawCandleBuffer, symbol, interval, intervalMs } = params;
+    const totalCandles = rawCandleBuffer.length / 6;
+    const executionId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const folderName =
+        params.destinationFolderName ??
+        `MLR1_${symbol}_${interval}_V${V5_DATASET_VERSION}_Dataset_${executionId}`;
+    const fileNames = getV5FileNames(symbol, interval);
+    const stagingDirName = `.tmp_${folderName}_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+
+    let destinationType: 'directory_picker' | 'opfs' = 'opfs';
+    let targetDirHandle: any = null;
+    let opfsRoot: any = null;
+    let opfsStagingDirName: string | null = null;
+    let finalDirHandle: any = null;
+    const publishedFiles: string[] = [];
+
+    const assertDirAbsent = async (parent: any, name: string) => {
+        try {
+            await parent.getDirectoryHandle(name, { create: false });
+            throw new Error(`V5 Export Error: destination '${name}' already exists.`);
+        } catch (e: any) {
+            if (e?.name !== 'NotFoundError') throw e;
+        }
+    };
+
+    try {
+        if (params.rootDirHandle) {
+            destinationType = 'directory_picker';
+            await assertDirAbsent(params.rootDirHandle, folderName);
+            targetDirHandle = await params.rootDirHandle.getDirectoryHandle(stagingDirName, { create: true });
+        } else if (StreamingDatasetExporter.isOpfsSupported()) {
+            destinationType = 'opfs';
+            opfsRoot = await navigator.storage.getDirectory();
+            opfsStagingDirName = stagingDirName;
+            targetDirHandle = await opfsRoot.getDirectoryHandle(opfsStagingDirName, { create: true });
+        } else {
+            throw new Error('Neither File System Access API nor OPFS supported.');
+        }
+
+        const writableMap = new Map<string, any>();
+        const browserSink: StreamingSink = {
+            openFile: async (fileName: string) => {
+                const fileHandle = await targetDirHandle.getFileHandle(fileName, { create: true });
+                const writable = await fileHandle.createWritable();
+                writableMap.set(fileName, writable);
+            },
+            writeChunk: async (fileName: string, data: Uint8Array) => {
+                const writable = writableMap.get(fileName);
+                if (!writable) throw new Error(`V5 Sink Error: '${fileName}' is not open.`);
+                await writable.write(data);
+            },
+            closeFile: async (fileName: string) => {
+                const writable = writableMap.get(fileName);
+                if (writable) {
+                    writableMap.delete(fileName);
+                    await writable.close();
+                }
+            },
+            readFile: async (fileName: string) => {
+                const fileHandle = await targetDirHandle.getFileHandle(fileName);
+                const diskFile: File = await fileHandle.getFile();
+                return await diskFile.text();
+            }
+        };
+
+        const result = await exportV5ToFolderOrOpfs({
+            rawCandleBuffer,
+            symbol,
+            interval,
+            intervalMs,
+            sink: browserSink,
+            include3m5mMtf: params.include3m5mMtf,
+            timeframes: params.timeframes,
+            requireContiguous: params.requireContiguous,
+            sourceTimestampBounds: params.sourceTimestampBounds,
+            buildTimestamp: params.buildTimestamp,
+            signal: params.signal,
+            onProgress: (processed: number, total: number) => {
+                updatePeakHeap();
+                const pct = Math.round((processed / total) * 100);
+                params.onProgress?.(pct, `Streaming V5 ${processed} / ${total} candles...`);
+            }
+        });
+
+        const allFiles = [
+            fileNames.continuousFileName,
+            fileNames.lifecycleFileName,
+            fileNames.representationFileName,
+            fileNames.strategyEventsFileName,
+            fileNames.manifestFileName
+        ];
+
+        if (destinationType === 'directory_picker') {
+            await assertDirAbsent(params.rootDirHandle, folderName);
+            finalDirHandle = await params.rootDirHandle.getDirectoryHandle(folderName, { create: true });
+            for (const name of allFiles) {
+                const srcHandle = await targetDirHandle.getFileHandle(name);
+                const srcFile: File = await srcHandle.getFile();
+                const dstHandle = await finalDirHandle.getFileHandle(name, { create: true });
+                publishedFiles.push(name);
+                const dstWritable = await dstHandle.createWritable();
+                try {
+                    await dstWritable.write(await srcFile.arrayBuffer());
+                    await dstWritable.close();
+                } catch (pubErr) {
+                    await dstWritable.abort().catch(() => {});
+                    throw pubErr;
+                }
+            }
+            if (typeof params.rootDirHandle.removeEntry === 'function') {
+                await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => {});
+            }
+        } else if (opfsRoot) {
+            for (const name of [fileNames.manifestFileName, ...allFiles.slice(0, 4)]) {
+                const h = await targetDirHandle.getFileHandle(name);
+                const diskFile: File = await h.getFile();
+                const url = URL.createObjectURL(diskFile);
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = name;
+                document.body.appendChild(a);
+                a.click();
+                setTimeout(() => {
+                    if (a.parentNode) document.body.removeChild(a);
+                    URL.revokeObjectURL(url);
+                }, 1500);
+                await new Promise(r => setTimeout(r, 250));
+            }
+            setTimeout(() => {
+                opfsRoot.removeEntry(opfsStagingDirName!, { recursive: true }).catch(() => {});
+            }, 10_000);
+        }
+
+        updatePeakHeap();
+        return {
+            destinationType,
+            folderName,
+            manifest: result.manifest,
+            fileChecksums: result.fileChecksums,
+            telemetry: {
+                durationMs: Math.round(performance.now() - startPerf),
+                peakHeapMB,
+                postExportHeapMB: getHeapUsedMB(),
+                totalCandles,
+                totalEvents: result.candidateCount
+            }
+        };
+    } catch (err) {
+        if (destinationType === 'directory_picker') {
+            if (finalDirHandle && typeof finalDirHandle.removeEntry === 'function') {
+                for (const fName of publishedFiles) await finalDirHandle.removeEntry(fName).catch(() => {});
+            }
+            if (params.rootDirHandle && typeof params.rootDirHandle.removeEntry === 'function') {
+                await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => {});
+            }
+        }
+        if (destinationType === 'opfs' && opfsRoot && opfsStagingDirName) {
+            await opfsRoot.removeEntry(opfsStagingDirName, { recursive: true }).catch(() => {});
+        }
+        throw err;
+    }
+}
+

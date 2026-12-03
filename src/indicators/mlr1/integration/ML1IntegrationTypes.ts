@@ -298,7 +298,10 @@ export function validateML1ExportRequest(request: unknown): asserts request is M
     }
 }
 
-export function createML1ZipExportRequest(manifest: DatasetManifest): ML1ExportRequest {
+export function createML1ZipExportRequest(
+    manifest: DatasetManifest,
+    exportProfile: ML1ExportProfile = 'MODEL_INPUTS'
+): ML1ExportRequest {
     if (!manifest.auditResults.passed ||
         !manifest.auditResults.chronologyValid ||
         !manifest.auditResults.identityUnique ||
@@ -313,11 +316,22 @@ export function createML1ZipExportRequest(manifest: DatasetManifest): ML1ExportR
         manifest.timeframe !== manifest.buildConfig.baseTimeframe ||
         manifest.startTimestamp !== manifest.buildConfig.dateRange.startTimestamp ||
         manifest.endTimestamp !== manifest.buildConfig.dateRange.endTimestamp) {
-        throw new Error('ML1 Export Request Error: Dataset manifest metadata must match V3 build configuration.');
+        throw new Error('ML1 Export Request Error: Dataset manifest metadata must match build configuration.');
     }
 
+    const requestedDataTiers: readonly ML1DataTier[] =
+        exportProfile === 'MODEL_INPUTS'
+            ? ['A', 'B']
+            : exportProfile === 'STRUCTURAL_TEACHER'
+                ? ['B']
+                : ['C'];
+    const schemaVersion =
+        exportProfile === 'MODEL_INPUTS'
+            ? manifest.modelInputSchemaVersion
+            : manifest.representationSchemaVersion;
+
     return {
-        requestId: `${manifest.datasetId}:MODEL_INPUTS:ZIP`,
+        requestId: `${manifest.datasetId}:${exportProfile}:ZIP`,
         datasetRef: {
             datasetId: manifest.datasetId,
             symbol: manifest.symbol,
@@ -335,10 +349,10 @@ export function createML1ZipExportRequest(manifest: DatasetManifest): ML1ExportR
             integrityStatus: 'VALIDATED'
         },
         requestedOutputType: 'ZIP',
-        requestedDataTiers: ['A', 'B'],
-        exportProfile: 'MODEL_INPUTS',
+        requestedDataTiers,
+        exportProfile,
         exportConfig: {},
-        schemaVersion: manifest.modelInputSchemaVersion,
+        schemaVersion,
         destinationConfig: {}
     };
 }
