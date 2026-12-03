@@ -1,11 +1,10 @@
-import JSZip from 'jszip';
-import { buildV5ExportArtifacts, createVerifiedV5DatasetArchive } from '../data/AIExporter';
+import { buildV5ExportArtifacts } from '../data/AIExporter';
 import { exportV5ToFolderOrOpfs, type StreamingSink } from '../data/StreamingDatasetExporter';
 import { V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
 import { createV5PipelineConfig } from '../indicators/mlr1/pipeline/V5PipelineEngine';
 import { createML1ZipExportRequest } from '../indicators/mlr1/integration/ML1IntegrationTypes';
+import { resolveAiExportVersion } from '../data/AIExportVersion';
 import type { ML1Candle } from '../indicators/mlr1/ML1FeatureTypes';
-import { resolveAiExportVersion } from '../index';
 
 function assert(condition: boolean, msg: string): asserts condition {
     if (!condition) throw new Error(`[PhaseEV5Part2Failed] ${msg}`);
@@ -15,14 +14,19 @@ class InMemoryTestStreamingSink implements StreamingSink {
     private readonly chunks = new Map<string, Uint8Array[]>();
     public readonly files = new Map<string, string>();
     public readonly chunkByteSizes = new Map<string, number[]>();
+    public readonly openOrder: string[] = [];
+    public readonly closeOrder: string[] = [];
     public readonly opened = new Set<string>();
     public readonly closed = new Set<string>();
+    public readonly deleted = new Set<string>();
     private readonly decoder = new TextDecoder();
     private readonly readable: boolean;
+    private readonly deletable: boolean;
     private readonly failAfterChunks?: { fileName: string; afterCount: number };
 
-    public constructor(opts?: { readable?: boolean; failAfterChunks?: { fileName: string; afterCount: number } }) {
+    public constructor(opts?: { readable?: boolean; deletable?: boolean; failAfterChunks?: { fileName: string; afterCount: number } }) {
         this.readable = opts?.readable ?? true;
+        this.deletable = opts?.deletable ?? true;
         this.failAfterChunks = opts?.failAfterChunks;
     }
 
@@ -30,6 +34,7 @@ class InMemoryTestStreamingSink implements StreamingSink {
         this.chunks.set(fileName, []);
         this.chunkByteSizes.set(fileName, []);
         this.opened.add(fileName);
+        this.openOrder.push(fileName);
     }
 
     public async writeChunk(fileName: string, data: Uint8Array): Promise<void> {
@@ -43,6 +48,7 @@ class InMemoryTestStreamingSink implements StreamingSink {
 
     public async closeFile(fileName: string): Promise<void> {
         this.closed.add(fileName);
+        this.closeOrder.push(fileName);
         const arr = this.chunks.get(fileName)!;
         const total = arr.reduce((s, c) => s + c.length, 0);
         const merged = new Uint8Array(total);
@@ -54,9 +60,19 @@ class InMemoryTestStreamingSink implements StreamingSink {
     public get readFile(): ((fileName: string) => Promise<string>) | undefined {
         if (!this.readable) return undefined;
         return async (fileName: string) => {
+            if (!this.closed.has(fileName)) throw new Error(`Cannot read unclosed file '${fileName}'`);
             const content = this.files.get(fileName);
             if (content === undefined) throw new Error(`File not found in sink: ${fileName}`);
             return content;
+        };
+    }
+
+    public get deleteFile(): ((fileName: string) => Promise<void>) | undefined {
+        if (!this.deletable) return undefined;
+        return async (fileName: string) => {
+            this.deleted.add(fileName);
+            this.files.delete(fileName);
+            this.chunks.delete(fileName);
         };
     }
 }
@@ -95,7 +111,7 @@ function toFloat64Buffer(candles: readonly ML1Candle[]): Float64Array {
 
 export async function runPhaseEV5ExportAcceptanceTests(): Promise<boolean> {
     console.log('\n======================================================');
-    console.log('🧪 Starting Step 3B Part 2 (V5 Export & Streaming) Suite');
+    console.log('🧪 Starting Step 3B Part 2 (V5 Streaming Export) Suite');
     console.log('======================================================\n');
     let passed = 0;
     let failed = 0;
@@ -115,35 +131,25 @@ export async function runPhaseEV5ExportAcceptanceTests(): Promise<boolean> {
     const dt = 60_000;
     const wave = makeWaveCandles(1500, t0, dt);
 
-    await runTest('1. Batch buildV5ExportArtifacts + explicit 5-entry ZIP verification + ML1IntegrationTypes V5', async () => {
+    await runTest('1. V5 streaming export creates all 5 files (no ZIP), writes Manifest strictly LAST & passes ML1IntegrationTypes', async () => {
         const buf = toFloat64Buffer(wave);
-        const batch = await buildV5ExportArtifacts({
-            rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, buildTimestamp: 1_700_000_000_000
+        const sink = new InMemoryTestStreamingSink({ readable: true });
+        const streamRes = await exportV5ToFolderOrOpfs({
+            rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, sink, buildTimestamp: 1_700_000_000_000
         });
-        assert(batch.auditResult.passed && batch.manifest.datasetVersion === 5, 'Batch V5 export audit failed');
+        assert(streamRes.auditStatus === 'CHECKSUM_AND_MANIFEST_VALIDATED_ONLY',
+            'Default production streaming must use bounded-memory checksum/manifest validation (not full read-back)');
+        assert(sink.files.size === 5, 'Expected 5 streamed files (4 CSVs + Manifest)');
+        assert(sink.openOrder[sink.openOrder.length - 1] === streamRes.fileNames.manifestFileName,
+            'Manifest.json must be opened strictly AFTER all 4 CSVs');
+        assert(sink.closeOrder.slice(0, 4).every(f => f !== streamRes.fileNames.manifestFileName),
+            'All 4 CSVs must close before Manifest.json opens/closes');
 
-        const zipReq = createML1ZipExportRequest(batch.manifest, 'MODEL_INPUTS');
-        assert(zipReq.datasetRef.datasetVersion === 5, 'ML1IntegrationTypes must accept V5 manifest');
-
-        const zipBytes = await createVerifiedV5DatasetArchive({
-            rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, buildTimestamp: 1_700_000_000_000
-        });
-        const reopened = await JSZip.loadAsync(zipBytes);
-        const expectedEntries: Array<[string, string]> = [
-            [batch.fileNames.continuousFileName, batch.continuousCsv],
-            [batch.fileNames.lifecycleFileName, batch.lifecycleCsv],
-            [batch.fileNames.representationFileName, batch.representationCsv],
-            [batch.fileNames.strategyEventsFileName, batch.strategyEventsCsv],
-            [batch.fileNames.manifestFileName, batch.manifestJson]
-        ];
-        for (const [name, expectedContent] of expectedEntries) {
-            const entry = reopened.file(name);
-            assert(entry !== null, `Missing ZIP entry '${name}'`);
-            assert(await entry.async('string') === expectedContent, `ZIP byte mismatch on '${name}'`);
-        }
+        const req = createML1ZipExportRequest(streamRes.manifest, 'MODEL_INPUTS');
+        assert(req.datasetRef.datasetVersion === 5, 'ML1IntegrationTypes must accept streamed V5 manifest');
     });
 
-    await runTest('2. Contiguous 1500-bar Batch vs Streaming (513-byte mid-line chunks) parity & full streamed audit', async () => {
+    await runTest('2. Contiguous 1500-bar Batch vs Streaming parity, mid-line chunk-split proof & explicit full audit', async () => {
         const buf = toFloat64Buffer(wave);
         const cfg = createV5PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, requireContiguous: true });
         const batch = await buildV5ExportArtifacts({
@@ -153,39 +159,47 @@ export async function runPhaseEV5ExportAcceptanceTests(): Promise<boolean> {
 
         const sink = new InMemoryTestStreamingSink({ readable: true });
         const streamRes = await exportV5ToFolderOrOpfs({
-            rawCandleBuffer: buf,
-            symbol: 'SOLUSDT',
-            interval: '1m',
-            intervalMs: dt,
-            sink,
-            requireContiguous: true,
-            chunkSizeBytes: 513, // odd byte boundary guarantees mid-line record splitting across chunks
-            yieldIntervalCandles: 123,
-            buildTimestamp: 1_700_000_000_000
+            rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, sink,
+            requireContiguous: true, chunkSizeBytes: 513, yieldIntervalCandles: 123,
+            requireFullAudit: true, buildTimestamp: 1_700_000_000_000
         });
+        assert(streamRes.auditStatus === 'FULL_ARTIFACT_AUDIT_PASSED', 'Expected FULL_ARTIFACT_AUDIT_PASSED');
 
-        assert(streamRes.auditStatus === 'FULL_ARTIFACT_AUDIT_PASSED', `Expected full streaming audit pass, got ${streamRes.auditStatus}`);
+        // Mathematical proof that at least one chunk boundary split a CSV row mid-line
         const contSizes = sink.chunkByteSizes.get(batch.fileNames.continuousFileName)!;
-        assert(contSizes.length > 5 && contSizes.every(sz => sz <= 513) && contSizes.slice(0, -1).every(sz => sz === 513),
-            'Streaming writer must emit exact <= 513-byte chunks (mid-line splits)');
+        assert(contSizes.length > 5 && contSizes.slice(0, -1).every(sz => sz === 513), 'Chunks must be exact 513 bytes');
+        const contBytes = new TextEncoder().encode(batch.continuousCsv);
+        const lineBoundaryOffsets = new Set<number>();
+        for (let b = 0; b < contBytes.length - 1; b++) {
+            if (contBytes[b] === 13 && contBytes[b + 1] === 10) {
+                lineBoundaryOffsets.add(b);
+                lineBoundaryOffsets.add(b + 2);
+            }
+        }
+        let sawMidLineSplit = false;
+        let cum = 0;
+        for (let c = 0; c < contSizes.length - 1; c++) {
+            cum += contSizes[c];
+            if (!lineBoundaryOffsets.has(cum)) { sawMidLineSplit = true; break; }
+        }
+        assert(sawMidLineSplit, 'Expected at least one chunk boundary strictly inside a CSV row');
 
-        assert(sink.files.get(batch.fileNames.continuousFileName) === batch.continuousCsv, 'Streaming Continuous byte mismatch');
-        assert(sink.files.get(batch.fileNames.lifecycleFileName) === batch.lifecycleCsv, 'Streaming Lifecycle byte mismatch');
-        assert(sink.files.get(batch.fileNames.representationFileName) === batch.representationCsv, 'Streaming Representation byte mismatch');
-        assert(sink.files.get(batch.fileNames.strategyEventsFileName) === batch.strategyEventsCsv, 'Streaming StrategyEvents byte mismatch');
-        assert(sink.files.get(batch.fileNames.manifestFileName) === batch.manifestJson, 'Streaming Manifest JSON mismatch');
-        assert(JSON.stringify(streamRes.fileChecksums) === JSON.stringify(batch.fileChecksums), 'Streaming SHA-256 mismatch');
+        assert(sink.files.get(batch.fileNames.continuousFileName) === batch.continuousCsv, 'Continuous byte mismatch');
+        assert(sink.files.get(batch.fileNames.lifecycleFileName) === batch.lifecycleCsv, 'Lifecycle byte mismatch');
+        assert(sink.files.get(batch.fileNames.representationFileName) === batch.representationCsv, 'Representation byte mismatch');
+        assert(sink.files.get(batch.fileNames.strategyEventsFileName) === batch.strategyEventsCsv, 'StrategyEvents byte mismatch');
+        assert(sink.files.get(batch.fileNames.manifestFileName) === batch.manifestJson, 'Manifest JSON mismatch');
+        assert(JSON.stringify(streamRes.fileChecksums) === JSON.stringify(batch.fileChecksums), 'SHA-256 mismatch');
 
-        const explicitStreamAudit = await V5ArtifactAuditor.audit({
+        const explicitAudit = await V5ArtifactAuditor.audit({
             manifestJson: sink.files.get(batch.fileNames.manifestFileName)!,
             continuousCsv: sink.files.get(batch.fileNames.continuousFileName)!,
             lifecycleCsv: sink.files.get(batch.fileNames.lifecycleFileName)!,
             representationCsv: sink.files.get(batch.fileNames.representationFileName)!,
             strategyEventsCsv: sink.files.get(batch.fileNames.strategyEventsFileName)!,
-            rawCandles: wave,
-            pipelineConfig: cfg
+            rawCandles: wave, pipelineConfig: cfg
         });
-        assert(explicitStreamAudit.passed, `Explicit streamed audit failed: ${explicitStreamAudit.remarks.join('; ')}`);
+        assert(explicitAudit.passed, `Explicit streamed audit failed: ${explicitAudit.remarks.join('; ')}`);
     });
 
     await runTest('3. Gapped (requireContiguous=false) Batch vs Streaming parity, checksum parity & full streamed audit', async () => {
@@ -200,11 +214,12 @@ export async function runPhaseEV5ExportAcceptanceTests(): Promise<boolean> {
 
         const sink = new InMemoryTestStreamingSink({ readable: true });
         const streamRes = await exportV5ToFolderOrOpfs({
-            rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt,
-            sink, requireContiguous: false, chunkSizeBytes: 1024, yieldIntervalCandles: 150, buildTimestamp: 1_700_000_000_000
+            rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, sink,
+            requireContiguous: false, chunkSizeBytes: 1024, yieldIntervalCandles: 150,
+            requireFullAudit: true, buildTimestamp: 1_700_000_000_000
         });
 
-        assert(streamRes.auditStatus === 'FULL_ARTIFACT_AUDIT_PASSED', 'Gapped streaming audit must pass');
+        assert(streamRes.auditStatus === 'FULL_ARTIFACT_AUDIT_PASSED', 'Gapped streamed audit must pass');
         assert(JSON.stringify(streamRes.fileChecksums) === JSON.stringify(batch.fileChecksums), 'Gapped checksum mismatch');
         assert(sink.files.get(batch.fileNames.continuousFileName) === batch.continuousCsv &&
             sink.files.get(batch.fileNames.lifecycleFileName) === batch.lifecycleCsv &&
@@ -213,75 +228,89 @@ export async function runPhaseEV5ExportAcceptanceTests(): Promise<boolean> {
             sink.files.get(batch.fileNames.manifestFileName) === batch.manifestJson,
             'Gapped Streaming vs Batch byte mismatch');
 
-        const streamAudit = await V5ArtifactAuditor.audit({
+        const explicitAudit = await V5ArtifactAuditor.audit({
             manifestJson: sink.files.get(batch.fileNames.manifestFileName)!,
             continuousCsv: sink.files.get(batch.fileNames.continuousFileName)!,
             lifecycleCsv: sink.files.get(batch.fileNames.lifecycleFileName)!,
             representationCsv: sink.files.get(batch.fileNames.representationFileName)!,
             strategyEventsCsv: sink.files.get(batch.fileNames.strategyEventsFileName)!,
-            rawCandles: gapped,
-            pipelineConfig: cfg
+            rawCandles: gapped, pipelineConfig: cfg
         });
-        assert(streamAudit.passed, `Gapped streamed audit failed: ${streamAudit.remarks.join('; ')}`);
+        assert(explicitAudit.passed, `Gapped explicit audit failed: ${explicitAudit.remarks.join('; ')}`);
     });
 
-    await runTest('4. Write-only sink distinguishes checksum validation from full audit & rejects requireFullAudit=true', async () => {
+    await runTest('4. Write-only sink reports checksum-only status & rejects requireFullAudit=true', async () => {
         const buf = toFloat64Buffer(wave.slice(0, 300));
         const writeOnly = new InMemoryTestStreamingSink({ readable: false });
         const res = await exportV5ToFolderOrOpfs({
             rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt,
             sink: writeOnly, requireContiguous: false, buildTimestamp: 1_700_000_000_000
         });
-        assert(res.auditStatus === 'CHECKSUM_AND_MANIFEST_VALIDATED_ONLY', 'Write-only sink must not claim full artifact audit');
+        assert(res.auditStatus === 'CHECKSUM_AND_MANIFEST_VALIDATED_ONLY', 'Write-only sink must report checksum/manifest validation only');
 
         let threw = false;
         try {
             await exportV5ToFolderOrOpfs({
                 rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt,
                 sink: new InMemoryTestStreamingSink({ readable: false }),
-                requireContiguous: false,
-                requireFullAudit: true
+                requireContiguous: false, requireFullAudit: true
             });
         } catch { threw = true; }
         assert(threw, 'requireFullAudit=true must reject write-only sink');
     });
 
-    await runTest('5. Streaming writeChunk failure closes all opened files & never writes Manifest.json', async () => {
+    await runTest('5. Failure during CSV OR Manifest write closes handles & deletes partial manifest/CSVs', async () => {
         const buf = toFloat64Buffer(wave.slice(0, 400));
-        const failingSink = new InMemoryTestStreamingSink({
-            readable: true,
+        // 5a. Mid-CSV failure
+        const failCsvSink = new InMemoryTestStreamingSink({
+            readable: true, deletable: true,
             failAfterChunks: { fileName: 'MLR1_SOLUSDT_1m_V5_Continuous_Observations.csv', afterCount: 3 }
         });
-        let threw = false;
+        let threwCsv = false;
         try {
             await exportV5ToFolderOrOpfs({
                 rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt,
-                sink: failingSink, chunkSizeBytes: 512, yieldIntervalCandles: 100
+                sink: failCsvSink, chunkSizeBytes: 512, yieldIntervalCandles: 100
             });
-        } catch { threw = true; }
-        assert(threw, 'Failing sink must throw');
-        assert(failingSink.opened.size > 0 && Array.from(failingSink.opened).every(f => failingSink.closed.has(f)),
-            'Every opened file handle must be closed on failure');
-        assert(!failingSink.files.has('MLR1_SOLUSDT_1m_V5_Manifest.json'),
-            'Partial failed export must never write Manifest.json');
+        } catch { threwCsv = true; }
+        assert(threwCsv && Array.from(failCsvSink.opened).every(f => failCsvSink.closed.has(f) && failCsvSink.deleted.has(f)) &&
+            !failCsvSink.files.has('MLR1_SOLUSDT_1m_V5_Manifest.json'),
+            'Mid-CSV failure must close and delete all partial files without Manifest');
+
+        // 5b. Failure DURING Manifest.json writeChunk
+        const failManifestSink = new InMemoryTestStreamingSink({
+            readable: true, deletable: true,
+            failAfterChunks: { fileName: 'MLR1_SOLUSDT_1m_V5_Manifest.json', afterCount: 1 }
+        });
+        let threwMan = false;
+        try {
+            await exportV5ToFolderOrOpfs({
+                rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt,
+                sink: failManifestSink, chunkSizeBytes: 512, yieldIntervalCandles: 100
+            });
+        } catch { threwMan = true; }
+        assert(threwMan && failManifestSink.closed.has('MLR1_SOLUSDT_1m_V5_Manifest.json') &&
+            failManifestSink.deleted.has('MLR1_SOLUSDT_1m_V5_Manifest.json') &&
+            !failManifestSink.files.has('MLR1_SOLUSDT_1m_V5_Manifest.json'),
+            'Manifest write failure must close and delete partial Manifest.json');
     });
 
-    await runTest('6. UI version selector routing (V5 default, V4 preserved, invalid falls back to V5)', async () => {
-        assert(resolveAiExportVersion('5') === 5, 'Explicit 5 must route to V5');
-        assert(resolveAiExportVersion('4') === 4, 'Explicit 4 must route to V4');
-        assert(resolveAiExportVersion(undefined) === 5 && resolveAiExportVersion(null) === 5 && resolveAiExportVersion('99') === 5,
-            'Missing/invalid selector value must default safely to V5');
+    await runTest('6. Pure AIExportVersion routing (V5 default, V4 preserved, zero index.ts import)', async () => {
+        assert(resolveAiExportVersion('5') === 5, '5 must route to V5');
+        assert(resolveAiExportVersion('4') === 4, '4 must route to V4');
+        assert(resolveAiExportVersion(undefined) === 5 && resolveAiExportVersion(null) === 5 && resolveAiExportVersion('invalid') === 5,
+            'Missing/invalid values must route to V5');
         if (typeof document !== 'undefined') {
             const sel = document.getElementById('select-ai-dataset-version') as HTMLSelectElement | null;
             const mtfChk = document.getElementById('check-ai-v4-3m5m-mtf');
             const dtfxChks = document.querySelectorAll('.ai-v4-dtfx-tf');
             if (sel) {
-                assert(resolveAiExportVersion(sel.value) === 5, 'DOM default must resolve to V5');
-                assert(mtfChk !== null && dtfxChks.length === 3, 'V4 DOM controls must remain intact');
+                assert(resolveAiExportVersion(sel.value) === 5 && mtfChk !== null && dtfxChks.length === 3,
+                    'UI DOM controls mismatch');
             }
         }
     });
 
-    console.log(`\nStep 3B Part 2 (V5 Export & Streaming) Acceptance: ${passed} passed, ${failed} failed.\n`);
+    console.log(`\nStep 3B Part 2 (V5 Streaming Export) Acceptance: ${passed} passed, ${failed} failed.\n`);
     return failed === 0;
 }

@@ -1296,6 +1296,7 @@ export interface StreamingSink {
     writeChunk(fileName: string, data: Uint8Array): Promise<void>;
     closeFile(fileName: string): Promise<void>;
     readFile?(fileName: string): Promise<string>;
+    deleteFile?(fileName: string): Promise<void>;
 }
 
 export interface V5StreamingExportRequest {
@@ -1370,11 +1371,13 @@ export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest):
 
     const encoder = new TextEncoder();
     const openFiles = new Set<string>();
+    const createdFiles = new Set<string>();
 
     // Exact byte-buffered writer: measures encoded UTF-8 bytes and emits slices of <= chunkLimit bytes
     const mkByteStreamWriter = async (fileName: string) => {
         await sink.openFile(fileName);
         openFiles.add(fileName);
+        createdFiles.add(fileName);
         const sha = new IncrementalSha256();
         let pendingChunks: Uint8Array[] = [];
         let pendingBytes = 0;
@@ -1445,6 +1448,10 @@ export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest):
     };
 
     try {
+        if (request.requireFullAudit === true && typeof sink.readFile !== 'function') {
+            throw new Error('V5 Streaming Export Error: requireFullAudit=true requires a readable StreamingSink.');
+        }
+
         const contWriter = await mkByteStreamWriter(fileNames.continuousFileName);
         const lifeWriter = await mkByteStreamWriter(fileNames.lifecycleFileName);
         const repWriter = await mkByteStreamWriter(fileNames.representationFileName);
@@ -1548,17 +1555,18 @@ export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest):
         validateV5DatasetManifest(manifest);
         const manifestJson = JSON.stringify(manifest, null, 2);
 
-        // Write manifest only after all 4 CSVs succeed
+        // Manifest is written strictly LAST after all 4 CSVs succeed
         await sink.openFile(fileNames.manifestFileName);
         openFiles.add(fileNames.manifestFileName);
+        createdFiles.add(fileNames.manifestFileName);
         await sink.writeChunk(fileNames.manifestFileName, encoder.encode(manifestJson));
         await sink.closeFile(fileNames.manifestFileName);
         openFiles.delete(fileNames.manifestFileName);
 
-        // Full artifact audit when sink supports read-back
+        // Full artifact audit ONLY when explicitly opted in via requireFullAudit === true
         let auditStatus: V5StreamingAuditStatus = 'CHECKSUM_AND_MANIFEST_VALIDATED_ONLY';
         let auditRemarks: readonly string[] = Object.freeze([]);
-        if (typeof sink.readFile === 'function') {
+        if (request.requireFullAudit === true) {
             const rawCandles: ML1Candle[] = [];
             for (let i = 0; i < totalCandles; i++) {
                 const off = i * 6;
@@ -1573,11 +1581,11 @@ export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest):
                 });
             }
             const res = await V5ArtifactAuditor.audit({
-                manifestJson: await sink.readFile(fileNames.manifestFileName),
-                continuousCsv: await sink.readFile(fileNames.continuousFileName),
-                lifecycleCsv: await sink.readFile(fileNames.lifecycleFileName),
-                representationCsv: await sink.readFile(fileNames.representationFileName),
-                strategyEventsCsv: await sink.readFile(fileNames.strategyEventsFileName),
+                manifestJson: await sink.readFile!(fileNames.manifestFileName),
+                continuousCsv: await sink.readFile!(fileNames.continuousFileName),
+                lifecycleCsv: await sink.readFile!(fileNames.lifecycleFileName),
+                representationCsv: await sink.readFile!(fileNames.representationFileName),
+                strategyEventsCsv: await sink.readFile!(fileNames.strategyEventsFileName),
                 rawCandles,
                 pipelineConfig: config
             });
@@ -1586,8 +1594,6 @@ export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest):
             }
             auditStatus = 'FULL_ARTIFACT_AUDIT_PASSED';
             auditRemarks = res.remarks;
-        } else if (request.requireFullAudit === true) {
-            throw new Error('V5 Streaming Export Error: requireFullAudit=true requires a readable StreamingSink.');
         }
 
         request.onProgress?.(totalCandles, totalCandles);
@@ -1606,6 +1612,17 @@ export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest):
     } catch (err) {
         for (const f of Array.from(openFiles)) {
             try { await sink.closeFile(f); } catch {}
+        }
+        // Delete manifest first, then all partial CSVs so incomplete exports never look complete
+        if (typeof sink.deleteFile === 'function') {
+            if (createdFiles.has(fileNames.manifestFileName)) {
+                try { await sink.deleteFile(fileNames.manifestFileName); } catch {}
+            }
+            for (const f of Array.from(createdFiles)) {
+                if (f !== fileNames.manifestFileName) {
+                    try { await sink.deleteFile(f); } catch {}
+                }
+            }
         }
         throw err;
     }
@@ -1707,9 +1724,20 @@ export async function exportV5BrowserToFolderOrOpfs(params: {
                 }
             },
             readFile: async (fileName: string) => {
+                if (writableMap.has(fileName)) {
+                    throw new Error(`V5 Sink Error: cannot read unclosed file '${fileName}'.`);
+                }
                 const fileHandle = await targetDirHandle.getFileHandle(fileName);
                 const diskFile: File = await fileHandle.getFile();
                 return await diskFile.text();
+            },
+            deleteFile: async (fileName: string) => {
+                const writable = writableMap.get(fileName);
+                if (writable) {
+                    writableMap.delete(fileName);
+                    try { await writable.abort(); } catch {}
+                }
+                await targetDirHandle.removeEntry(fileName);
             }
         };
 

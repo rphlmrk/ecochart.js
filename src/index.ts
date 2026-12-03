@@ -37,7 +37,8 @@ import { favoritesManager } from './data/FavoritesManager';
 import { DataWorkerClient } from './workers/DataWorkerClient';
 import { TimeframeResampler } from './data/TimeframeResampler';
 export { alertManager } from './alerts/AlertManager';
-import { AIExporter, createVerifiedV4DatasetArchive, createVerifiedV5DatasetArchive, DatasetAuditor } from './data/AIExporter';
+import { AIExporter, createVerifiedV4DatasetArchive, DatasetAuditor } from './data/AIExporter';
+import { resolveAiExportVersion } from './data/AIExportVersion';
 import {
     StreamingDatasetExporter,
     exportV5BrowserToFolderOrOpfs,
@@ -50,8 +51,8 @@ export {
     DatasetAuditor,
     StreamingDatasetExporter,
     createVerifiedV4DatasetArchive,
-    createVerifiedV5DatasetArchive,
     exportV5ToFolderOrOpfs,
+    resolveAiExportVersion,
     runV3StreamingExportParityTest,
     runV4StreamingExportParityTest
 };
@@ -163,10 +164,6 @@ function candlesFromFlatBuffer(buffer: Float64Array): ML1Candle[] {
         });
     }
     return candles;
-}
-
-export function resolveAiExportVersion(rawValue: string | null | undefined): 4 | 5 {
-    return rawValue === '4' ? 4 : 5;
 }
 
 export interface SavedPaneState {
@@ -5201,59 +5198,38 @@ export class WorkspaceManager {
                     : undefined;
 
                 if (exportVersion === 5) {
+                    if (!selectedDirHandle && !StreamingDatasetExporter.isOpfsSupported()) {
+                        rawCandleBuffer = null;
+                        throw new Error(
+                            'V5 Dataset streaming export requires File System Access API (folder picker) or OPFS support in this browser.'
+                        );
+                    }
                     if (loadingTitle) {
                         loadingTitle.textContent = 'Streaming 5-File V5 PHL+DTFX Dataset...';
                     }
                     if (loadingDetail) loadingDetail.textContent = 'Processing V5 1m/3m/5m PHL + DTFX lifecycle & censoring...';
 
-                    if (selectedDirHandle || StreamingDatasetExporter.isOpfsSupported()) {
-                        const streamV5Result = await exportV5BrowserToFolderOrOpfs({
-                            rawCandleBuffer,
-                            symbol: exportSymbol,
-                            interval: exportInterval,
-                            intervalMs,
-                            include3m5mMtf,
-                            timeframes: selectedV4DtfxTfs as readonly V5ZoneTimeframe[],
-                            requireContiguous: false,
-                            rootDirHandle: selectedDirHandle,
-                            sourceTimestampBounds: sourceBounds,
-                            signal: exportAbortController.signal,
-                            onProgress: (pct: number, detail: string) => {
-                                if (progressFill) progressFill.style.width = `${pct}%`;
-                                if (progressPct) progressPct.textContent = `${pct}%`;
-                                if (loadingDetail) loadingDetail.textContent = detail;
-                            }
-                        });
-                        rawCandleBuffer = null;
-                        console.log('✅ Streaming V5 Export Complete:', streamV5Result);
-                        if (loadingDetail) {
-                            loadingDetail.textContent = `Exported V5 ${streamV5Result.telemetry.totalEvents} candidates (${streamV5Result.telemetry.durationMs}ms, peak heap ${streamV5Result.telemetry.peakHeapMB ?? 'N/A'} MB).`;
+                    const streamV5Result = await exportV5BrowserToFolderOrOpfs({
+                        rawCandleBuffer,
+                        symbol: exportSymbol,
+                        interval: exportInterval,
+                        intervalMs,
+                        include3m5mMtf,
+                        timeframes: selectedV4DtfxTfs as readonly V5ZoneTimeframe[],
+                        requireContiguous: false,
+                        rootDirHandle: selectedDirHandle,
+                        sourceTimestampBounds: sourceBounds,
+                        signal: exportAbortController.signal,
+                        onProgress: (pct: number, detail: string) => {
+                            if (progressFill) progressFill.style.width = `${pct}%`;
+                            if (progressPct) progressPct.textContent = `${pct}%`;
+                            if (loadingDetail) loadingDetail.textContent = detail;
                         }
-                    } else {
-                        const zipBytes = await createVerifiedV5DatasetArchive({
-                            rawCandleBuffer,
-                            symbol: exportSymbol,
-                            interval: exportInterval,
-                            intervalMs,
-                            include3m5mMtf,
-                            timeframes: selectedV4DtfxTfs as readonly V5ZoneTimeframe[],
-                            requireContiguous: false,
-                            sourceTimestampBounds: sourceBounds
-                        });
-                        rawCandleBuffer = null;
-                        const blob = new Blob([zipBytes as unknown as BlobPart], { type: 'application/zip' });
-                        const url = URL.createObjectURL(blob);
-                        const a = document.createElement('a');
-                        a.href = url;
-                        a.download = `MLR1_${exportSymbol}_${exportInterval}_V5_Dataset.zip`;
-                        document.body.appendChild(a);
-                        a.click();
-                        setTimeout(() => {
-                            if (a.parentNode) document.body.removeChild(a);
-                            URL.revokeObjectURL(url);
-                        }, 1500);
-                        console.log('✅ Verified V5 ZIP Export Complete');
-                        if (loadingDetail) loadingDetail.textContent = 'Downloaded verified V5 ZIP dataset archive.';
+                    });
+                    rawCandleBuffer = null;
+                    console.log('✅ Streaming V5 Export Complete:', streamV5Result);
+                    if (loadingDetail) {
+                        loadingDetail.textContent = `Exported V5 ${streamV5Result.telemetry.totalEvents} candidates (${streamV5Result.telemetry.durationMs}ms, peak heap ${streamV5Result.telemetry.peakHeapMB ?? 'N/A'} MB).`;
                     }
                 } else {
                     if (loadingTitle) {

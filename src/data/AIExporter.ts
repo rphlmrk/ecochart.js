@@ -854,7 +854,7 @@ export async function buildV5DtfxLifecycleExportArtifacts(params: {
 }
 
 // =========================================================================
-// V5 Complete Export & Verified ZIP Archive Builder
+// V5 Batch Test Oracle (For Parity Testing Only — Production V5 Uses Streaming)
 // =========================================================================
 
 export interface V5ExportOptions {
@@ -1029,30 +1029,3 @@ export async function buildV5ExportArtifacts(options: V5ExportOptions): Promise<
         auditResult
     };
 }
-
-export async function createVerifiedV5DatasetArchive(options: V5ExportOptions): Promise<Uint8Array> {
-    const artifacts = await buildV5ExportArtifacts(options);
-    const zip = new JSZip();
-    const fixedDate = new Date(artifacts.manifest.buildTimestamp);
-    const entries: Array<{ name: string; content: string }> = [
-        { name: artifacts.fileNames.continuousFileName, content: artifacts.continuousCsv },
-        { name: artifacts.fileNames.lifecycleFileName, content: artifacts.lifecycleCsv },
-        { name: artifacts.fileNames.representationFileName, content: artifacts.representationCsv },
-        { name: artifacts.fileNames.strategyEventsFileName, content: artifacts.strategyEventsCsv },
-        { name: artifacts.fileNames.manifestFileName, content: artifacts.manifestJson }
-    ];
-    for (const e of entries) {
-        zip.file(e.name, e.content, { date: fixedDate });
-    }
-    const bytes = await zip.generateAsync({ type: 'uint8array', compression: 'DEFLATE', compressionOptions: { level: 6 } });
-    const reopened = await JSZip.loadAsync(bytes);
-    for (const e of entries) {
-        const extracted = await reopened.file(e.name)?.async('string');
-        if (extracted !== e.content) {
-            throw new Error(`V5 Archive Verification Error: ZIP round-trip mismatch on '${e.name}'.`);
-        }
-    }
-    return bytes;
-}
-
-

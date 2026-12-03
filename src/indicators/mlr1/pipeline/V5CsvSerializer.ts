@@ -12,6 +12,7 @@ import {
     V5_OUTCOME_CONFIG_VERSION,
     V5_REPRESENTATION_SCHEMA_VERSION,
     V5_TEACHER_VERSION,
+    validateV5ZoneLifecycleRecord,
     type V5CandidateOutcomeAccounting,
     type V5CandidateOutcomeRow,
     type V5DtfxReducerSummary,
@@ -940,27 +941,43 @@ export function createEmptyV5ZoneLifecycleAccounting(): {
     };
 }
 
+function incrementV5Counter(value: number, field: string): number {
+    if (!Number.isSafeInteger(value) || value < 0 || value >= Number.MAX_SAFE_INTEGER) {
+        throw new Error(`V5 Accounting Error: invalid or overflowing ${field}.`);
+    }
+    return value + 1;
+}
+
 export function accumulateV5ZoneLifecycleAccounting(
     acc: ReturnType<typeof createEmptyV5ZoneLifecycleAccounting>,
     r: V5ZoneLifecycleRecord
 ): void {
+    validateV5ZoneLifecycleRecord(r);
     if (r.source === 'DTFX_STRICTCBC') {
-        if (r.eventType === 'CREATED') acc.dtfxCreatedCount++;
-        else if (r.eventType === 'RETESTED') acc.dtfxRetestedCount++;
-        else if (r.eventType === 'BROKEN') acc.dtfxBrokenCount++;
-        else if (r.eventType === 'EVICTED') acc.dtfxEvictedCount++;
-        else if (r.eventType === 'GAP_RESET') acc.dtfxGapResetCount++;
+        if (r.eventType === 'CREATED') acc.dtfxCreatedCount = incrementV5Counter(acc.dtfxCreatedCount, 'dtfxCreatedCount');
+        else if (r.eventType === 'RETESTED') acc.dtfxRetestedCount = incrementV5Counter(acc.dtfxRetestedCount, 'dtfxRetestedCount');
+        else if (r.eventType === 'BROKEN') acc.dtfxBrokenCount = incrementV5Counter(acc.dtfxBrokenCount, 'dtfxBrokenCount');
+        else if (r.eventType === 'EVICTED') acc.dtfxEvictedCount = incrementV5Counter(acc.dtfxEvictedCount, 'dtfxEvictedCount');
+        else if (r.eventType === 'GAP_RESET') acc.dtfxGapResetCount = incrementV5Counter(acc.dtfxGapResetCount, 'dtfxGapResetCount');
         else if (r.eventType === 'LEG_ENDED') {
-            acc.dtfxLegEndedCount++;
-            acc.dtfxLegEndedByTimeframe[r.zoneTimeframe]++;
+            acc.dtfxLegEndedCount = incrementV5Counter(acc.dtfxLegEndedCount, 'dtfxLegEndedCount');
+            acc.dtfxLegEndedByTimeframe[r.zoneTimeframe] = incrementV5Counter(
+                acc.dtfxLegEndedByTimeframe[r.zoneTimeframe],
+                `dtfxLegEndedByTimeframe.${r.zoneTimeframe}`
+            );
+        } else {
+            throw new Error(`V5 Accounting Error: unsupported DTFX eventType '${String(r.eventType)}'.`);
         }
     } else if (r.source === 'PHL') {
-        if (r.eventType === 'CREATED') acc.phlCreatedCount++;
-        else if (r.eventType === 'RETESTED') acc.phlRetestedCount++;
-        else if (r.eventType === 'BROKEN') acc.phlBrokenCount++;
-        else if (r.eventType === 'EVICTED') acc.phlEvictedCount++;
-        else if (r.eventType === 'SUPERSEDED') acc.phlSupersededCount++;
-        else if (r.eventType === 'GAP_RESET') acc.phlGapResetCount++;
+        if (r.eventType === 'CREATED') acc.phlCreatedCount = incrementV5Counter(acc.phlCreatedCount, 'phlCreatedCount');
+        else if (r.eventType === 'RETESTED') acc.phlRetestedCount = incrementV5Counter(acc.phlRetestedCount, 'phlRetestedCount');
+        else if (r.eventType === 'BROKEN') acc.phlBrokenCount = incrementV5Counter(acc.phlBrokenCount, 'phlBrokenCount');
+        else if (r.eventType === 'EVICTED') acc.phlEvictedCount = incrementV5Counter(acc.phlEvictedCount, 'phlEvictedCount');
+        else if (r.eventType === 'SUPERSEDED') acc.phlSupersededCount = incrementV5Counter(acc.phlSupersededCount, 'phlSupersededCount');
+        else if (r.eventType === 'GAP_RESET') acc.phlGapResetCount = incrementV5Counter(acc.phlGapResetCount, 'phlGapResetCount');
+        else {
+            throw new Error(`V5 Accounting Error: unsupported PHL eventType '${String(r.eventType)}'.`);
+        }
     } else {
         throw new Error(`V5 Accounting Error: unknown source '${String(r.source)}'.`);
     }
