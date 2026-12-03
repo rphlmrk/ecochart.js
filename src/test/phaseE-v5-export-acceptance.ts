@@ -332,13 +332,15 @@ export async function runPhaseEV5ExportAcceptanceTests(): Promise<boolean> {
         assert(threwNonDel && Array.from(nonDelFailSink.opened).every(f => nonDelFailSink.closed.has(f)),
             'Non-deletable sink failure must still close every open file handle cleanly');
 
-        // 5d. Failed full-audit cleanup deletes all 5 files (including Manifest.json)
+        // 5d. Failed requireFullAudit=true deletes ALL 5 generated files (manifest + 4 CSVs)
         const tamperReadSink = new InMemoryTestStreamingSink({ readable: true, deletable: true });
-        const origReadFile = tamperReadSink.readFile!;
-        tamperReadSink.readFile = async (fileName: string) => {
-            const txt = await origReadFile(fileName);
-            if (fileName.endsWith('_Continuous_Observations.csv')) {
-                return txt + 'CORRUPTED_AUDIT_LINE\r\n';
+        const origRead = tamperReadSink.readFile!;
+        let tamperedReadOccurred = false;
+        tamperReadSink.readFile = async (f: string) => {
+            const txt = await origRead(f);
+            if (f.endsWith('_Continuous_Observations.csv')) {
+                tamperedReadOccurred = true;
+                return `${txt}CORRUPT`;
             }
             return txt;
         };
@@ -346,14 +348,45 @@ export async function runPhaseEV5ExportAcceptanceTests(): Promise<boolean> {
         try {
             await exportV5ToFolderOrOpfs({
                 rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt,
-                sink: tamperReadSink, chunkSizeBytes: 512, yieldIntervalCandles: 100,
-                requireFullAudit: true
+                sink: tamperReadSink, chunkSizeBytes: 512, yieldIntervalCandles: 100, requireFullAudit: true
             });
         } catch { threwAudit = true; }
-        assert(threwAudit && tamperReadSink.opened.size === 5 &&
-            Array.from(tamperReadSink.opened).every(f => tamperReadSink.closed.has(f) && tamperReadSink.deleted.has(f)) &&
+        assert(
+            threwAudit &&
+            tamperedReadOccurred &&
+            tamperReadSink.opened.size === 5 &&
+            tamperReadSink.closed.size === 5 &&
+            tamperReadSink.openNow.size === 0 &&
+            Array.from(tamperReadSink.opened).every(f => tamperReadSink.deleted.has(f)) &&
             tamperReadSink.files.size === 0,
-            'Failed requireFullAudit must throw and delete all 5 exported files');
+            'Failed full audit must close and delete all 5 generated files'
+        );
+
+        // 5e. A single deleteFile failure during cleanup must not halt remaining deletions or mask the original error
+        const partialDeleteFailSink = new InMemoryTestStreamingSink({
+            readable: true, deletable: true,
+            failAfterChunks: { fileName: 'MLR1_SOLUSDT_1m_V5_Manifest.json', afterCount: 1 }
+        });
+        const origDel = partialDeleteFailSink.deleteFile!;
+        const deleteAttempted = new Set<string>();
+        partialDeleteFailSink.deleteFile = async (f: string) => {
+            deleteAttempted.add(f);
+            if (f.endsWith('_Manifest.json')) throw new Error('Simulated deleteFile failure on manifest');
+            return origDel(f);
+        };
+        let caughtMsg = '';
+        try {
+            await exportV5ToFolderOrOpfs({
+                rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt,
+                sink: partialDeleteFailSink, chunkSizeBytes: 512, yieldIntervalCandles: 100
+            });
+        } catch (e: any) { caughtMsg = e?.message || String(e); }
+        assert(
+            caughtMsg.includes('Simulated sink write failure') &&
+            deleteAttempted.size === 5 &&
+            partialDeleteFailSink.deleted.size === 4,
+            'Cleanup error must not mask original error or skip remaining file deletions'
+        );
     });
 
     await runTest('6. Pure AIExportVersion routing (V5 default, V4 preserved, zero index.ts import)', async () => {
