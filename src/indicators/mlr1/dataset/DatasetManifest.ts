@@ -115,6 +115,10 @@ export interface DatasetManifest {
         readonly phlSupersededCount: number;
         readonly phlGapResetCount: number;
     };
+    readonly v5PipelineSettings?: {
+        readonly requireContiguous: boolean;
+        readonly include3m5mMtf: boolean;
+    };
     readonly v5OutcomeAndCensoringAccounting?: {
         readonly candidateAccounting: {
             readonly totalCandidateEvents: number;

@@ -4,6 +4,7 @@ import { ML1_CONFIG_D, ML1_CONFIG_D_VERSION } from '../ML1FeatureConfigs';
 import { createInitialML1FeatureStateV6, stepML1FeaturesV6 } from '../ML1FeatureEngine';
 import {
     assertV5RepresentationZeroTierCLeakage,
+    assertV5ZoneLifecycleManifestReconciliation,
     summarizeV5ZoneLifecycleAccounting,
     V5_DATASET_VERSION,
     V5_MODEL_INPUT_SCHEMA_VERSION,
@@ -14,9 +15,11 @@ import {
     type V5CandidateOutcomeRow,
     type V5DtfxReducerSummary,
     type V5RepresentationRow,
+    type V5ZoneLifecycleAccountingSummary,
     type V5ZoneLifecycleRecord
 } from './V5OutcomeContracts';
 import { MTFV4SerializerCache, v4CsvEscape } from './V4CsvSerializer';
+import { serializeV5ZoneLifecycleCsv } from './V5LifecycleArtifact';
 import {
     V5_3M5M_MTF_VERSION,
     type V5PipelineBarStepOutput,
@@ -24,7 +27,7 @@ import {
     type V5PipelineRunner
 } from './V5PipelineEngine';
 
-export { MTFV4SerializerCache as MTFV5SerializerCache, v4CsvEscape as v5CsvEscape };
+export { MTFV4SerializerCache as MTFV5SerializerCache, v4CsvEscape as v5CsvEscape, serializeV5ZoneLifecycleCsv };
 
 export function getV5FileNames(symbol: string, interval: string) {
     return Object.freeze({
@@ -149,6 +152,20 @@ export const V5_STRATEGY_EVENT_COLUMNS: readonly (keyof V5CandidateOutcomeRow)[]
     'censored_180',
     'censor_reason_180'
 ]);
+
+assertV5RepresentationZeroTierCLeakage(V5_REPRESENTATION_COLUMNS as readonly string[]);
+
+if (new Set<string>(V5_REPRESENTATION_COLUMNS as readonly string[]).size !== V5_REPRESENTATION_COLUMNS.length) {
+    throw new Error('V5 Serializer Contract Error: duplicate column in V5_REPRESENTATION_COLUMNS.');
+}
+if (new Set<string>(V5_STRATEGY_EVENT_COLUMNS as readonly string[]).size !== V5_STRATEGY_EVENT_COLUMNS.length) {
+    throw new Error('V5 Serializer Contract Error: duplicate column in V5_STRATEGY_EVENT_COLUMNS.');
+}
+for (const repCol of V5_REPRESENTATION_COLUMNS) {
+    if (!V5_STRATEGY_EVENT_COLUMNS.includes(repCol)) {
+        throw new Error(`V5 Serializer Contract Error: V5_STRATEGY_EVENT_COLUMNS missing '${repCol}'.`);
+    }
+}
 
 const V5_CANONICAL_1M_FEATURE_KEYS: readonly string[] = (() => {
     const res = stepML1FeaturesV6(
@@ -416,6 +433,261 @@ export function serializeV5StrategyEventsCsv(rows: readonly V5CandidateOutcomeRo
     return lines.join('\r\n');
 }
 
+function deepFreeze<T>(value: T): T {
+    if (value === null || typeof value !== 'object') return value;
+    if (!Object.isFrozen(value)) {
+        Object.freeze(value);
+    }
+    for (const key of Object.keys(value as Record<string, unknown>)) {
+        deepFreeze((value as Record<string, unknown>)[key]);
+    }
+    return value;
+}
+
+function assertNonNegativeSafeInt(v: unknown, label: string): number {
+    if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
+        throw new Error(`V5 Accounting Error: '${label}' must be a non-negative safe integer, got ${String(v)}.`);
+    }
+    return v;
+}
+
+function safeAdd(a: number, b: number, label: string): number {
+    const sum = a + b;
+    if (!Number.isSafeInteger(sum)) {
+        throw new Error(`V5 Accounting Error: safe integer overflow in '${label}'.`);
+    }
+    return sum;
+}
+
+export function assertV5CandidateAccountingEquations(a: V5CandidateOutcomeAccounting): void {
+    if (!a || typeof a !== 'object') {
+        throw new Error('V5 Accounting Error: candidateAccounting must be an object.');
+    }
+    const total = assertNonNegativeSafeInt(a.totalCandidateEvents, 'totalCandidateEvents');
+    const exclMissing = assertNonNegativeSafeInt(a.excludedMissingNextOpen, 'excludedMissingNextOpen');
+    const exclAtr = assertNonNegativeSafeInt(a.excludedUnwarmedAtr, 'excludedUnwarmedAtr');
+    const eligible = assertNonNegativeSafeInt(a.eligibleCandidateRows, 'eligibleCandidateRows');
+    const compAll = assertNonNegativeSafeInt(a.candidatesCompletedAllHorizons, 'candidatesCompletedAllHorizons');
+    const partCens = assertNonNegativeSafeInt(a.candidatesPartiallyCensored, 'candidatesPartiallyCensored');
+    const fullCens = assertNonNegativeSafeInt(a.candidatesFullyCensored, 'candidatesFullyCensored');
+    const crossLeg = assertNonNegativeSafeInt(a.crossLegOutcomeCount, 'crossLegOutcomeCount');
+
+    if (crossLeg !== 0) {
+        throw new Error(`V5 Accounting Error: crossLegOutcomeCount must be 0, got ${crossLeg}.`);
+    }
+    if (!a.countsByTimeframe || typeof a.countsByTimeframe !== 'object') {
+        throw new Error('V5 Accounting Error: countsByTimeframe must be an object.');
+    }
+    const tfKeys = Object.keys(a.countsByTimeframe);
+    if (tfKeys.length !== 3 || !tfKeys.includes('1m') || !tfKeys.includes('3m') || !tfKeys.includes('5m')) {
+        throw new Error(`V5 Accounting Error: countsByTimeframe must have exact keys 1m, 3m, 5m (got [${tfKeys.join(',')}]).`);
+    }
+    const c1 = assertNonNegativeSafeInt(a.countsByTimeframe['1m'], 'countsByTimeframe.1m');
+    const c3 = assertNonNegativeSafeInt(a.countsByTimeframe['3m'], 'countsByTimeframe.3m');
+    const c5 = assertNonNegativeSafeInt(a.countsByTimeframe['5m'], 'countsByTimeframe.5m');
+
+    const totalSum = safeAdd(safeAdd(exclMissing, exclAtr, 'exclMissing+exclAtr'), eligible, 'totalCandidateEvents');
+    if (total !== totalSum) {
+        throw new Error(`V5 Accounting Error: total (${total}) !== exclMissing (${exclMissing}) + exclAtr (${exclAtr}) + eligible (${eligible}).`);
+    }
+    const horizonSum = safeAdd(safeAdd(compAll, partCens, 'compAll+partCens'), fullCens, 'eligibleCandidateRows');
+    if (eligible !== horizonSum) {
+        throw new Error(`V5 Accounting Error: eligible (${eligible}) !== completed (${compAll}) + partial (${partCens}) + full (${fullCens}).`);
+    }
+    const tfSum = safeAdd(safeAdd(c1, c3, 'c1+c3'), c5, 'countsByTimeframe sum');
+    if (eligible !== tfSum) {
+        throw new Error(`V5 Accounting Error: eligible (${eligible}) !== timeframe sum (${tfSum}).`);
+    }
+}
+
+export function assertV5DtfxReducerSummary(s: V5DtfxReducerSummary): void {
+    if (!s || typeof s !== 'object') {
+        throw new Error('V5 Reducer Summary Error: dtfxReducerSummary must be an object.');
+    }
+    assertExactStringMapKeys(
+        s as unknown as Record<string, unknown>,
+        [
+            'totalZonesCreated',
+            'zonesCompletedBrokenBeforeBoundary',
+            'zonesCensoredByLegEnded',
+            'zonesCensoredByGapReset',
+            'zonesCensoredByEviction',
+            'zonesCensoredByEndOfStream',
+            'zonesWithRetestInteractionCount',
+            'crossLegLifecycleOrOutcomeCount'
+        ],
+        'dtfxReducerSummary'
+    );
+    const total = assertNonNegativeSafeInt(s.totalZonesCreated, 'dtfxReducerSummary.totalZonesCreated');
+    const broken = assertNonNegativeSafeInt(s.zonesCompletedBrokenBeforeBoundary, 'dtfxReducerSummary.zonesCompletedBrokenBeforeBoundary');
+    const legEnded = assertNonNegativeSafeInt(s.zonesCensoredByLegEnded, 'dtfxReducerSummary.zonesCensoredByLegEnded');
+    const gap = assertNonNegativeSafeInt(s.zonesCensoredByGapReset, 'dtfxReducerSummary.zonesCensoredByGapReset');
+    const evict = assertNonNegativeSafeInt(s.zonesCensoredByEviction, 'dtfxReducerSummary.zonesCensoredByEviction');
+    const eos = assertNonNegativeSafeInt(s.zonesCensoredByEndOfStream, 'dtfxReducerSummary.zonesCensoredByEndOfStream');
+    const retested = assertNonNegativeSafeInt(s.zonesWithRetestInteractionCount, 'dtfxReducerSummary.zonesWithRetestInteractionCount');
+    const cross = assertNonNegativeSafeInt(s.crossLegLifecycleOrOutcomeCount, 'dtfxReducerSummary.crossLegLifecycleOrOutcomeCount');
+
+    const statusSum = safeAdd(safeAdd(safeAdd(safeAdd(broken, legEnded, 'broken+legEnded'), gap, '+gap'), evict, '+evict'), eos, 'reducer statusSum');
+    if (cross !== 0 || retested > total || total !== statusSum) {
+        throw new Error('V5 Reducer Summary Error: inconsistent dtfxReducerSummary totals or non-zero cross-leg count.');
+    }
+}
+
+function assertExactStringMapKeys(obj: Readonly<Record<string, unknown>>, expectedKeys: readonly string[], label: string): void {
+    const actualKeys = Object.keys(obj);
+    if (actualKeys.length !== expectedKeys.length) {
+        throw new Error(`V5 Manifest Error: '${label}' must have exact ${expectedKeys.length} keys (got ${actualKeys.length}).`);
+    }
+    for (const k of expectedKeys) {
+        if (!Object.prototype.hasOwnProperty.call(obj, k)) {
+            throw new Error(`V5 Manifest Error: '${label}' missing required key '${k}'.`);
+        }
+    }
+}
+
+function assertExactTimeframeArray(arr: unknown, label: string): void {
+    if (!Array.isArray(arr) || arr.length !== 3) {
+        throw new Error(`V5 Manifest Error: '${label}' must be a 3-element array ['1m','3m','5m'].`);
+    }
+    const allowed = new Set<string>(['1m', '3m', '5m']);
+    const seen = new Set<string>();
+    for (const item of arr) {
+        if (typeof item !== 'string' || !allowed.has(item) || seen.has(item)) {
+            throw new Error(`V5 Manifest Error: '${label}' contains invalid or duplicate timeframe '${String(item)}'.`);
+        }
+        seen.add(item);
+    }
+    if (arr[0] !== '1m' || arr[1] !== '3m' || arr[2] !== '5m') {
+        throw new Error(`V5 Manifest Error: '${label}' must equal ['1m','3m','5m'].`);
+    }
+}
+
+function assertV5LifecycleVsReducerConsistency(
+    lifeAcct: V5ZoneLifecycleAccountingSummary,
+    reducer: V5DtfxReducerSummary,
+    candidateAcct: V5CandidateOutcomeAccounting
+): void {
+    if (!lifeAcct || typeof lifeAcct !== 'object') {
+        throw new Error('V5 Manifest Error: zoneLifecycleAccounting must be an object.');
+    }
+    assertExactStringMapKeys(
+        lifeAcct as unknown as Record<string, unknown>,
+        [
+            'dtfxCreatedCount',
+            'dtfxRetestedCount',
+            'dtfxBrokenCount',
+            'dtfxEvictedCount',
+            'dtfxGapResetCount',
+            'dtfxLegEndedCount',
+            'dtfxLegEndedByTimeframe',
+            'phlCreatedCount',
+            'phlRetestedCount',
+            'phlBrokenCount',
+            'phlEvictedCount',
+            'phlSupersededCount',
+            'phlGapResetCount'
+        ],
+        'zoneLifecycleAccounting'
+    );
+
+    const dtfxCreated = assertNonNegativeSafeInt(lifeAcct.dtfxCreatedCount, 'zoneLifecycleAccounting.dtfxCreatedCount');
+    const dtfxRetested = assertNonNegativeSafeInt(lifeAcct.dtfxRetestedCount, 'zoneLifecycleAccounting.dtfxRetestedCount');
+    const dtfxBroken = assertNonNegativeSafeInt(lifeAcct.dtfxBrokenCount, 'zoneLifecycleAccounting.dtfxBrokenCount');
+    const dtfxEvicted = assertNonNegativeSafeInt(lifeAcct.dtfxEvictedCount, 'zoneLifecycleAccounting.dtfxEvictedCount');
+    const dtfxGap = assertNonNegativeSafeInt(lifeAcct.dtfxGapResetCount, 'zoneLifecycleAccounting.dtfxGapResetCount');
+    const dtfxLeg = assertNonNegativeSafeInt(lifeAcct.dtfxLegEndedCount, 'zoneLifecycleAccounting.dtfxLegEndedCount');
+
+    assertNonNegativeSafeInt(lifeAcct.phlCreatedCount, 'zoneLifecycleAccounting.phlCreatedCount');
+    const phlRetested = assertNonNegativeSafeInt(lifeAcct.phlRetestedCount, 'zoneLifecycleAccounting.phlRetestedCount');
+    assertNonNegativeSafeInt(lifeAcct.phlBrokenCount, 'zoneLifecycleAccounting.phlBrokenCount');
+    assertNonNegativeSafeInt(lifeAcct.phlEvictedCount, 'zoneLifecycleAccounting.phlEvictedCount');
+    assertNonNegativeSafeInt(lifeAcct.phlSupersededCount, 'zoneLifecycleAccounting.phlSupersededCount');
+    assertNonNegativeSafeInt(lifeAcct.phlGapResetCount, 'zoneLifecycleAccounting.phlGapResetCount');
+
+    if (!lifeAcct.dtfxLegEndedByTimeframe || typeof lifeAcct.dtfxLegEndedByTimeframe !== 'object') {
+        throw new Error('V5 Manifest Error: zoneLifecycleAccounting.dtfxLegEndedByTimeframe must be an object.');
+    }
+    assertExactStringMapKeys(
+        lifeAcct.dtfxLegEndedByTimeframe as unknown as Record<string, unknown>,
+        ['1m', '3m', '5m'],
+        'zoneLifecycleAccounting.dtfxLegEndedByTimeframe'
+    );
+    const le1 = assertNonNegativeSafeInt(lifeAcct.dtfxLegEndedByTimeframe['1m'], 'dtfxLegEndedByTimeframe.1m');
+    const le3 = assertNonNegativeSafeInt(lifeAcct.dtfxLegEndedByTimeframe['3m'], 'dtfxLegEndedByTimeframe.3m');
+    const le5 = assertNonNegativeSafeInt(lifeAcct.dtfxLegEndedByTimeframe['5m'], 'dtfxLegEndedByTimeframe.5m');
+    if (safeAdd(safeAdd(le1, le3, 'le1+le3'), le5, 'dtfxLegEndedByTimeframe sum') !== dtfxLeg) {
+        throw new Error('V5 Manifest Error: dtfxLegEndedByTimeframe sum !== dtfxLegEndedCount.');
+    }
+
+    if (phlRetested !== candidateAcct.totalCandidateEvents) {
+        throw new Error('V5 Manifest Error: phlRetestedCount !== candidateAccounting.totalCandidateEvents.');
+    }
+    // Note: dtfxRetestedCount counts total retest episodes across zones; zonesWithRetestInteractionCount counts unique zones with >=1 retest.
+    if (dtfxRetested === 0 && reducer.zonesWithRetestInteractionCount !== 0) {
+        throw new Error('V5 Manifest Error: zonesWithRetestInteractionCount > 0 when dtfxRetestedCount === 0.');
+    }
+    if (dtfxRetested > 0 &&
+        (reducer.zonesWithRetestInteractionCount < 1 || reducer.zonesWithRetestInteractionCount > dtfxRetested)) {
+        throw new Error('V5 Manifest Error: zonesWithRetestInteractionCount inconsistent with dtfxRetestedCount.');
+    }
+
+    const terminalSum = safeAdd(
+        safeAdd(safeAdd(dtfxBroken, dtfxLeg, 'dtfxBroken+dtfxLegEnded'), dtfxGap, '+dtfxGapReset'),
+        dtfxEvicted,
+        '+dtfxEvicted'
+    );
+    // Note: End-of-stream is not a CSV lifecycle event; EOS-censored zones equal Created minus all CSV-recorded terminals.
+    if (dtfxCreated !== reducer.totalZonesCreated ||
+        dtfxBroken !== reducer.zonesCompletedBrokenBeforeBoundary ||
+        dtfxLeg !== reducer.zonesCensoredByLegEnded ||
+        dtfxGap !== reducer.zonesCensoredByGapReset ||
+        dtfxEvicted !== reducer.zonesCensoredByEviction ||
+        safeAdd(terminalSum, reducer.zonesCensoredByEndOfStream, 'terminalSum+eos') !== dtfxCreated) {
+        throw new Error('V5 Manifest Error: zoneLifecycleAccounting disagrees with dtfxReducerSummary.');
+    }
+}
+
+function assertV5ExportAccountingContract(
+    ea: ExportAccounting,
+    fileNames: ReturnType<typeof getV5FileNames>,
+    candidateAcct: V5CandidateOutcomeAccounting,
+    totalLifecycleRecords: number
+): void {
+    const raw = assertNonNegativeSafeInt(ea.rawSourceCandleCount, 'exportAccounting.rawSourceCandleCount');
+    const acc = assertNonNegativeSafeInt(ea.acceptedSourceObservationCount, 'exportAccounting.acceptedSourceObservationCount');
+    const rej = assertNonNegativeSafeInt(ea.rejectedSourceObservationCount, 'exportAccounting.rejectedSourceObservationCount');
+    if (raw !== safeAdd(acc, rej, 'acceptedSourceObservationCount+rejectedSourceObservationCount')) {
+        throw new Error(`V5 Manifest Error: rawSourceCandleCount (${raw}) !== accepted (${acc}) + rejected (${rej}).`);
+    }
+
+    const tACont = assertNonNegativeSafeInt(ea.tierAContinuousObservationCount, 'exportAccounting.tierAContinuousObservationCount');
+    const tARep = assertNonNegativeSafeInt(ea.tierAEventRepresentationRowCount, 'exportAccounting.tierAEventRepresentationRowCount');
+    const tB = assertNonNegativeSafeInt(ea.tierBConfirmedTeacherEventCount, 'exportAccounting.tierBConfirmedTeacherEventCount');
+    const tC = assertNonNegativeSafeInt(ea.tierCOutcomeRowCount, 'exportAccounting.tierCOutcomeRowCount');
+
+    const expectedFiles = [
+        fileNames.continuousFileName,
+        fileNames.lifecycleFileName,
+        fileNames.representationFileName,
+        fileNames.strategyEventsFileName
+    ];
+    assertExactStringMapKeys(ea.actualFileRowCounts, expectedFiles, 'actualFileRowCounts');
+    for (const f of expectedFiles) {
+        assertNonNegativeSafeInt(ea.actualFileRowCounts[f], `actualFileRowCounts.${f}`);
+    }
+
+    const counts = ea.actualFileRowCounts;
+    if (tACont !== counts[fileNames.continuousFileName] ||
+        tB !== counts[fileNames.lifecycleFileName] ||
+        tB !== totalLifecycleRecords ||
+        tARep !== counts[fileNames.representationFileName] ||
+        tC !== counts[fileNames.strategyEventsFileName] ||
+        counts[fileNames.representationFileName] !== counts[fileNames.strategyEventsFileName] ||
+        counts[fileNames.strategyEventsFileName] !== candidateAcct.eligibleCandidateRows) {
+        throw new Error('V5 Manifest Error: Tier A/B/C exportAccounting disagrees with actualFileRowCounts or candidateAccounting.');
+    }
+}
+
 export function buildV5DatasetManifest(params: {
     readonly runner: V5PipelineRunner;
     readonly config: V5PipelineConfig;
@@ -449,9 +721,37 @@ export function buildV5DatasetManifest(params: {
         auditResults
     } = params;
 
+    if (typeof config.symbol !== 'string' || config.symbol.trim().length === 0) {
+        throw new Error('V5 Manifest Builder Error: symbol must be a non-empty string.');
+    }
+    if (typeof config.interval !== 'string' || config.interval.trim().length === 0) {
+        throw new Error('V5 Manifest Builder Error: timeframe must be a non-empty string.');
+    }
+    if (!Number.isSafeInteger(config.intervalMs) || config.intervalMs <= 0) {
+        throw new Error('V5 Manifest Builder Error: intervalMs must be a positive safe integer.');
+    }
+    if (typeof config.requireContiguous !== 'boolean') {
+        throw new Error('V5 Manifest Builder Error: requireContiguous must be a boolean.');
+    }
+    if (config.mtfConfig !== null && (typeof config.mtfConfig !== 'object' || Array.isArray(config.mtfConfig))) {
+        throw new Error('V5 Manifest Builder Error: mtfConfig must be null or an object.');
+    }
+    assertNonNegativeSafeInt(params.continuousRowCount, 'continuousRowCount');
+
     if (!auditResults || !auditResults.passed || !auditResults.chronologyValid ||
         !auditResults.identityUnique || !auditResults.inputOutcomeSeparationValid) {
         throw new Error(`V5 Manifest Error: audit failed (${auditResults?.remarks?.join('; ') || 'unknown'}).`);
+    }
+
+    assertV5CandidateAccountingEquations(candidateAccounting);
+    assertV5DtfxReducerSummary(dtfxReducerSummary);
+
+    if (params.representationRowCount !== candidateAccounting.eligibleCandidateRows ||
+        params.strategyEventRowCount !== candidateAccounting.eligibleCandidateRows) {
+        throw new Error(
+            `V5 Manifest Error: eligibleCandidateRows (${candidateAccounting.eligibleCandidateRows}) !== ` +
+            `rep/strategy row counts (${params.representationRowCount}/${params.strategyEventRowCount}).`
+        );
     }
 
     const shaEntries = [
@@ -467,75 +767,90 @@ export function buildV5DatasetManifest(params: {
     }
 
     const stats = runner.getStats();
+    if (params.continuousRowCount !== stats.acceptedObservationCount) {
+        throw new Error(
+            `V5 Manifest Error: continuousRowCount (${params.continuousRowCount}) !== stats.acceptedObservationCount (${stats.acceptedObservationCount}).`
+        );
+    }
     const uptime = evaluateDatasetUptime(
         stats,
         config.integrityPolicy,
         config.intervalMs,
         config.sourceTimestampBounds ?? { startTimestamp, endTimestamp }
     );
+    if (config.requireContiguous && (!uptime.isUptimeValid || stats.missingIntervalCount > 0)) {
+        throw new Error('V5 Manifest Error: contiguous export rejected stream with missing intervals.');
+    }
+
     const fileNames = getV5FileNames(config.symbol, config.interval);
     const zoneLifecycleAccounting = summarizeV5ZoneLifecycleAccounting(lifecycleRecords);
+    assertV5LifecycleVsReducerConsistency(zoneLifecycleAccounting, dtfxReducerSummary, candidateAccounting);
 
-    const exportAccounting: ExportAccounting = {
+    const exportAccounting: ExportAccounting = Object.freeze({
         rawSourceCandleCount: totalRawCandles,
         acceptedSourceObservationCount: stats.acceptedObservationCount,
         rejectedSourceObservationCount: stats.rejectedObservationCount,
         tierAContinuousObservationCount: stats.acceptedObservationCount,
         tierAEventRepresentationRowCount: params.representationRowCount,
-        tierBConfirmedTeacherEventCount: candidateAccounting.totalCandidateEvents,
+        tierBConfirmedTeacherEventCount: lifecycleRecords.length,
         tierCOutcomeRowCount: params.strategyEventRowCount,
-        actualFileRowCounts: {
+        actualFileRowCounts: Object.freeze({
             [fileNames.continuousFileName]: params.continuousRowCount,
             [fileNames.representationFileName]: params.representationRowCount,
             [fileNames.strategyEventsFileName]: params.strategyEventRowCount,
             [fileNames.lifecycleFileName]: lifecycleRecords.length
-        }
-    };
+        })
+    });
+    assertV5ExportAccountingContract(exportAccounting, fileNames, candidateAccounting, lifecycleRecords.length);
+
+    const frozenBuildConfig = Object.freeze({
+        symbol: config.symbol,
+        baseTimeframe: config.interval,
+        datasetVersion: V5_DATASET_VERSION,
+        representationSchemaVersion: V5_REPRESENTATION_SCHEMA_VERSION,
+        modelInputSchemaVersion: V5_MODEL_INPUT_SCHEMA_VERSION,
+        sourceIntervalMs: config.intervalMs,
+        featureConfigVersion: getV5FeatureConfigVersion(config),
+        teacherVersion: V5_TEACHER_VERSION,
+        outcomeConfigVersion: V5_OUTCOME_CONFIG_VERSION,
+        dateRange: Object.freeze({ startTimestamp, endTimestamp }),
+        integrityPolicy: Object.freeze({ ...config.integrityPolicy }),
+        exportConfig: Object.freeze({
+            exportTierA: true,
+            exportTierB: true,
+            exportTierC: true,
+            separateFiles: true
+        })
+    });
+
+    const frozenAuditResults: IntegrityAuditResults = Object.freeze({
+        passed: auditResults.passed,
+        chronologyValid: auditResults.chronologyValid,
+        identityUnique: auditResults.identityUnique,
+        inputOutcomeSeparationValid: auditResults.inputOutcomeSeparationValid,
+        remarks: Object.freeze([
+            `V5 Pipeline (PHL Entry Zones + DTFX D/S Context, 3m/5m MTF, PHL-boundary censoring): ` +
+                `${candidateAccounting.totalCandidateEvents} candidates, ${candidateAccounting.eligibleCandidateRows} eligible ` +
+                `(all=${candidateAccounting.candidatesCompletedAllHorizons}, partial=${candidateAccounting.candidatesPartiallyCensored}, full=${candidateAccounting.candidatesFullyCensored}), ` +
+                `excluded(missingOpen=${candidateAccounting.excludedMissingNextOpen}, unwarmedAtr=${candidateAccounting.excludedUnwarmedAtr}).`,
+            `DTFX Reducer: created=${dtfxReducerSummary.totalZonesCreated}, broken=${dtfxReducerSummary.zonesCompletedBrokenBeforeBoundary}, ` +
+                `legEnded=${dtfxReducerSummary.zonesCensoredByLegEnded}, gapReset=${dtfxReducerSummary.zonesCensoredByGapReset}, ` +
+                `evicted=${dtfxReducerSummary.zonesCensoredByEviction}, eos=${dtfxReducerSummary.zonesCensoredByEndOfStream}.`,
+            `SHA-256 ${fileNames.continuousFileName}: ${params.fileChecksums.continuousSha256}`,
+            `SHA-256 ${fileNames.representationFileName}: ${params.fileChecksums.representationSha256}`,
+            `SHA-256 ${fileNames.strategyEventsFileName}: ${params.fileChecksums.strategyEventsSha256}`,
+            `SHA-256 ${fileNames.lifecycleFileName}: ${params.fileChecksums.lifecycleSha256}`,
+            ...auditResults.remarks
+        ])
+    });
 
     const manifest = createDatasetManifest(
         `DS_${config.symbol}_${config.interval}_V${V5_DATASET_VERSION}`,
         'BINANCE_SPOT',
-        {
-            symbol: config.symbol,
-            baseTimeframe: config.interval,
-            datasetVersion: V5_DATASET_VERSION,
-            representationSchemaVersion: V5_REPRESENTATION_SCHEMA_VERSION,
-            modelInputSchemaVersion: V5_MODEL_INPUT_SCHEMA_VERSION,
-            sourceIntervalMs: config.intervalMs,
-            featureConfigVersion: getV5FeatureConfigVersion(config),
-            teacherVersion: V5_TEACHER_VERSION,
-            outcomeConfigVersion: V5_OUTCOME_CONFIG_VERSION,
-            dateRange: { startTimestamp, endTimestamp },
-            integrityPolicy: config.integrityPolicy,
-            exportConfig: {
-                exportTierA: true,
-                exportTierB: true,
-                exportTierC: true,
-                separateFiles: true
-            }
-        },
+        frozenBuildConfig,
         stats,
         uptime,
-        {
-            passed: auditResults.passed,
-            chronologyValid: auditResults.chronologyValid,
-            identityUnique: auditResults.identityUnique,
-            inputOutcomeSeparationValid: auditResults.inputOutcomeSeparationValid,
-            remarks: [
-                `V5 Pipeline (PHL Entry Zones + DTFX D/S Context, 3m/5m MTF, PHL-boundary censoring): ` +
-                    `${candidateAccounting.totalCandidateEvents} candidates, ${candidateAccounting.eligibleCandidateRows} eligible ` +
-                    `(all=${candidateAccounting.candidatesCompletedAllHorizons}, partial=${candidateAccounting.candidatesPartiallyCensored}, full=${candidateAccounting.candidatesFullyCensored}), ` +
-                    `excluded(missingOpen=${candidateAccounting.excludedMissingNextOpen}, unwarmedAtr=${candidateAccounting.excludedUnwarmedAtr}).`,
-                `DTFX Reducer: created=${dtfxReducerSummary.totalZonesCreated}, broken=${dtfxReducerSummary.zonesCompletedBrokenBeforeBoundary}, ` +
-                    `legEnded=${dtfxReducerSummary.zonesCensoredByLegEnded}, gapReset=${dtfxReducerSummary.zonesCensoredByGapReset}, ` +
-                    `evicted=${dtfxReducerSummary.zonesCensoredByEviction}, eos=${dtfxReducerSummary.zonesCensoredByEndOfStream}.`,
-                `SHA-256 ${fileNames.continuousFileName}: ${params.fileChecksums.continuousSha256}`,
-                `SHA-256 ${fileNames.representationFileName}: ${params.fileChecksums.representationSha256}`,
-                `SHA-256 ${fileNames.strategyEventsFileName}: ${params.fileChecksums.strategyEventsSha256}`,
-                `SHA-256 ${fileNames.lifecycleFileName}: ${params.fileChecksums.lifecycleSha256}`,
-                ...auditResults.remarks
-            ]
-        },
+        frozenAuditResults,
         exportAccounting
     );
 
@@ -543,21 +858,28 @@ export function buildV5DatasetManifest(params: {
         ? manifest
         : { ...manifest, buildTimestamp: params.buildTimestamp };
 
-    const finalizedManifest: DatasetManifest = Object.freeze({
+    const finalizedManifest: DatasetManifest = deepFreeze({
         ...withTs,
-        teacherTimeframes: Object.freeze({
-            phl: Object.freeze([...config.phlTimeframes]),
-            dtfxStrictCbc: Object.freeze([...config.dtfxTimeframes])
-        }),
-        fileChecksums: Object.freeze({
+        teacherTimeframes: {
+            phl: [...config.phlTimeframes],
+            dtfxStrictCbc: [...config.dtfxTimeframes]
+        },
+        fileChecksums: {
             [fileNames.continuousFileName]: params.fileChecksums.continuousSha256,
             [fileNames.representationFileName]: params.fileChecksums.representationSha256,
             [fileNames.strategyEventsFileName]: params.fileChecksums.strategyEventsSha256,
             [fileNames.lifecycleFileName]: params.fileChecksums.lifecycleSha256
-        }),
-        zoneLifecycleAccounting,
-        v5OutcomeAndCensoringAccounting: Object.freeze({
-            candidateAccounting: Object.freeze({
+        },
+        zoneLifecycleAccounting: {
+            ...zoneLifecycleAccounting,
+            dtfxLegEndedByTimeframe: { ...zoneLifecycleAccounting.dtfxLegEndedByTimeframe }
+        },
+        v5PipelineSettings: {
+            requireContiguous: config.requireContiguous,
+            include3m5mMtf: config.mtfConfig !== null
+        },
+        v5OutcomeAndCensoringAccounting: {
+            candidateAccounting: {
                 totalCandidateEvents: candidateAccounting.totalCandidateEvents,
                 excludedMissingNextOpen: candidateAccounting.excludedMissingNextOpen,
                 excludedUnwarmedAtr: candidateAccounting.excludedUnwarmedAtr,
@@ -566,9 +888,9 @@ export function buildV5DatasetManifest(params: {
                 candidatesPartiallyCensored: candidateAccounting.candidatesPartiallyCensored,
                 candidatesFullyCensored: candidateAccounting.candidatesFullyCensored,
                 crossLegOutcomeCount: candidateAccounting.crossLegOutcomeCount,
-                countsByTimeframe: Object.freeze({ ...candidateAccounting.countsByTimeframe })
-            }),
-            dtfxReducerSummary: Object.freeze({
+                countsByTimeframe: { ...candidateAccounting.countsByTimeframe }
+            },
+            dtfxReducerSummary: {
                 totalZonesCreated: dtfxReducerSummary.totalZonesCreated,
                 zonesCompletedBrokenBeforeBoundary: dtfxReducerSummary.zonesCompletedBrokenBeforeBoundary,
                 zonesCensoredByLegEnded: dtfxReducerSummary.zonesCensoredByLegEnded,
@@ -577,11 +899,11 @@ export function buildV5DatasetManifest(params: {
                 zonesCensoredByEndOfStream: dtfxReducerSummary.zonesCensoredByEndOfStream,
                 zonesWithRetestInteractionCount: dtfxReducerSummary.zonesWithRetestInteractionCount,
                 crossLegLifecycleOrOutcomeCount: dtfxReducerSummary.crossLegLifecycleOrOutcomeCount
-            })
-        })
+            }
+        }
     });
 
-    validateV5DatasetManifest(finalizedManifest);
+    validateV5DatasetManifest(finalizedManifest, lifecycleRecords);
     return finalizedManifest;
 }
 
@@ -619,16 +941,15 @@ function assertNonNegSafeIntMap(
 ): Record<string, number> {
     const out: Record<string, number> = {};
     for (const k of keys) {
-        const v = vals[k];
-        if (typeof v !== 'number' || !Number.isSafeInteger(v) || v < 0) {
-            throw new Error(`V5 Manifest Error: ${label}.${k} must be a nonnegative safe integer.`);
-        }
-        out[k] = v;
+        out[k] = assertNonNegativeSafeInt(vals[k], `${label}.${k}`);
     }
     return out;
 }
 
-export function validateV5DatasetManifest(manifest: DatasetManifest): void {
+export function validateV5DatasetManifest(
+    manifest: DatasetManifest,
+    lifecycleRecords?: readonly V5ZoneLifecycleRecord[]
+): void {
     if (!manifest || typeof manifest !== 'object') {
         throw new Error('V5 Manifest Error: manifest must be an object.');
     }
@@ -647,14 +968,24 @@ export function validateV5DatasetManifest(manifest: DatasetManifest): void {
     if (manifest.experimentalTeachers !== undefined) {
         throw new Error('V5 Manifest Error: V5 manifest must not contain legacy experimentalTeachers.');
     }
-    const validTfs = new Set(['1m', '3m', '5m']);
-    if (!manifest.teacherTimeframes ||
-        !Array.isArray(manifest.teacherTimeframes.phl) || manifest.teacherTimeframes.phl.length === 0 ||
-        manifest.teacherTimeframes.phl.some(tf => !validTfs.has(tf)) ||
-        !Array.isArray(manifest.teacherTimeframes.dtfxStrictCbc) || manifest.teacherTimeframes.dtfxStrictCbc.length === 0 ||
-        manifest.teacherTimeframes.dtfxStrictCbc.some(tf => !validTfs.has(tf))) {
-        throw new Error('V5 Manifest Error: invalid teacherTimeframes.');
+
+    const pipelineSettingsRaw = assertStrictPlainObjectDescriptorValues(
+        manifest.v5PipelineSettings,
+        'v5PipelineSettings',
+        ['requireContiguous', 'include3m5mMtf']
+    );
+    if (typeof pipelineSettingsRaw['requireContiguous'] !== 'boolean' ||
+        typeof pipelineSettingsRaw['include3m5mMtf'] !== 'boolean') {
+        throw new Error('V5 Manifest Validation Error: v5PipelineSettings fields must be booleans.');
     }
+
+    const tfRosterRaw = assertStrictPlainObjectDescriptorValues(
+        manifest.teacherTimeframes,
+        'teacherTimeframes',
+        ['phl', 'dtfxStrictCbc']
+    );
+    assertExactTimeframeArray(tfRosterRaw['phl'], 'teacherTimeframes.phl');
+    assertExactTimeframeArray(tfRosterRaw['dtfxStrictCbc'], 'teacherTimeframes.dtfxStrictCbc');
 
     const fileNames = getV5FileNames(manifest.symbol, manifest.timeframe);
     const expectedFileKeys = [
@@ -696,14 +1027,16 @@ export function validateV5DatasetManifest(manifest: DatasetManifest): void {
         ['1m', '3m', '5m']
     );
     const legByTf = assertNonNegSafeIntMap(legByTfRaw, ['1m', '3m', '5m'], 'zoneLifecycleAccounting.dtfxLegEndedByTimeframe');
-    if (legByTf['1m'] + legByTf['3m'] + legByTf['5m'] !== zlaInts['dtfxLegEndedCount']) {
+    if (safeAdd(safeAdd(legByTf['1m'], legByTf['3m'], 'legByTf.1m+3m'), legByTf['5m'], 'legByTf.sum') !== zlaInts['dtfxLegEndedCount']) {
         throw new Error('V5 Manifest Error: dtfxLegEndedByTimeframe sum !== dtfxLegEndedCount.');
     }
-    const totalLifecycleRows =
-        zlaInts['dtfxCreatedCount'] + zlaInts['dtfxRetestedCount'] + zlaInts['dtfxBrokenCount'] +
-        zlaInts['dtfxEvictedCount'] + zlaInts['dtfxGapResetCount'] + zlaInts['dtfxLegEndedCount'] +
-        zlaInts['phlCreatedCount'] + zlaInts['phlRetestedCount'] + zlaInts['phlBrokenCount'] +
-        zlaInts['phlEvictedCount'] + zlaInts['phlSupersededCount'] + zlaInts['phlGapResetCount'];
+    let totalLifecycleRows = 0;
+    for (const zk of [
+        'dtfxCreatedCount', 'dtfxRetestedCount', 'dtfxBrokenCount', 'dtfxEvictedCount', 'dtfxGapResetCount', 'dtfxLegEndedCount',
+        'phlCreatedCount', 'phlRetestedCount', 'phlBrokenCount', 'phlEvictedCount', 'phlSupersededCount', 'phlGapResetCount'
+    ]) {
+        totalLifecycleRows = safeAdd(totalLifecycleRows, zlaInts[zk], `totalLifecycleRows.${zk}`);
+    }
 
     const v5Root = assertStrictPlainObjectDescriptorValues(
         manifest.v5OutcomeAndCensoringAccounting,
@@ -742,18 +1075,22 @@ export function validateV5DatasetManifest(manifest: DatasetManifest): void {
     );
     const tfCounts = assertNonNegSafeIntMap(tfCountsRaw, ['1m', '3m', '5m'], 'candidateAccounting.countsByTimeframe');
 
-    if (candInts['crossLegOutcomeCount'] !== 0) {
-        throw new Error(`V5 Manifest Error: crossLegOutcomeCount must be 0, got ${candInts['crossLegOutcomeCount']}.`);
-    }
-    if (candInts['totalCandidateEvents'] !== candInts['eligibleCandidateRows'] + candInts['excludedMissingNextOpen'] + candInts['excludedUnwarmedAtr']) {
-        throw new Error('V5 Manifest Error: totalCandidateEvents !== eligibleCandidateRows + excluded.');
-    }
-    if (candInts['eligibleCandidateRows'] !== candInts['candidatesCompletedAllHorizons'] + candInts['candidatesPartiallyCensored'] + candInts['candidatesFullyCensored']) {
-        throw new Error('V5 Manifest Error: eligibleCandidateRows !== completedAll + partiallyCensored + fullyCensored.');
-    }
-    if (candInts['eligibleCandidateRows'] !== tfCounts['1m'] + tfCounts['3m'] + tfCounts['5m']) {
-        throw new Error('V5 Manifest Error: eligibleCandidateRows !== sum(countsByTimeframe).');
-    }
+    const normalizedCandidateAcct: V5CandidateOutcomeAccounting = {
+        totalCandidateEvents: candInts['totalCandidateEvents'],
+        excludedMissingNextOpen: candInts['excludedMissingNextOpen'],
+        excludedUnwarmedAtr: candInts['excludedUnwarmedAtr'],
+        eligibleCandidateRows: candInts['eligibleCandidateRows'],
+        candidatesCompletedAllHorizons: candInts['candidatesCompletedAllHorizons'],
+        candidatesPartiallyCensored: candInts['candidatesPartiallyCensored'],
+        candidatesFullyCensored: candInts['candidatesFullyCensored'],
+        crossLegOutcomeCount: candInts['crossLegOutcomeCount'],
+        countsByTimeframe: {
+            '1m': tfCounts['1m'],
+            '3m': tfCounts['3m'],
+            '5m': tfCounts['5m']
+        }
+    };
+    assertV5CandidateAccountingEquations(normalizedCandidateAcct);
 
     const redKeys = [
         'totalZonesCreated',
@@ -771,28 +1108,38 @@ export function validateV5DatasetManifest(manifest: DatasetManifest): void {
         redKeys
     );
     const redInts = assertNonNegSafeIntMap(redRaw, redKeys, 'dtfxReducerSummary');
-    if (redInts['crossLegLifecycleOrOutcomeCount'] !== 0) {
-        throw new Error(`V5 Manifest Error: crossLegLifecycleOrOutcomeCount must be 0, got ${redInts['crossLegLifecycleOrOutcomeCount']}.`);
-    }
-    const redSum =
-        redInts['zonesCompletedBrokenBeforeBoundary'] +
-        redInts['zonesCensoredByLegEnded'] +
-        redInts['zonesCensoredByGapReset'] +
-        redInts['zonesCensoredByEviction'] +
-        redInts['zonesCensoredByEndOfStream'];
-    if (redInts['totalZonesCreated'] !== redSum) {
-        throw new Error(`V5 Manifest Error: dtfxReducerSummary totalZonesCreated (${redInts['totalZonesCreated']}) !== sum (${redSum}).`);
-    }
-    if (redInts['zonesWithRetestInteractionCount'] > redInts['totalZonesCreated']) {
-        throw new Error('V5 Manifest Error: zonesWithRetestInteractionCount > totalZonesCreated.');
-    }
-    if (redInts['totalZonesCreated'] !== zlaInts['dtfxCreatedCount'] ||
-        redInts['zonesCompletedBrokenBeforeBoundary'] !== zlaInts['dtfxBrokenCount'] ||
-        redInts['zonesCensoredByLegEnded'] !== zlaInts['dtfxLegEndedCount'] ||
-        redInts['zonesCensoredByGapReset'] !== zlaInts['dtfxGapResetCount'] ||
-        redInts['zonesCensoredByEviction'] !== zlaInts['dtfxEvictedCount']) {
-        throw new Error('V5 Manifest Error: dtfxReducerSummary disagrees with zoneLifecycleAccounting.');
-    }
+    const normalizedReducerSummary: V5DtfxReducerSummary = {
+        totalZonesCreated: redInts['totalZonesCreated'],
+        zonesCompletedBrokenBeforeBoundary: redInts['zonesCompletedBrokenBeforeBoundary'],
+        zonesCensoredByLegEnded: redInts['zonesCensoredByLegEnded'],
+        zonesCensoredByGapReset: redInts['zonesCensoredByGapReset'],
+        zonesCensoredByEviction: redInts['zonesCensoredByEviction'],
+        zonesCensoredByEndOfStream: redInts['zonesCensoredByEndOfStream'],
+        zonesWithRetestInteractionCount: redInts['zonesWithRetestInteractionCount'],
+        crossLegLifecycleOrOutcomeCount: redInts['crossLegLifecycleOrOutcomeCount']
+    };
+    assertV5DtfxReducerSummary(normalizedReducerSummary);
+
+    const normalizedZla: V5ZoneLifecycleAccountingSummary = {
+        dtfxCreatedCount: zlaInts['dtfxCreatedCount'],
+        dtfxRetestedCount: zlaInts['dtfxRetestedCount'],
+        dtfxBrokenCount: zlaInts['dtfxBrokenCount'],
+        dtfxEvictedCount: zlaInts['dtfxEvictedCount'],
+        dtfxGapResetCount: zlaInts['dtfxGapResetCount'],
+        dtfxLegEndedCount: zlaInts['dtfxLegEndedCount'],
+        dtfxLegEndedByTimeframe: {
+            '1m': legByTf['1m'],
+            '3m': legByTf['3m'],
+            '5m': legByTf['5m']
+        },
+        phlCreatedCount: zlaInts['phlCreatedCount'],
+        phlRetestedCount: zlaInts['phlRetestedCount'],
+        phlBrokenCount: zlaInts['phlBrokenCount'],
+        phlEvictedCount: zlaInts['phlEvictedCount'],
+        phlSupersededCount: zlaInts['phlSupersededCount'],
+        phlGapResetCount: zlaInts['phlGapResetCount']
+    };
+    assertV5LifecycleVsReducerConsistency(normalizedZla, normalizedReducerSummary, normalizedCandidateAcct);
 
     const eaCounterKeys = [
         'rawSourceCandleCount',
@@ -809,25 +1156,25 @@ export function validateV5DatasetManifest(manifest: DatasetManifest): void {
         [...eaCounterKeys, 'actualFileRowCounts']
     );
     const eaInts = assertNonNegSafeIntMap(eaVals, eaCounterKeys, 'exportAccounting');
-    if (eaInts['rawSourceCandleCount'] !== eaInts['acceptedSourceObservationCount'] + eaInts['rejectedSourceObservationCount']) {
-        throw new Error('V5 Manifest Error: rawSourceCandleCount !== accepted + rejected.');
-    }
     const countValsRaw = assertStrictPlainObjectDescriptorValues(
         eaVals['actualFileRowCounts'],
         'actualFileRowCounts',
         expectedFileKeys
     );
-    const countVals = assertNonNegSafeIntMap(countValsRaw, expectedFileKeys, 'actualFileRowCounts');
+    assertNonNegSafeIntMap(countValsRaw, expectedFileKeys, 'actualFileRowCounts');
 
+    assertV5ExportAccountingContract(
+        manifest.exportAccounting,
+        fileNames,
+        normalizedCandidateAcct,
+        totalLifecycleRows
+    );
     if (eaInts['acceptedSourceObservationCount'] !== manifest.acceptedObservationCount ||
-        eaInts['tierAContinuousObservationCount'] !== manifest.acceptedObservationCount ||
-        countVals[fileNames.continuousFileName] !== manifest.acceptedObservationCount ||
-        eaInts['tierBConfirmedTeacherEventCount'] !== candInts['totalCandidateEvents'] ||
-        eaInts['tierCOutcomeRowCount'] !== candInts['eligibleCandidateRows'] ||
-        eaInts['tierAEventRepresentationRowCount'] !== candInts['eligibleCandidateRows'] ||
-        countVals[fileNames.representationFileName] !== candInts['eligibleCandidateRows'] ||
-        countVals[fileNames.strategyEventsFileName] !== candInts['eligibleCandidateRows'] ||
-        countVals[fileNames.lifecycleFileName] !== totalLifecycleRows) {
-        throw new Error('V5 Manifest Error: exportAccounting disagrees with accepted/candidate/eligible/lifecycle populations.');
+        eaInts['tierAContinuousObservationCount'] !== manifest.acceptedObservationCount) {
+        throw new Error('V5 Manifest Error: exportAccounting accepted/Tier A count disagrees with manifest.acceptedObservationCount.');
+    }
+
+    if (lifecycleRecords) {
+        assertV5ZoneLifecycleManifestReconciliation(lifecycleRecords, normalizedZla);
     }
 }
