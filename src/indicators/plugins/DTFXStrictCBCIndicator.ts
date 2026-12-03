@@ -8,6 +8,15 @@ import {
     createInitialV5DTFXStrictCBCState,
     stepDTFXStrictCBCV5
 } from '../mlr1/teachers/DTFXStrictCBCTeacher';
+import {
+    createDefaultPHLV4Config,
+    createInitialV5PHLState,
+    stepPHLV5,
+    type V5PHLLegContext,
+    type V5PHLState
+} from '../mlr1/teachers/ProtectedHighsLowsTeacher';
+import { updateWilderATR } from '../mlr1/volatility/ATR';
+import type { ATRPeriodState } from '../mlr1/ML1FeatureTypes';
 import type { V5ZoneTimeframe } from '../mlr1/pipeline/V5OutcomeContracts';
 import {
     type StrictCBCCandle,
@@ -40,6 +49,9 @@ export interface DTFXStrictCBCZone {
     isBroken?: boolean;
     brokenBar?: number;
     retestBars?: number[];
+    phlLegId?: string | null;
+    isLegEnded?: boolean;
+    legEndedBar?: number;
 }
 
 interface PivotBound {
@@ -89,6 +101,10 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
     private v5ClosedActiveIds = new Map<string, DTFXStrictCBCZone>();
     private v5ClosedZones: DTFXStrictCBCZone[] = [];
     private v5ClosedBarMap = new Map<number, number>();
+    private v5ClosedPhlState: V5PHLState = createInitialV5PHLState();
+    private v5ClosedPhlAtrState: ATRPeriodState | undefined;
+    private v5ClosedPhlPrevClose: number | null = null;
+    private v5ClosedLegHistory: string[] = [];
 
     // Per-bar telemetry buffers for crosshair inspection
     public pivotTypes: Int8Array = new Int8Array(20000);  // 1 = High, -1 = Low, 0 = None
@@ -130,6 +146,9 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
             { id: 'v5ExtendUntilBroken', name: 'V5: Extend Active Zones Until Broken', type: 'boolean', value: true },
             { id: 'v5ShowBreakMarkers', name: 'V5: Show Zone Break Markers', type: 'boolean', value: true },
             { id: 'v5ShowRetestDots', name: 'V5: Show Zone Retest Dots', type: 'boolean', value: false },
+            { id: 'v5PhlBoundingTf', name: 'V5: PHL Leg Bounding', type: 'select', options: ['Matched', '1m', '3m', '5m', 'Off'], value: 'Matched' },
+            { id: 'v5PhlLegHistoryMode', name: 'V5: PHL Leg Display', type: 'select', options: ['All Legs', 'Current + Prev Leg', 'Current Leg Only'], value: 'All Legs' },
+            { id: 'v5PhlPivotStrength', name: 'V5: PHL Leg Pivot Strength', type: 'number', value: 8, min: 1, max: 50, step: 1 },
             { id: 'bullZoneColor', name: 'Bullish Zone Color', type: 'color', value: '#089981' },
             { id: 'bearZoneColor', name: 'Bearish Zone Color', type: 'color', value: '#F23645' },
             { id: 'zoneAlpha', name: 'Zone Fill Opacity', type: 'number', value: 0.2, min: 0.05, max: 1.0, step: 0.05 },
@@ -198,9 +217,14 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         this.v5CacheKey = '';
         this.v5ClosedCount = 0;
         this.v5ClosedLastClose = -1;
+        this.v5ClosedState = createInitialV5DTFXStrictCBCState();
+        this.v5ClosedPhlState = createInitialV5PHLState();
+        this.v5ClosedPhlAtrState = undefined;
+        this.v5ClosedPhlPrevClose = null;
         this.v5ClosedZones = [];
         this.v5ClosedActiveIds.clear();
         this.v5ClosedBarMap.clear();
+        this.v5ClosedLegHistory = [];
         this.gpuZoneKey = '';
         const tf = this.getParam<string>('timeframe', 'Current');
         this.name = tf === 'Current' ? 'DTFX Algo Zones (StrictCBC)' : `DTFX Algo Zones (StrictCBC) [${tf}]`;
@@ -229,9 +253,14 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         this.v5CacheKey = '';
         this.v5ClosedCount = 0;
         this.v5ClosedLastClose = -1;
+        this.v5ClosedState = createInitialV5DTFXStrictCBCState();
+        this.v5ClosedPhlState = createInitialV5PHLState();
+        this.v5ClosedPhlAtrState = undefined;
+        this.v5ClosedPhlPrevClose = null;
         this.v5ClosedZones = [];
         this.v5ClosedActiveIds.clear();
         this.v5ClosedBarMap.clear();
+        this.v5ClosedLegHistory = [];
         this.gpuZoneKey = '';
         this.pivotTypes.fill(0);
         this.pivotPrices.fill(0);
@@ -309,12 +338,33 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         const len = ds.length;
         if (len === 0) return [];
 
+        const boundingSetting = this.getParam<string>('v5PhlBoundingTf', 'Matched');
+        const legHistoryMode = this.getParam<string>('v5PhlLegHistoryMode', 'All Legs');
+        const phlPivotStrength = Math.max(1, Math.floor(this.getParam<number>('v5PhlPivotStrength', 8)));
+
         if (chartTfMs === 60_000 && (tfMs === 60_000 || tfMs === 180_000 || tfMs === 300_000)) {
             const zoneTf: V5ZoneTimeframe = tfMs === 60_000 ? '1m' : tfMs === 180_000 ? '3m' : '5m';
+            const phlTf: V5ZoneTimeframe | null = boundingSetting === 'Off'
+                ? null
+                : boundingSetting === 'Matched'
+                    ? zoneTf
+                    : (boundingSetting === '1m' || boundingSetting === '3m' || boundingSetting === '5m')
+                        ? boundingSetting
+                        : zoneTf;
+
             const cfg = createDefaultV5DTFXStrictCBCMultiConfigs('CHART', '1m', 60_000, [zoneTf])[0];
+            const phlCfg = phlTf !== null
+                ? createDefaultPHLV4Config('CHART', '1m', 60_000, phlTf, {
+                    pivotStrength: phlPivotStrength,
+                    useValidPullbacks: true,
+                    extraValidPullbacks: false
+                })
+                : null;
+
             const fibSig = fibConfigs.map(f => `${f.enabled ? 1 : 0}:${f.level}:${f.style}:${f.bullColor}:${f.bearColor}`).join('|');
-            const cacheKey = `${tfMs}:${zoneFilter}:${fibSig}:${ds.data[0]}`;
+            const cacheKey = `${tfMs}:${zoneFilter}:${phlTf ?? 'OFF'}:${phlPivotStrength}:${fibSig}:${ds.data[0]}`;
             const closedTarget = len - 1;
+            const closedLastTs = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6] : -1;
             const closedLastClose = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6 + 4] : -1;
 
             const cloneZone = (z: DTFXStrictCBCZone): DTFXStrictCBCZone => ({
@@ -326,12 +376,16 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 i: number,
                 st: {
                     v5State: ReturnType<typeof createInitialV5DTFXStrictCBCState>;
+                    phlState: V5PHLState;
+                    phlAtrState: ATRPeriodState | undefined;
+                    phlPrevClose: number | null;
                     v5Idx: number;
                     prevTime: number;
                     nextId: number;
                     activeById: Map<string, DTFXStrictCBCZone>;
                     outZones: DTFXStrictCBCZone[];
                     v5ToChartBar: Map<number, number>;
+                    legHistory: string[];
                 }
             ) => {
                 const base = i * 6;
@@ -349,23 +403,36 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                     }
                     st.activeById.clear();
                     st.v5State = createInitialV5DTFXStrictCBCState();
+                    st.phlState = createInitialV5PHLState();
+                    st.phlAtrState = undefined;
+                    st.phlPrevClose = null;
                     st.v5Idx = 0;
                     st.v5ToChartBar.clear();
                     return;
                 }
 
                 const isDisc = st.prevTime !== -1 && t !== st.prevTime + 60_000;
+                const atrRes = updateWilderATR(h, l, st.phlPrevClose, 14, st.phlAtrState, isDisc || st.v5Idx === 0);
+                st.phlAtrState = atrRes.nextState;
+                st.phlPrevClose = c;
                 st.prevTime = t;
+                const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
+
+                const candle = { time: t, open: o, high: h, low: l, close: c, volume: v, isSynthetic: false as const };
                 st.v5ToChartBar.set(st.v5Idx, i);
 
-                const res = stepDTFXStrictCBCV5(
-                    { time: t, open: o, high: h, low: l, close: c, volume: v, isSynthetic: false },
-                    st.v5Idx,
-                    st.v5State,
-                    cfg,
-                    isDisc,
-                    null
-                );
+                let legCtx: V5PHLLegContext | undefined = undefined;
+                if (phlCfg !== null) {
+                    const phlStep = stepPHLV5(candle, st.v5Idx, st.phlState, phlCfg, isDisc, atrVal);
+                    st.phlState = phlStep.nextState;
+                    legCtx = phlStep.legContext;
+                    if (legCtx.currentPhlLegId !== null &&
+                        st.legHistory[st.legHistory.length - 1] !== legCtx.currentPhlLegId) {
+                        st.legHistory.push(legCtx.currentPhlLegId);
+                    }
+                }
+
+                const res = stepDTFXStrictCBCV5(candle, st.v5Idx, st.v5State, cfg, isDisc, atrVal, legCtx);
                 st.v5State = res.nextState;
                 st.v5Idx++;
 
@@ -389,7 +456,10 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                             fibs: this.computeFibs(ev.zoneTop, ev.zoneBot, dir, fibConfigs),
                             isBroken: false,
                             brokenBar: undefined,
-                            retestBars: []
+                            retestBars: [],
+                            phlLegId: ev.phlLegId,
+                            isLegEnded: false,
+                            legEndedBar: undefined
                         };
                         st.activeById.set(ev.zoneId, z);
                         st.outZones.push(z);
@@ -404,6 +474,17 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                             z.fibEndBar = i;
                             st.activeById.delete(ev.zoneId);
                         }
+                    } else if (ev.eventType === 'LEG_ENDED') {
+                        // Visual non-overlapping boundary i - 1; causal LEG_ENDED confirmation bar i
+                        const z = st.activeById.get(ev.zoneId);
+                        if (z) {
+                            z.isBroken = false;
+                            z.isLegEnded = true;
+                            z.legEndedBar = i;
+                            z.rightBar = Math.max(z.leftBar, i - 1);
+                            z.fibEndBar = z.rightBar;
+                            st.activeById.delete(ev.zoneId);
+                        }
                     } else if (ev.eventType === 'EVICTED' || ev.eventType === 'GAP_RESET') {
                         const z = st.activeById.get(ev.zoneId);
                         if (z) {
@@ -416,7 +497,6 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 }
             };
 
-            const closedLastTs = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6] : -1;
             const canReuseClosed = this.v5CacheKey === cacheKey &&
                 (this.v5ClosedCount === closedTarget || (this.v5ClosedCount === closedTarget - 1 && closedTarget > 0)) &&
                 (this.v5ClosedCount === 0 ||
@@ -430,12 +510,16 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 this.v5ClosedLastTs = -1;
                 this.v5ClosedLastClose = -1;
                 this.v5ClosedState = createInitialV5DTFXStrictCBCState();
+                this.v5ClosedPhlState = createInitialV5PHLState();
+                this.v5ClosedPhlAtrState = undefined;
+                this.v5ClosedPhlPrevClose = null;
                 this.v5ClosedIdx = 0;
                 this.v5ClosedPrevTime = -1;
                 this.v5ClosedNextId = 1;
                 this.v5ClosedActiveIds.clear();
                 this.v5ClosedZones = [];
                 this.v5ClosedBarMap.clear();
+                this.v5ClosedLegHistory = [];
             } else {
                 startClosedIdx = this.v5ClosedCount;
             }
@@ -443,17 +527,24 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
             if (startClosedIdx < closedTarget) {
                 const closedCtx = {
                     v5State: this.v5ClosedState,
+                    phlState: this.v5ClosedPhlState,
+                    phlAtrState: this.v5ClosedPhlAtrState,
+                    phlPrevClose: this.v5ClosedPhlPrevClose,
                     v5Idx: this.v5ClosedIdx,
                     prevTime: this.v5ClosedPrevTime,
                     nextId: this.v5ClosedNextId,
                     activeById: this.v5ClosedActiveIds,
                     outZones: this.v5ClosedZones,
-                    v5ToChartBar: this.v5ClosedBarMap
+                    v5ToChartBar: this.v5ClosedBarMap,
+                    legHistory: this.v5ClosedLegHistory
                 };
                 for (let i = startClosedIdx; i < closedTarget; i++) {
                     stepOneBar(i, closedCtx);
                 }
                 this.v5ClosedState = closedCtx.v5State;
+                this.v5ClosedPhlState = closedCtx.phlState;
+                this.v5ClosedPhlAtrState = closedCtx.phlAtrState;
+                this.v5ClosedPhlPrevClose = closedCtx.phlPrevClose;
                 this.v5ClosedIdx = closedCtx.v5Idx;
                 this.v5ClosedPrevTime = closedCtx.prevTime;
                 this.v5ClosedNextId = closedCtx.nextId;
@@ -462,7 +553,6 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 this.v5ClosedLastClose = closedLastClose;
             }
 
-            // Step ONLY the single live forming candle (len - 1) from a lightweight snapshot of active zones
             const liveActiveMap = new Map<string, DTFXStrictCBCZone>();
             const activeOldToClone = new Map<DTFXStrictCBCZone, DTFXStrictCBCZone>();
             for (const [zid, az] of this.v5ClosedActiveIds.entries()) {
@@ -473,12 +563,16 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
             const finalZones = this.v5ClosedZones.map(z => activeOldToClone.get(z) ?? z);
             const liveCtx = {
                 v5State: this.v5ClosedState,
+                phlState: this.v5ClosedPhlState,
+                phlAtrState: this.v5ClosedPhlAtrState,
+                phlPrevClose: this.v5ClosedPhlPrevClose,
                 v5Idx: this.v5ClosedIdx,
                 prevTime: this.v5ClosedPrevTime,
                 nextId: this.v5ClosedNextId,
                 activeById: liveActiveMap,
                 outZones: finalZones,
-                v5ToChartBar: new Map(this.v5ClosedBarMap)
+                v5ToChartBar: new Map(this.v5ClosedBarMap),
+                legHistory: [...this.v5ClosedLegHistory]
             };
             stepOneBar(len - 1, liveCtx);
 
@@ -488,12 +582,42 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 az.fibEndBar = len - 1;
             }
 
-            if (dispAll) return finalZones;
+            let filteredZones = finalZones;
+            if (phlTf !== null && legHistoryMode !== 'All Legs') {
+                const currentLeg = liveCtx.v5State.currentPhlLegId;
+                const hist = liveCtx.legHistory;
+                const allowedLegs = new Set<string>();
+                if (legHistoryMode === 'Current Leg Only') {
+                    if (currentLeg !== null) allowedLegs.add(currentLeg);
+                } else {
+                    // Current + immediately preceding PHL leg for visual chart context
+                    if (currentLeg !== null) {
+                        allowedLegs.add(currentLeg);
+                        if (hist.length >= 2) allowedLegs.add(hist[hist.length - 2]);
+                    } else if (hist.length >= 1) {
+                        allowedLegs.add(hist[hist.length - 1]);
+                    }
+                }
+                filteredZones = finalZones.filter(z => z.phlLegId !== null && z.phlLegId !== undefined && allowedLegs.has(z.phlLegId));
+            }
+
+            if (dispAll) return filteredZones;
             if (zoneDispNum <= 0) return [];
-            return finalZones.slice(-zoneDispNum);
+            return filteredZones.slice(-zoneDispNum);
         }
 
-        // Fallback for Custom HTF or non-1m chart timeframes
+        // Custom HTF or non-1m chart fallback
+        return this.applyFallbackV5Lifecycles(fallbackZones, ds, chartTfMs, dispAll, zoneDispNum);
+    }
+
+    private applyFallbackV5Lifecycles(
+        fallbackZones: DTFXStrictCBCZone[],
+        ds: DataStore,
+        chartTfMs: number,
+        dispAll: boolean,
+        zoneDispNum: number
+    ): DTFXStrictCBCZone[] {
+        const len = ds.length;
         const zonesByCreationBar = new Map<number, DTFXStrictCBCZone[]>();
         for (const z of fallbackZones) {
             z.createdBar = z.rightBar;
@@ -572,6 +696,9 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         const zoneFilter = this.getParam<string>('zoneFilter', 'Both');
         const noOverlap = this.getParam<boolean>('noOverlap', true);
         const v5ExtendUntilBroken = this.getParam<boolean>('v5ExtendUntilBroken', true);
+        const v5PhlBoundingTf = this.getParam<string>('v5PhlBoundingTf', 'Matched');
+        const v5PhlLegHistoryMode = this.getParam<string>('v5PhlLegHistoryMode', 'All Legs');
+        const v5PhlPivotStrength = Math.max(1, Math.floor(this.getParam<number>('v5PhlPivotStrength', 8)));
         const fibConfigs = this.getFibConfigs();
         const fibSig = fibConfigs
             .map((f) => `${f.enabled ? 1 : 0}:${f.level}:${f.style}:${f.bullColor}:${f.bearColor}`)
@@ -579,7 +706,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
 
         const baseLast = (len - 1) * 6;
         const dsRevision = (ds as any).revision ?? 0;
-        const stateHash = `${tfMs}:${isHTF}:${len}:${dsRevision}:${ds.data[0]}:${ds.data[baseLast]}:${ds.data[baseLast + 1]}:${ds.data[baseLast + 2]}:${ds.data[baseLast + 3]}:${ds.data[baseLast + 4]}:${zoneDispNum}:${dispAll}:${zoneFilter}:${noOverlap}:${v5ExtendUntilBroken}:${fibSig}`;
+        const stateHash = `${tfMs}:${isHTF}:${len}:${dsRevision}:${ds.data[0]}:${ds.data[baseLast]}:${ds.data[baseLast + 1]}:${ds.data[baseLast + 2]}:${ds.data[baseLast + 3]}:${ds.data[baseLast + 4]}:${zoneDispNum}:${dispAll}:${zoneFilter}:${noOverlap}:${v5ExtendUntilBroken}:${v5PhlBoundingTf}:${v5PhlLegHistoryMode}:${v5PhlPivotStrength}:${fibSig}`;
 
         if (this.lastStateHash === stateHash && this.lastCalculatedLength === len) {
             return;
@@ -1029,7 +1156,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 for (let i = 0; i < this.cachedZones.length; i++) {
                     const z = this.cachedZones[i];
                     const isBull = z.direction === 1;
-                    const isBroken = v5Extend && z.isBroken === true;
+                    const isBroken = v5Extend && (z.isBroken === true || z.isLegEnded === true);
                     const off = idx * 12;
                     this.gpuZoneData[off] = z.leftBar;
                     this.gpuZoneData[off + 1] = z.rightBar;
@@ -1059,7 +1186,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                     for (let i = 0; i < this.cachedZones.length; i++) {
                         const z = this.cachedZones[i];
                         if (z.direction !== targetDir) continue;
-                        const isBroken = v5Extend && z.isBroken === true;
+                        const isBroken = v5Extend && (z.isBroken === true || z.isLegEnded === true);
                         if (isBroken !== brokenPass) continue;
 
                         const x1 = r.getCandleCenterX(z.leftBar);
