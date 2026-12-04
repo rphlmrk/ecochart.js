@@ -60,8 +60,9 @@ import {
     getV5LifecycleFileNames,
     serializeV5ZoneLifecycleCsv
 } from '../indicators/mlr1/pipeline/V5LifecycleArtifact';
-import { createV5PipelineConfig, V5PipelineRunner } from '../indicators/mlr1/pipeline/V5PipelineEngine';
+import { createV51PipelineConfig, createV5PipelineConfig, V5PipelineRunner } from '../indicators/mlr1/pipeline/V5PipelineEngine';
 import {
+    buildV51StreamingDatasetManifest,
     buildV5ContinuousHeader,
     buildV5DatasetManifest,
     buildV5RepresentationHeader,
@@ -69,14 +70,25 @@ import {
     formatV5ContinuousRow,
     formatV5RepresentationRow,
     formatV5StrategyEventRow,
+    getV51FileNames,
     getV5Canonical1mFeatureKeys,
     getV5FileNames,
     MTFV5SerializerCache,
-    validateV5DatasetManifest
+    serializeV51DtfxZoneSummaryCsv,
+    serializeV51RepresentationCsv,
+    serializeV51StrategyEventsCsv,
+    serializeV51ZoneLifecycleCsv,
+    validateV5DatasetManifest,
+    type V51FileNames
 } from '../indicators/mlr1/pipeline/V5CsvSerializer';
-import { V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
+import { V51ArtifactAuditor, V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
 import {
+    V51IncrementalLifecycleAccumulator,
+    validateV51ManifestCompatibilityFromCsv,
+    type V51CandidateOutcomeRow,
+    type V51ZoneLifecycleRecord,
     type V5CandidateOutcomeRow,
+    type V5DtfxZoneSummaryRecord,
     type V5ZoneLifecycleRecord,
     type V5ZoneTimeframe
 } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
@@ -1029,3 +1041,176 @@ export async function buildV5ExportArtifacts(options: V5ExportOptions): Promise<
         auditResult
     };
 }
+
+// =========================================================================
+// V5.1 Batch Test Oracle (Body-fib05 Mitigation + 5 CSVs + Manifest)
+// =========================================================================
+
+export interface V51ExportArtifacts {
+    readonly manifest: DatasetManifest;
+    readonly manifestJson: string;
+    readonly continuousCsv: string;
+    readonly lifecycleCsv: string;
+    readonly dtfxZoneSummaryCsv: string;
+    readonly representationCsv: string;
+    readonly strategyEventsCsv: string;
+    readonly fileNames: V51FileNames;
+    readonly fileChecksums: Readonly<Record<string, string>>;
+    readonly auditResult: IntegrityAuditResults;
+}
+
+export async function buildV51ExportArtifacts(options: V5ExportOptions): Promise<V51ExportArtifacts> {
+    const { rawCandleBuffer, symbol, interval, intervalMs } = options;
+    if (!(rawCandleBuffer instanceof Float64Array) || rawCandleBuffer.length === 0 || rawCandleBuffer.length % 6 !== 0) {
+        throw new Error('V5.1 Export Error: malformed or empty candle buffer.');
+    }
+
+    const include3m5mMtf = options.include3m5mMtf ?? true;
+    const requireContiguous = options.requireContiguous ?? true;
+    const config = createV51PipelineConfig({
+        symbol,
+        interval,
+        intervalMs,
+        include3m5mMtf,
+        timeframes: options.timeframes,
+        requireContiguous,
+        sourceTimestampBounds: options.sourceTimestampBounds
+    });
+    const runner = new V5PipelineRunner(config);
+    const mtfCache = new MTFV5SerializerCache();
+    const featureKeys = getV5Canonical1mFeatureKeys();
+    const totalCandles = rawCandleBuffer.length / 6;
+    const rawCandles: ML1Candle[] = [];
+
+    const contLines: string[] = [buildV5ContinuousHeader(featureKeys, include3m5mMtf)];
+    const lifecycleRecords: V51ZoneLifecycleRecord[] = [];
+    const lifeAccum = new V51IncrementalLifecycleAccumulator();
+    const dtfxZoneSummaries: V5DtfxZoneSummaryRecord[] = [];
+    const candidateRows: V51CandidateOutcomeRow[] = [];
+
+    let startTimestamp = 0;
+    let endTimestamp = 0;
+
+    for (let i = 0; i < totalCandles; i++) {
+        const off = i * 6;
+        const candle: ML1Candle = {
+            time: rawCandleBuffer[off],
+            open: rawCandleBuffer[off + 1],
+            high: rawCandleBuffer[off + 2],
+            low: rawCandleBuffer[off + 3],
+            close: rawCandleBuffer[off + 4],
+            volume: rawCandleBuffer[off + 5],
+            isSynthetic: false
+        };
+        rawCandles.push(candle);
+
+        const step = runner.stepCandle(candle);
+        if (i === 0) {
+            startTimestamp = step.sourceTimestamp;
+        }
+        endTimestamp = step.sourceTimestamp;
+
+        contLines.push(formatV5ContinuousRow(step, featureKeys, mtfCache, include3m5mMtf));
+        for (const le of (step.v51LifecycleEvents ?? [])) {
+            lifeAccum.push(le);
+            lifecycleRecords.push(le);
+        }
+        if (step.terminatedZoneSummaries.length > 0) {
+            dtfxZoneSummaries.push(...step.terminatedZoneSummaries);
+        }
+        const stepRows = step.v51CompletedOutcomeRows ?? step.completedOutcomeRows;
+        if (stepRows.length > 0) {
+            candidateRows.push(...stepRows);
+        }
+    }
+
+    const fin = runner.finalize();
+    const trailingRows = fin.v51TrailingOutcomeRows ?? fin.trailingOutcomeRows;
+    if (trailingRows.length > 0) {
+        candidateRows.push(...trailingRows);
+    }
+    if (fin.trailingZoneSummaries.length > 0) {
+        dtfxZoneSummaries.push(...fin.trailingZoneSummaries);
+    }
+
+    const continuousCsv = contLines.join('\r\n');
+    const lifecycleCsv = serializeV51ZoneLifecycleCsv(lifecycleRecords);
+    const dtfxZoneSummaryCsv = serializeV51DtfxZoneSummaryCsv(dtfxZoneSummaries);
+    const representationCsv = serializeV51RepresentationCsv(candidateRows);
+    const strategyEventsCsv = serializeV51StrategyEventsCsv(candidateRows);
+    const fileNames = getV51FileNames(symbol, interval);
+
+    const [continuousSha256, lifecycleSha256, dtfxZoneSummarySha256, representationSha256, strategyEventsSha256] =
+        await Promise.all([
+            computeCsvSha256Hex(continuousCsv),
+            computeCsvSha256Hex(lifecycleCsv),
+            computeCsvSha256Hex(dtfxZoneSummaryCsv),
+            computeCsvSha256Hex(representationCsv),
+            computeCsvSha256Hex(strategyEventsCsv)
+        ]);
+
+    const fileChecksums: Record<string, string> = {
+        [fileNames.continuousFileName]: continuousSha256,
+        [fileNames.lifecycleFileName]: lifecycleSha256,
+        [fileNames.dtfxZoneSummaryFileName]: dtfxZoneSummarySha256,
+        [fileNames.representationFileName]: representationSha256,
+        [fileNames.strategyEventsFileName]: strategyEventsSha256
+    };
+
+    const dtfxReducerSummary = fin.dtfxV51Summary;
+    if (!dtfxReducerSummary) {
+        throw new Error('V5.1 Export Error: missing dtfxV51Summary from V5PipelineRunner.finalize().');
+    }
+
+    const manifest = buildV51StreamingDatasetManifest({
+        symbol,
+        timeframe: interval,
+        intervalMs,
+        include3m5mMtf,
+        requireContiguous,
+        startTimestamp,
+        endTimestamp,
+        stats: runner.getStats(),
+        integrityPolicy: config.integrityPolicy,
+        continuousRowCount: runner.getAcceptedCount(),
+        lifecycleCount: lifecycleRecords.length,
+        zoneLifecycleAccounting: lifeAccum.getSummary(),
+        dtfxZoneSummaryCount: dtfxZoneSummaries.length,
+        candidateRowCount: candidateRows.length,
+        candidateAccounting: fin.candidateAccounting,
+        dtfxReducerSummary,
+        fileChecksums,
+        sourceTimestampBounds: config.sourceTimestampBounds,
+        buildTimestamp: options.buildTimestamp
+    });
+    validateV51ManifestCompatibilityFromCsv(manifest, dtfxZoneSummaryCsv);
+    const manifestJson = JSON.stringify(manifest, null, 2);
+
+    const auditResult = await V51ArtifactAuditor.audit({
+        manifestJson,
+        continuousCsv,
+        lifecycleCsv,
+        dtfxZoneSummaryCsv,
+        representationCsv,
+        strategyEventsCsv,
+        rawCandles,
+        pipelineConfig: config
+    });
+    if (!auditResult.passed) {
+        throw new Error(`V5.1 Export Audit Failed: ${auditResult.remarks.join('; ')}`);
+    }
+
+    return {
+        manifest,
+        manifestJson,
+        continuousCsv,
+        lifecycleCsv,
+        dtfxZoneSummaryCsv,
+        representationCsv,
+        strategyEventsCsv,
+        fileNames,
+        fileChecksums,
+        auditResult
+    };
+}
+

@@ -335,6 +335,19 @@ export function createML1ZipExportRequest(
         manifest.endTimestamp !== manifest.buildConfig.dateRange.endTimestamp) {
         throw new Error('ML1 Export Request Error: Dataset manifest metadata must match build configuration.');
     }
+    if (manifest.datasetVersion === 5) {
+        const isV50Pair =
+            manifest.representationSchemaVersion === MLR1_V5_REPRESENTATION_SCHEMA_VERSION &&
+            manifest.modelInputSchemaVersion === MLR1_V5_MODEL_INPUT_SCHEMA_VERSION;
+        const isV51Pair =
+            manifest.representationSchemaVersion === MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION &&
+            manifest.modelInputSchemaVersion === MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION;
+        if (!isV50Pair && !isV51Pair) {
+            throw new Error(
+                `ML1 Export Request Error: mixed or unsupported V5 schema pair (${manifest.representationSchemaVersion} / ${manifest.modelInputSchemaVersion}).`
+            );
+        }
+    }
 
     const requestedDataTiers: readonly ML1DataTier[] =
         exportProfile === 'MODEL_INPUTS'

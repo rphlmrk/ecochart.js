@@ -41,7 +41,8 @@ import { AIExporter, createVerifiedV4DatasetArchive, DatasetAuditor } from './da
 import { resolveAiExportVersion } from './data/AIExportVersion';
 import {
     StreamingDatasetExporter,
-    exportV5BrowserToFolderOrOpfs,
+    exportV51BrowserToFolderOrOpfs,
+    exportV51ToFolderOrOpfs,
     exportV5ToFolderOrOpfs,
     runV3StreamingExportParityTest,
     runV4StreamingExportParityTest
@@ -51,6 +52,7 @@ export {
     DatasetAuditor,
     StreamingDatasetExporter,
     createVerifiedV4DatasetArchive,
+    exportV51ToFolderOrOpfs,
     exportV5ToFolderOrOpfs,
     resolveAiExportVersion,
     runV3StreamingExportParityTest,
@@ -133,6 +135,7 @@ import { runPhaseEV5Part1AuditAcceptanceTests } from './test/phaseE-v5-part1-aud
 import { runPhaseEV5ExportAcceptanceTests } from './test/phaseE-v5-export-acceptance';
 import { runPhaseEV51StageAContractAcceptanceTests } from './test/phaseE-v51-stageA-contract-acceptance';
 import { runPhaseAV51MitigationAcceptanceTests } from './test/phaseA-v51-mitigation-acceptance';
+import { runPhaseEV51ExportAcceptanceTests } from './test/phaseE-v51-export-acceptance';
 export {
     runPhase1V6AcceptanceTests,
     runPhase2V4MTFAcceptanceTests,
@@ -145,7 +148,8 @@ export {
     runPhaseEV5Part1AuditAcceptanceTests,
     runPhaseEV5ExportAcceptanceTests,
     runPhaseEV51StageAContractAcceptanceTests,
-    runPhaseAV51MitigationAcceptanceTests
+    runPhaseAV51MitigationAcceptanceTests,
+    runPhaseEV51ExportAcceptanceTests
 };
 
 const auditBoundButtons = new WeakSet<HTMLElement>();
@@ -5205,15 +5209,15 @@ export class WorkspaceManager {
                     if (!selectedDirHandle && !StreamingDatasetExporter.isOpfsSupported()) {
                         rawCandleBuffer = null;
                         throw new Error(
-                            'V5 Dataset streaming export requires File System Access API (folder picker) or OPFS support in this browser.'
+                            'V5.1 Dataset streaming export requires File System Access API (folder picker) or OPFS support in this browser.'
                         );
                     }
                     if (loadingTitle) {
-                        loadingTitle.textContent = 'Streaming 5-File V5 PHL+DTFX Dataset...';
+                        loadingTitle.textContent = 'Streaming 6-File V5.1 PHL+DTFX Dataset...';
                     }
-                    if (loadingDetail) loadingDetail.textContent = 'Processing V5 1m/3m/5m PHL + DTFX lifecycle & censoring...';
+                    if (loadingDetail) loadingDetail.textContent = 'Processing V5.1 1m/3m/5m PHL + DTFX body-fib05 mitigation & zone summaries...';
 
-                    const streamV5Result = await exportV5BrowserToFolderOrOpfs({
+                    const streamV51Result = await exportV51BrowserToFolderOrOpfs({
                         rawCandleBuffer,
                         symbol: exportSymbol,
                         interval: exportInterval,
@@ -5231,9 +5235,9 @@ export class WorkspaceManager {
                         }
                     });
                     rawCandleBuffer = null;
-                    console.log('✅ Streaming V5 Export Complete:', streamV5Result);
+                    console.log('✅ Streaming V5.1 Export Complete:', streamV51Result);
                     if (loadingDetail) {
-                        loadingDetail.textContent = `Exported V5 ${streamV5Result.telemetry.totalEvents} candidates (${streamV5Result.telemetry.durationMs}ms, peak heap ${streamV5Result.telemetry.peakHeapMB ?? 'N/A'} MB).`;
+                        loadingDetail.textContent = `Exported V5.1 ${streamV51Result.telemetry.totalEvents} candidates (${streamV51Result.telemetry.durationMs}ms, peak heap ${streamV51Result.telemetry.peakHeapMB ?? 'N/A'} MB).`;
                     }
                 } else {
                     if (loadingTitle) {
@@ -6247,5 +6251,6 @@ export class WorkspaceManager {
         (window as any).runPhaseEV5ExportAcceptanceTests = runPhaseEV5ExportAcceptanceTests;
         (window as any).runPhaseEV51StageAContractAcceptanceTests = runPhaseEV51StageAContractAcceptanceTests;
         (window as any).runPhaseAV51MitigationAcceptanceTests = runPhaseAV51MitigationAcceptanceTests;
+        (window as any).runPhaseEV51ExportAcceptanceTests = runPhaseEV51ExportAcceptanceTests;
     }
 }

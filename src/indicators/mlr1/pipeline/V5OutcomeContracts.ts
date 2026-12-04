@@ -1273,5 +1273,206 @@ export interface V51CandidateOutcomeRow extends V5CandidateOutcomeRow {
     readonly v5_historical_mitigated_supply_count: number;
 }
 
+/**
+ * O(number of zones) transactional stateful sequence validator + incremental lifecycle counter
+ * for streaming exports (enforces CREATED-first, monotonic bar/timestamp ordering, post-terminal
+ * rejection, and atomic rollback on any validation/sequence/overflow error).
+ */
+export class V51IncrementalLifecycleAccumulator {
+    private readonly seenCreated = new Set<string>();
+    private readonly terminatedZones = new Map<string, V5ZoneLifecycleEvent>();
+    private readonly lastBarByZone = new Map<string, number>();
+    private readonly lastTimestampByZone = new Map<string, number>();
+    private totalCount = 0;
+
+    private dtfxCreatedCount = 0;
+    private dtfxRetestedCount = 0;
+    private dtfxBrokenCount = 0;
+    private dtfxEvictedCount = 0;
+    private dtfxGapResetCount = 0;
+    private dtfxLegEndedCount = 0;
+    private dtfxMitigatedCount = 0;
+    private readonly dtfxLegEndedByTf: Record<V5ZoneTimeframe, number> = { '1m': 0, '3m': 0, '5m': 0 };
+
+    private phlCreatedCount = 0;
+    private phlRetestedCount = 0;
+    private phlBrokenCount = 0;
+    private phlEvictedCount = 0;
+    private phlSupersededCount = 0;
+    private phlGapResetCount = 0;
+
+    private safeInc(current: number, label: string): number {
+        const next = current + 1;
+        if (!Number.isSafeInteger(next)) {
+            throw new Error(`V5.1 Lifecycle Accumulator Error: safe integer overflow on '${label}'.`);
+        }
+        return next;
+    }
+
+    public push(r: V51ZoneLifecycleRecord): void {
+        validateV51LifecycleRecord(r);
+
+        const priorTerminal = this.terminatedZones.get(r.zoneId);
+        if (priorTerminal !== undefined) {
+            throw new Error(
+                `V5.1 Lifecycle Sequence Error: '${r.eventType}' emitted for '${r.zoneId}' after terminal '${priorTerminal}'.`
+            );
+        }
+
+        const isCreated = r.eventType === 'CREATED';
+        if (isCreated) {
+            if (this.seenCreated.has(r.zoneId)) {
+                throw new Error(`V5.1 Lifecycle Sequence Error: duplicate CREATED for '${r.zoneId}'.`);
+            }
+        } else {
+            if (!this.seenCreated.has(r.zoneId)) {
+                throw new Error(
+                    `V5.1 Lifecycle Sequence Error: '${r.eventType}' emitted before CREATED for '${r.zoneId}'.`
+                );
+            }
+            const prevBar = this.lastBarByZone.get(r.zoneId)!;
+            const prevTs = this.lastTimestampByZone.get(r.zoneId)!;
+            if (r.confirmationBaseBarIndex < prevBar) {
+                throw new Error(
+                    `V5.1 Lifecycle Sequence Error: '${r.eventType}' bar (${r.confirmationBaseBarIndex}) precedes prior bar (${prevBar}) on '${r.zoneId}'.`
+                );
+            }
+            if (r.confirmationTimestamp < prevTs ||
+                (r.confirmationTimestamp === prevTs && r.confirmationBaseBarIndex !== prevBar) ||
+                (r.confirmationBaseBarIndex === prevBar && r.confirmationTimestamp !== prevTs)) {
+                throw new Error(
+                    `V5.1 Lifecycle Sequence Error: invalid timestamp/bar progression (${r.confirmationTimestamp}@${r.confirmationBaseBarIndex} vs ${prevTs}@${prevBar}) on '${r.zoneId}'.`
+                );
+            }
+        }
+
+        const nextTotal = this.safeInc(this.totalCount, 'totalCount');
+        let counterName:
+            | 'dtfxCreated'
+            | 'dtfxRetested'
+            | 'dtfxBroken'
+            | 'dtfxEvicted'
+            | 'dtfxGapReset'
+            | 'dtfxLegEnded'
+            | 'dtfxMitigated'
+            | 'phlCreated'
+            | 'phlRetested'
+            | 'phlBroken'
+            | 'phlEvicted'
+            | 'phlSuperseded'
+            | 'phlGapReset';
+        let nextCounterVal = 0;
+        let nextTfLegEndedVal = 0;
+
+        if (r.source === 'DTFX_STRICTCBC') {
+            if (r.eventType === 'CREATED') {
+                counterName = 'dtfxCreated';
+                nextCounterVal = this.safeInc(this.dtfxCreatedCount, counterName);
+            } else if (r.eventType === 'RETESTED') {
+                counterName = 'dtfxRetested';
+                nextCounterVal = this.safeInc(this.dtfxRetestedCount, counterName);
+            } else if (r.eventType === 'BROKEN') {
+                counterName = 'dtfxBroken';
+                nextCounterVal = this.safeInc(this.dtfxBrokenCount, counterName);
+            } else if (r.eventType === 'EVICTED') {
+                counterName = 'dtfxEvicted';
+                nextCounterVal = this.safeInc(this.dtfxEvictedCount, counterName);
+            } else if (r.eventType === 'GAP_RESET') {
+                counterName = 'dtfxGapReset';
+                nextCounterVal = this.safeInc(this.dtfxGapResetCount, counterName);
+            } else if (r.eventType === 'LEG_ENDED') {
+                counterName = 'dtfxLegEnded';
+                nextCounterVal = this.safeInc(this.dtfxLegEndedCount, counterName);
+                nextTfLegEndedVal = this.safeInc(this.dtfxLegEndedByTf[r.zoneTimeframe], `dtfxLegEndedByTf.${r.zoneTimeframe}`);
+            } else if (r.eventType === 'MITIGATED') {
+                counterName = 'dtfxMitigated';
+                nextCounterVal = this.safeInc(this.dtfxMitigatedCount, counterName);
+            } else {
+                throw new Error(`V5.1 Lifecycle Accumulator Error: unsupported DTFX eventType '${String(r.eventType)}'.`);
+            }
+        } else if (r.source === 'PHL') {
+            if (r.eventType === 'CREATED') {
+                counterName = 'phlCreated';
+                nextCounterVal = this.safeInc(this.phlCreatedCount, counterName);
+            } else if (r.eventType === 'RETESTED') {
+                counterName = 'phlRetested';
+                nextCounterVal = this.safeInc(this.phlRetestedCount, counterName);
+            } else if (r.eventType === 'BROKEN') {
+                counterName = 'phlBroken';
+                nextCounterVal = this.safeInc(this.phlBrokenCount, counterName);
+            } else if (r.eventType === 'EVICTED') {
+                counterName = 'phlEvicted';
+                nextCounterVal = this.safeInc(this.phlEvictedCount, counterName);
+            } else if (r.eventType === 'SUPERSEDED') {
+                counterName = 'phlSuperseded';
+                nextCounterVal = this.safeInc(this.phlSupersededCount, counterName);
+            } else if (r.eventType === 'GAP_RESET') {
+                counterName = 'phlGapReset';
+                nextCounterVal = this.safeInc(this.phlGapResetCount, counterName);
+            } else {
+                throw new Error(`V5.1 Lifecycle Accumulator Error: unsupported PHL eventType '${String(r.eventType)}'.`);
+            }
+        } else {
+            throw new Error(`V5.1 Lifecycle Accumulator Error: unsupported source '${String(r.source)}'.`);
+        }
+
+        // Transactional commit after all validation, sequence, and overflow checks pass
+        if (isCreated) {
+            this.seenCreated.add(r.zoneId);
+        } else if (TERMINAL_V51_LIFECYCLE_EVENTS.has(r.eventType)) {
+            this.terminatedZones.set(r.zoneId, r.eventType);
+        }
+        this.lastBarByZone.set(r.zoneId, r.confirmationBaseBarIndex);
+        this.lastTimestampByZone.set(r.zoneId, r.confirmationTimestamp);
+        this.totalCount = nextTotal;
+
+        switch (counterName) {
+            case 'dtfxCreated': this.dtfxCreatedCount = nextCounterVal; break;
+            case 'dtfxRetested': this.dtfxRetestedCount = nextCounterVal; break;
+            case 'dtfxBroken': this.dtfxBrokenCount = nextCounterVal; break;
+            case 'dtfxEvicted': this.dtfxEvictedCount = nextCounterVal; break;
+            case 'dtfxGapReset': this.dtfxGapResetCount = nextCounterVal; break;
+            case 'dtfxLegEnded':
+                this.dtfxLegEndedCount = nextCounterVal;
+                this.dtfxLegEndedByTf[r.zoneTimeframe] = nextTfLegEndedVal;
+                break;
+            case 'dtfxMitigated': this.dtfxMitigatedCount = nextCounterVal; break;
+            case 'phlCreated': this.phlCreatedCount = nextCounterVal; break;
+            case 'phlRetested': this.phlRetestedCount = nextCounterVal; break;
+            case 'phlBroken': this.phlBrokenCount = nextCounterVal; break;
+            case 'phlEvicted': this.phlEvictedCount = nextCounterVal; break;
+            case 'phlSuperseded': this.phlSupersededCount = nextCounterVal; break;
+            case 'phlGapReset': this.phlGapResetCount = nextCounterVal; break;
+        }
+    }
+
+    public getCount(): number {
+        return this.totalCount;
+    }
+
+    public getSummary(): V51ZoneLifecycleAccountingSummary {
+        return Object.freeze({
+            dtfxCreatedCount: this.dtfxCreatedCount,
+            dtfxRetestedCount: this.dtfxRetestedCount,
+            dtfxBrokenCount: this.dtfxBrokenCount,
+            dtfxMitigatedCount: this.dtfxMitigatedCount,
+            dtfxEvictedCount: this.dtfxEvictedCount,
+            dtfxGapResetCount: this.dtfxGapResetCount,
+            dtfxLegEndedCount: this.dtfxLegEndedCount,
+            dtfxLegEndedByTimeframe: Object.freeze({
+                '1m': this.dtfxLegEndedByTf['1m'],
+                '3m': this.dtfxLegEndedByTf['3m'],
+                '5m': this.dtfxLegEndedByTf['5m']
+            }),
+            phlCreatedCount: this.phlCreatedCount,
+            phlRetestedCount: this.phlRetestedCount,
+            phlBrokenCount: this.phlBrokenCount,
+            phlEvictedCount: this.phlEvictedCount,
+            phlSupersededCount: this.phlSupersededCount,
+            phlGapResetCount: this.phlGapResetCount
+        });
+    }
+}
+
 
 

@@ -27,6 +27,7 @@ import {
     validateV5ZoneLifecycleRecord,
     type V51CandidateOutcomeRow,
     type V51DtfxReducerSummary,
+    type V51RepresentationRow,
     type V51ZoneLifecycleAccountingSummary,
     type V51ZoneLifecycleRecord,
     type V5CandidateOutcomeAccounting,
@@ -1472,6 +1473,16 @@ export function getV51FileNames(symbol: string, interval: string): V51FileNames 
     });
 }
 
+export function assertUniqueColumns(columns: readonly string[], label: string): void {
+    const seen = new Set<string>();
+    for (const c of columns) {
+        if (seen.has(c)) {
+            throw new Error(`V5.1 Schema Error: duplicate column '${c}' in ${label}.`);
+        }
+        seen.add(c);
+    }
+}
+
 export const V5_1_ZONE_LIFECYCLE_COLUMNS: readonly (keyof V51ZoneLifecycleRecord)[] = Object.freeze([
     ...V5_ZONE_LIFECYCLE_COLUMNS,
     'mitigationStatus',
@@ -1483,7 +1494,7 @@ export const V5_1_ZONE_LIFECYCLE_COLUMNS: readonly (keyof V51ZoneLifecycleRecord
     'mitigationThreshold'
 ]);
 
-export const V5_1_REPRESENTATION_COLUMNS: readonly (keyof V51CandidateOutcomeRow)[] = Object.freeze([
+export const V5_1_REPRESENTATION_COLUMNS: readonly (keyof V51RepresentationRow)[] = Object.freeze([
     ...V5_REPRESENTATION_COLUMNS,
     'v5_historical_mitigated_demand_count',
     'v5_historical_mitigated_supply_count'
@@ -1496,7 +1507,7 @@ export const V5_1_STRATEGY_EVENT_COLUMNS: readonly (keyof V51CandidateOutcomeRow
     'timeframe',
     'event_role',
     'outcome_eligible',
-    ...V5_1_REPRESENTATION_COLUMNS,
+    ...(V5_1_REPRESENTATION_COLUMNS as readonly (keyof V51CandidateOutcomeRow)[]),
     'entry_bar_index',
     'entry_time',
     'entry_price',
@@ -1511,19 +1522,20 @@ export const V5_1_STRATEGY_EVENT_COLUMNS: readonly (keyof V51CandidateOutcomeRow
     'exit_price_180', 'net_r_180', 'outcome_180', 'resolved_bar_index_180', 'censored_180', 'censor_reason_180'
 ]);
 
-if (new Set<string>(V5_1_ZONE_LIFECYCLE_COLUMNS as readonly string[]).size !== V5_1_ZONE_LIFECYCLE_COLUMNS.length) {
-    throw new Error('V5.1 Serializer Contract Error: duplicate column in V5_1_ZONE_LIFECYCLE_COLUMNS.');
-}
-if (new Set<string>(V5_1_REPRESENTATION_COLUMNS as readonly string[]).size !== V5_1_REPRESENTATION_COLUMNS.length) {
-    throw new Error('V5.1 Serializer Contract Error: duplicate column in V5_1_REPRESENTATION_COLUMNS.');
-}
-if (new Set<string>(V5_1_STRATEGY_EVENT_COLUMNS as readonly string[]).size !== V5_1_STRATEGY_EVENT_COLUMNS.length) {
-    throw new Error('V5.1 Serializer Contract Error: duplicate column in V5_1_STRATEGY_EVENT_COLUMNS.');
-}
+assertUniqueColumns(V5_1_ZONE_LIFECYCLE_COLUMNS as readonly string[], 'V5_1_ZONE_LIFECYCLE_COLUMNS');
+assertUniqueColumns(V5_1_DTFX_ZONE_SUMMARY_COLUMNS as readonly string[], 'V5_1_DTFX_ZONE_SUMMARY_COLUMNS');
+assertUniqueColumns(V5_1_REPRESENTATION_COLUMNS as readonly string[], 'V5_1_REPRESENTATION_COLUMNS');
+assertUniqueColumns(V5_1_STRATEGY_EVENT_COLUMNS as readonly string[], 'V5_1_STRATEGY_EVENT_COLUMNS');
+
 for (const repCol of V5_1_REPRESENTATION_COLUMNS) {
-    if (!V5_1_STRATEGY_EVENT_COLUMNS.includes(repCol)) {
-        throw new Error(`V5.1 Serializer Contract Error: V5_1_STRATEGY_EVENT_COLUMNS missing '${repCol}'.`);
+    if (!V5_1_STRATEGY_EVENT_COLUMNS.includes(repCol as keyof V51CandidateOutcomeRow)) {
+        throw new Error(`V5.1 Serializer Contract Error: V5_1_STRATEGY_EVENT_COLUMNS missing '${String(repCol)}'.`);
     }
+}
+
+export function assertV51MitigationCounts(row: V51RepresentationRow): void {
+    assertNonNegativeSafeInt(row.v5_historical_mitigated_demand_count, 'v5_historical_mitigated_demand_count');
+    assertNonNegativeSafeInt(row.v5_historical_mitigated_supply_count, 'v5_historical_mitigated_supply_count');
 }
 
 function formatCell(val: unknown): string {
@@ -1547,12 +1559,14 @@ export function formatV51DtfxZoneSummaryRow(r: V5DtfxZoneSummaryRecord): string 
     return serializeCsvRecord(V5_1_DTFX_ZONE_SUMMARY_COLUMNS.map(col => formatCell(r[col])));
 }
 
-export function formatV51RepresentationRow(row: V51CandidateOutcomeRow): string {
+export function formatV51RepresentationRow(row: V51RepresentationRow): string {
+    assertV51MitigationCounts(row);
     return serializeCsvRecord(V5_1_REPRESENTATION_COLUMNS.map(col => formatCell(row[col])));
 }
 
 export function formatV51StrategyEventRow(row: V51CandidateOutcomeRow): string {
     assertV5CandidateOutcomeRowInvariants(row);
+    assertV51MitigationCounts(row);
     return serializeCsvRecord(V5_1_STRATEGY_EVENT_COLUMNS.map(col => formatCell(row[col])));
 }
 
@@ -1566,7 +1580,7 @@ export function serializeV51DtfxZoneSummaryCsv(records: readonly V5DtfxZoneSumma
     return [header, ...records.map(formatV51DtfxZoneSummaryRow)].join('\r\n');
 }
 
-export function serializeV51RepresentationCsv(rows: readonly V51CandidateOutcomeRow[]): string {
+export function serializeV51RepresentationCsv(rows: readonly V51RepresentationRow[]): string {
     const header = serializeCsvRecord(V5_1_REPRESENTATION_COLUMNS as readonly string[]);
     return [header, ...rows.map(formatV51RepresentationRow)].join('\r\n');
 }

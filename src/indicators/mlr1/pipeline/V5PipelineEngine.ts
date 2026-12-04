@@ -46,6 +46,7 @@ import {
     evaluateV5BodyMitigation,
     isV5PhlDsAligned,
     toV51LifecycleRecord,
+    V51IncrementalLifecycleAccumulator,
     validateV5DtfxZoneSummaryRecord,
     validateV5ZoneLifecycleRecord,
     V5_1_MITIGATION_THRESHOLD,
@@ -72,7 +73,6 @@ import {
     type V5ZoneLifecycleRecord,
     type V5ZoneTimeframe
 } from './V5OutcomeContracts';
-import { accumulateV5ZoneLifecycleAccounting, createEmptyV5ZoneLifecycleAccounting } from './V5CsvSerializer';
 
 export const V5_3M5M_MTF_VERSION = 'M5_3M5M_v1';
 
@@ -98,6 +98,7 @@ export class V5DtfxZoneLifecycleReducer {
         readonly finalBodyDepthRaw: number | null;
     }>();
     private readonly undrainedTerminatedIds: string[] = [];
+    private eosFinalized = false;
 
     public recordSurvivingBarBodyDepth(zoneId: string, bodyDepthRaw: number, barIndex: number, timestamp: number): void {
         const snap = this.zoneMetaSnapshotById.get(zoneId);
@@ -130,6 +131,9 @@ export class V5DtfxZoneLifecycleReducer {
         dtfxEvents: readonly V5ZoneLifecycleRecord[],
         activeLegByTf: Readonly<Record<V5ZoneTimeframe, string | null>>
     ): void {
+        if (this.eosFinalized) {
+            throw new Error('V5 Reducer Error: cannot apply events after finalizeEndOfStream.');
+        }
         const simRecords = new Map(this.records);
         const simActiveIds = new Set(this.activeZoneIds);
         const simLastBar = new Map(this.lastEventBarByZoneId);
@@ -419,6 +423,7 @@ export class V5DtfxZoneLifecycleReducer {
     }
 
     public finalizeEndOfStream(lastBarIndex: number, lastTimestamp?: number): void {
+        if (this.eosFinalized) return;
         if (!Number.isSafeInteger(lastBarIndex) || lastBarIndex < 0) {
             throw new Error(`V5 Reducer EOS Error: invalid lastBarIndex ${String(lastBarIndex)}.`);
         }
@@ -450,6 +455,7 @@ export class V5DtfxZoneLifecycleReducer {
             this.undrainedTerminatedIds.push(zId);
         }
         this.activeZoneIds.clear();
+        this.eosFinalized = true;
     }
 
     public getAllRecords(): readonly V5DtfxZoneReductionRecord[] {
@@ -590,6 +596,8 @@ interface PendingV5Candidate {
     readonly tierA: V5TierAConfirmationBaseline;
     readonly structural: V5CausalStructuralSnapshot;
     readonly atrValid: boolean;
+    readonly mitigatedDemandAtConf: number;
+    readonly mitigatedSupplyAtConf: number;
     readonly entryBar: number;
     readonly horizonEnd60: number;
     readonly horizonEnd120: number;
@@ -653,7 +661,7 @@ function buildOutcomeRow(
     phlLegTerminalBarIndex: number | null,
     phlLegTerminalReason: V5CandidateOutcomeRow['phl_leg_terminal_reason'],
     observationCutoffBarIndex: number
-): V5CandidateOutcomeRow {
+): V51CandidateOutcomeRow {
     const s60 = done.snap60!;
     const s120 = done.snap120!;
     const s180 = done.snap180!;
@@ -728,6 +736,8 @@ function buildOutcomeRow(
         v5_aligned_active_ds_count: structural.alignedActiveDsCount,
         v5_opposed_active_ds_count: structural.opposedActiveDsCount,
         v5_aligned_active_ds_tf_mask: structural.alignedActiveDsTfMask,
+        v5_historical_mitigated_demand_count: done.mitigatedDemandAtConf,
+        v5_historical_mitigated_supply_count: done.mitigatedSupplyAtConf,
 
         symbol: done.symbol,
         timeframe: done.timeframe,
@@ -779,7 +789,7 @@ export class V5PhlBoundaryOutcomeTracker {
     private crossLegCount = 0;
     private readonly countsByTimeframe: Record<V5ZoneTimeframe, number> = { '1m': 0, '3m': 0, '5m': 0 };
 
-    private recordFinalizedRow(row: V5CandidateOutcomeRow, out: V5CandidateOutcomeRow[]): void {
+    private recordFinalizedRow(row: V51CandidateOutcomeRow, out: V51CandidateOutcomeRow[]): void {
         if (!Number.isSafeInteger(row.entry_bar_index) || row.entry_bar_index < 0 ||
             !Number.isSafeInteger(row.observation_cutoff_bar_index) || row.observation_cutoff_bar_index < 0) {
             this.crossLegCount++;
@@ -833,8 +843,8 @@ export class V5PhlBoundaryOutcomeTracker {
         tf: V5ZoneTimeframe,
         preGapBarIndex: number,
         gapBarIndex: number
-    ): readonly V5CandidateOutcomeRow[] {
-        const finalized: V5CandidateOutcomeRow[] = [];
+    ): readonly V51CandidateOutcomeRow[] {
+        const finalized: V51CandidateOutcomeRow[] = [];
         for (let idx = 0; idx < this.pending.length; idx++) {
             const p = this.pending[idx];
             if (p.candidate.zoneTimeframe !== tf) continue;
@@ -857,8 +867,8 @@ export class V5PhlBoundaryOutcomeTracker {
     public stepBar(
         barIndex: number,
         candle: { readonly time: number; readonly open: number; readonly high: number; readonly low: number; readonly close: number }
-    ): readonly V5CandidateOutcomeRow[] {
-        const finalized: V5CandidateOutcomeRow[] = [];
+    ): readonly V51CandidateOutcomeRow[] {
+        const finalized: V51CandidateOutcomeRow[] = [];
         for (let idx = 0; idx < this.pending.length; idx++) {
             const ev = this.pending[idx];
             const isBull = ev.candidate.direction === 'bull';
@@ -917,8 +927,8 @@ export class V5PhlBoundaryOutcomeTracker {
         phlZoneId: string,
         boundaryBarIndex: number,
         reason: 'PHL_LEG_BROKEN' | 'PHL_LEG_SUPERSEDED'
-    ): readonly V5CandidateOutcomeRow[] {
-        const finalized: V5CandidateOutcomeRow[] = [];
+    ): readonly V51CandidateOutcomeRow[] {
+        const finalized: V51CandidateOutcomeRow[] = [];
         for (let idx = 0; idx < this.pending.length; idx++) {
             const ev = this.pending[idx];
             if (ev.candidate.phlZoneId !== phlZoneId) continue;
@@ -958,7 +968,9 @@ export class V5PhlBoundaryOutcomeTracker {
         timeframe: string,
         tierA: V5TierAConfirmationBaseline,
         structural: V5CausalStructuralSnapshot,
-        atrValid: boolean
+        atrValid: boolean,
+        mitigatedDemandAtConf = 0,
+        mitigatedSupplyAtConf = 0
     ): void {
         if (this.seenEventIds.has(candidate.eventId)) {
             throw new Error(`V5 Outcome Error: duplicate candidate eventId '${candidate.eventId}'.`);
@@ -973,6 +985,8 @@ export class V5PhlBoundaryOutcomeTracker {
             tierA: Object.freeze({ ...tierA }),
             structural: Object.freeze({ ...structural }),
             atrValid,
+            mitigatedDemandAtConf,
+            mitigatedSupplyAtConf,
             entryBar,
             horizonEnd60: entryBar + 60 - 1,
             horizonEnd120: entryBar + 120 - 1,
@@ -1005,13 +1019,13 @@ export class V5PhlBoundaryOutcomeTracker {
     }
 
     public finalizeEndOfStream(lastBarIndex: number): {
-        readonly remainingRows: readonly V5CandidateOutcomeRow[];
+        readonly remainingRows: readonly V51CandidateOutcomeRow[];
         readonly accounting: V5CandidateOutcomeAccounting;
     } {
         if (!Number.isSafeInteger(lastBarIndex) || lastBarIndex < 0) {
             throw new Error(`V5 Outcome EOS Error: invalid lastBarIndex ${String(lastBarIndex)}.`);
         }
-        const finalized: V5CandidateOutcomeRow[] = [];
+        const finalized: V51CandidateOutcomeRow[] = [];
         for (const ev of this.pending) {
             if (ev.candidate.confirmationBarIndex > lastBarIndex) {
                 throw new Error(`V5 Outcome EOS Error: candidate '${ev.candidate.eventId}' exceeds lastBarIndex ${lastBarIndex}.`);
@@ -1077,8 +1091,9 @@ export interface V5PipelineBarStepOutput {
     readonly phlLegContexts: V5PHLMultiLegContext;
     readonly lifecycleEvents: readonly (V5PHLLifecycleEvent | V5DTFXLifecycleEvent)[];
     readonly v51LifecycleEvents?: readonly V51ZoneLifecycleRecord[];
+    readonly terminatedZoneSummaries: readonly V5DtfxZoneSummaryRecord[];
     readonly newCandidates: readonly V5PhlRetestCandidateRecord[];
-    readonly completedOutcomeRows: readonly V5CandidateOutcomeRow[];
+    readonly completedOutcomeRows: readonly V51CandidateOutcomeRow[];
     readonly v51CompletedOutcomeRows?: readonly V51CandidateOutcomeRow[];
 }
 
@@ -1327,13 +1342,8 @@ export class V5PipelineRunner {
     private dtfxState: V5DTFXStrictCBCMultiState = createInitialV5DTFXStrictCBCMultiState();
     private readonly dtfxReducer = new V5DtfxZoneLifecycleReducer();
     private readonly outcomeTracker = new V5PhlBoundaryOutcomeTracker();
-    private readonly v51LifeAccounting = {
-        ...createEmptyV5ZoneLifecycleAccounting(),
-        dtfxMitigatedCount: 0
-    };
-    private v51LifeCount = 0;
-    private readonly pendingMitDemandByEventId = new Map<string, number>();
-    private readonly pendingMitSupplyByEventId = new Map<string, number>();
+    private readonly v51LifeAccum = new V51IncrementalLifecycleAccumulator();
+    private eosFinalized = false;
 
     private acceptedCount = 0;
     private gridAnchor: number | null;
@@ -1356,6 +1366,10 @@ export class V5PipelineRunner {
 
     public getDtfxReducer(): V5DtfxZoneLifecycleReducer {
         return this.dtfxReducer;
+    }
+
+    public getPendingCandidateCount(): number {
+        return (this.outcomeTracker as unknown as { pending: readonly unknown[] }).pending.length;
     }
 
     public getActiveSnapshotCounts(barIndex: number) {
@@ -1384,32 +1398,23 @@ export class V5PipelineRunner {
 
     public getV51LifecycleAccounting(): { readonly count: number; readonly summary: V51ZoneLifecycleAccountingSummary } {
         return Object.freeze({
-            count: this.v51LifeCount,
-            summary: Object.freeze({
-                ...this.v51LifeAccounting,
-                dtfxLegEndedByTimeframe: Object.freeze({ ...this.v51LifeAccounting.dtfxLegEndedByTimeframe })
-            })
+            count: this.v51LifeAccum.getCount(),
+            summary: this.v51LifeAccum.getSummary()
         });
     }
 
-    public toV51CandidateRow(row: V5CandidateOutcomeRow): V51CandidateOutcomeRow {
-        const demand = this.pendingMitDemandByEventId.get(row.v5_event_id);
-        const supply = this.pendingMitSupplyByEventId.get(row.v5_event_id);
-        if (demand === undefined || supply === undefined) {
-            throw new Error(`V5.1 Causality Error: missing confirmation-time mitigation counts for '${row.v5_event_id}'.`);
-        }
-        return Object.freeze({
-            ...row,
-            v5_historical_mitigated_demand_count: demand,
-            v5_historical_mitigated_supply_count: supply
-        });
+    public toV51CandidateRow(row: V51CandidateOutcomeRow): V51CandidateOutcomeRow {
+        return row;
     }
 
-    public toV51CandidateOutcomeRow(row: V5CandidateOutcomeRow): V51CandidateOutcomeRow {
-        return this.toV51CandidateRow(row);
+    public toV51CandidateOutcomeRow(row: V51CandidateOutcomeRow): V51CandidateOutcomeRow {
+        return row;
     }
 
     public stepCandle(rawCandle: ML1Candle): V5PipelineBarStepOutput {
+        if (this.eosFinalized) {
+            throw new Error('V5 Pipeline Error: cannot call stepCandle after finalize.');
+        }
         const barIndex = this.acceptedCount;
         const { symbol, interval, intervalMs } = this.config;
 
@@ -1483,7 +1488,7 @@ export class V5PipelineRunner {
         const atrForTeachers = atrValid ? atr14 : null;
 
         // 3. Censor prior-gap unfinished PHL outcomes BEFORE evaluating post-gap candle OHLC
-        const completedOutcomeRows: V5CandidateOutcomeRow[] = [];
+        const completedOutcomeRows: V51CandidateOutcomeRow[] = [];
         for (const cfg of this.config.phlConfigs) {
             if (classifyV5PHLDiscontinuity(candle, this.phlState[cfg.phlTimeframe].phlV4State, cfg, isDiscontinuity).effectiveDiscontinuity) {
                 completedOutcomeRows.push(...this.outcomeTracker.censorActiveTimeframeOnGap(cfg.phlTimeframe, Math.max(0, barIndex - 1), barIndex));
@@ -1606,7 +1611,9 @@ export class V5PipelineRunner {
                 context5mStatus: context5m?.availabilityStatus ?? 'UNAVAILABLE'
             });
 
-            const mitCounts = this.getHistoricalMitigatedCounts();
+            const mitCounts = enableMitigation
+                ? this.getHistoricalMitigatedCounts()
+                : { demand: 0, supply: 0, total: 0 };
             for (const cand of phlRes.retestCandidates) {
                 const structural = buildV5CausalStructuralSnapshot({
                     candidate: cand,
@@ -1619,9 +1626,16 @@ export class V5PipelineRunner {
                     ...Object.keys(tierASnapshot),
                     ...Object.keys(structural)
                 ]);
-                this.pendingMitDemandByEventId.set(cand.eventId, mitCounts.demand);
-                this.pendingMitSupplyByEventId.set(cand.eventId, mitCounts.supply);
-                this.outcomeTracker.enqueueCandidate(cand, symbol, interval, tierASnapshot, structural, atrValid);
+                this.outcomeTracker.enqueueCandidate(
+                    cand,
+                    symbol,
+                    interval,
+                    tierASnapshot,
+                    structural,
+                    atrValid,
+                    mitCounts.demand,
+                    mitCounts.supply
+                );
             }
         }
 
@@ -1631,13 +1645,15 @@ export class V5PipelineRunner {
         if (enableMitigation) {
             const converted = lifecycleEvents.map(ev => {
                 const v51Rec = toV51LifecycleRecord(ev);
-                accumulateV5ZoneLifecycleAccounting(this.v51LifeAccounting, v51Rec);
-                this.v51LifeCount++;
+                this.v51LifeAccum.push(v51Rec);
                 return v51Rec;
             });
             v51LifecycleEvents = Object.freeze(converted);
-            v51CompletedOutcomeRows = Object.freeze(completedOutcomeRows.map(row => this.toV51CandidateRow(row)));
+            v51CompletedOutcomeRows = Object.freeze(completedOutcomeRows);
         }
+        const terminatedZoneSummaries = enableMitigation
+            ? this.dtfxReducer.drainTerminatedV51ZoneSummaries()
+            : Object.freeze([]);
         this.acceptedCount++;
 
         return {
@@ -1655,23 +1671,28 @@ export class V5PipelineRunner {
             phlLegContexts: phlRes.legContexts,
             lifecycleEvents: Object.freeze(lifecycleEvents),
             ...(enableMitigation ? { v51LifecycleEvents, v51CompletedOutcomeRows } : {}),
+            terminatedZoneSummaries,
             newCandidates: phlRes.retestCandidates,
             completedOutcomeRows: Object.freeze(completedOutcomeRows)
         };
     }
 
     public finalize(): {
-        readonly trailingOutcomeRows: readonly V5CandidateOutcomeRow[];
+        readonly trailingOutcomeRows: readonly V51CandidateOutcomeRow[];
         readonly v51TrailingOutcomeRows?: readonly V51CandidateOutcomeRow[];
+        readonly trailingZoneSummaries: readonly V5DtfxZoneSummaryRecord[];
         readonly candidateAccounting: V5CandidateOutcomeAccounting;
         readonly dtfxReducerSummary: V5DtfxReducerSummary;
         readonly dtfxReductionRecords: readonly V5DtfxZoneReductionRecord[];
         readonly dtfxV51Summary?: V51DtfxReducerSummary;
         readonly dtfxZoneSummaries?: readonly V5DtfxZoneSummaryRecord[];
+        readonly v51LifeAccounting?: V51ZoneLifecycleAccountingSummary;
     } {
+        this.eosFinalized = true;
         const enableMitigation = this.config.enableBodyFib05Mitigation === true;
         if (this.acceptedCount === 0) {
             if (enableMitigation) {
+                const trailingZoneSummaries = this.dtfxReducer.drainTerminatedV51ZoneSummaries();
                 const dtfxV51Summary = this.dtfxReducer.getV51Summary();
                 const dtfxZoneSummaries = this.dtfxReducer.getV51ZoneSummaries();
                 const lifeAcct = this.getV51LifecycleAccounting().summary;
@@ -1684,15 +1705,18 @@ export class V5PipelineRunner {
                 return Object.freeze({
                     trailingOutcomeRows: Object.freeze([]),
                     v51TrailingOutcomeRows: Object.freeze([]),
+                    trailingZoneSummaries,
                     candidateAccounting: this.outcomeTracker.finalizeEmptyAccounting(),
                     dtfxReducerSummary: dtfxV51Summary,
                     dtfxReductionRecords: this.dtfxReducer.getAllRecords(),
                     dtfxV51Summary,
-                    dtfxZoneSummaries
+                    dtfxZoneSummaries,
+                    v51LifeAccounting: lifeAcct
                 });
             }
             return Object.freeze({
                 trailingOutcomeRows: Object.freeze([]),
+                trailingZoneSummaries: Object.freeze([]),
                 candidateAccounting: this.outcomeTracker.finalizeEmptyAccounting(),
                 dtfxReducerSummary: this.dtfxReducer.getSummary(),
                 dtfxReductionRecords: this.dtfxReducer.getAllRecords()
@@ -1703,6 +1727,7 @@ export class V5PipelineRunner {
         const outFin = this.outcomeTracker.finalizeEndOfStream(lastBarIndex);
 
         if (enableMitigation) {
+            const trailingZoneSummaries = this.dtfxReducer.drainTerminatedV51ZoneSummaries();
             const dtfxV51Summary = this.dtfxReducer.getV51Summary();
             const dtfxZoneSummaries = this.dtfxReducer.getV51ZoneSummaries();
             const lifeAcct = this.getV51LifecycleAccounting().summary;
@@ -1714,20 +1739,23 @@ export class V5PipelineRunner {
                     `V5.1 Finalize Reconciliation Error: mitigation counts disagree (summary=${dtfxV51Summary.zonesCompletedMitigated}, lifecycle=${lifeAcct.dtfxMitigatedCount}, teacher=${this.getHistoricalMitigatedCounts().total}).`
                 );
             }
-            const v51TrailingOutcomeRows = Object.freeze(outFin.remainingRows.map(row => this.toV51CandidateRow(row)));
+            const v51TrailingOutcomeRows = outFin.remainingRows;
             return Object.freeze({
                 trailingOutcomeRows: outFin.remainingRows,
                 v51TrailingOutcomeRows,
+                trailingZoneSummaries,
                 candidateAccounting: outFin.accounting,
                 dtfxReducerSummary: dtfxV51Summary,
                 dtfxReductionRecords: this.dtfxReducer.getAllRecords(),
                 dtfxV51Summary,
-                dtfxZoneSummaries
+                dtfxZoneSummaries,
+                v51LifeAccounting: lifeAcct
             });
         }
 
         return Object.freeze({
             trailingOutcomeRows: outFin.remainingRows,
+            trailingZoneSummaries: Object.freeze([]),
             candidateAccounting: outFin.accounting,
             dtfxReducerSummary: this.dtfxReducer.getSummary(),
             dtfxReductionRecords: this.dtfxReducer.getAllRecords()

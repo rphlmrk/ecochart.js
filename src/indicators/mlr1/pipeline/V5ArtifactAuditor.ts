@@ -17,30 +17,50 @@ import type { V4HTFIncompleteDiagnostic, V4MTFState, V4MTFTimeframeContext } fro
 import { parseCsvDocumentCRLF } from './V3ArtifactAuditor';
 import type { V3HorizonOutcomeClass } from './MultiHorizonOutcomeEngine';
 import {
+    assertV51DtfxReducerSummary,
+    assertV5CandidateAccountingEquations,
+    getV51FileNames,
     getV5Canonical1mFeatureKeys,
     getV5ContinuousColumns,
     getV5FeatureConfigVersion,
     getV5FileNames,
+    V5_1_REPRESENTATION_COLUMNS,
+    V5_1_STRATEGY_EVENT_COLUMNS,
+    V5_1_ZONE_LIFECYCLE_COLUMNS,
     V5_REPRESENTATION_COLUMNS,
     V5_STRATEGY_EVENT_COLUMNS,
     validateV5DatasetManifest
 } from './V5CsvSerializer';
 import {
     auditV5LifecycleArtifacts,
+    buildCompletedNativeIndexTimeline,
     V5_ZONE_LIFECYCLE_COLUMNS
 } from './V5LifecycleArtifact';
 import {
+    assertV51RepresentationZeroTierCLeakage,
     assertV5RepresentationZeroTierCLeakage,
+    evaluateV5BodyMitigation,
+    V5_1_DTFX_ZONE_SUMMARY_COLUMNS,
+    V5_1_MITIGATION_THRESHOLD,
     V5_DATASET_VERSION,
     V5_HORIZONS,
     V5_MAX_HORIZON_BARS,
     V5_STOP_ATR_MULT,
     V5_TARGET_R_MULT,
     V5_TRADE_COST_R,
+    V51IncrementalLifecycleAccumulator,
+    validateV51LifecycleRecord,
+    validateV51ManifestCompatibilityFromCsv,
+    validateV5DtfxZoneSummaryRecord,
     validateV5ZoneLifecycleRecord,
+    type V51DtfxReducerSummary,
+    type V51ZoneLifecycleRecord,
     type V5CensorReason,
     type V5Direction,
+    type V5DtfxTerminationReason,
+    type V5DtfxZoneSummaryRecord,
     type V5HorizonOutcomeClass,
+    type V5MitigationStatus,
     type V5ZoneActivityState,
     type V5ZoneLifecycleEvent,
     type V5ZoneLifecycleRecord,
@@ -48,7 +68,7 @@ import {
     type V5ZoneSource,
     type V5ZoneTimeframe
 } from './V5OutcomeContracts';
-import { createV5PipelineConfig, V5_3M5M_MTF_VERSION, V5DtfxZoneLifecycleReducer, type V5PipelineConfig } from './V5PipelineEngine';
+import { createV51PipelineConfig, createV5PipelineConfig, V5_3M5M_MTF_VERSION, V5DtfxZoneLifecycleReducer, type V5PipelineConfig } from './V5PipelineEngine';
 
 export const V5_REPLAY_TOLERANCE = 1e-12;
 
@@ -1213,3 +1233,1127 @@ export class V5ArtifactAuditor {
         }
     }
 }
+
+// =========================================================================
+// Stage B Part 2: V5.1 Offline Forensic Artifact Auditor
+// =========================================================================
+
+export interface V51AuditInput extends V5AuditInput {
+    readonly dtfxZoneSummaryCsv: string;
+}
+
+function parseV51LifecycleRecordRow(cells: readonly string[]): V51ZoneLifecycleRecord {
+    const m = new Map<string, string>();
+    for (let i = 0; i < V5_1_ZONE_LIFECYCLE_COLUMNS.length; i++) {
+        m.set(String(V5_1_ZONE_LIFECYCLE_COLUMNS[i]), cells[i]);
+    }
+    const rec: V51ZoneLifecycleRecord = {
+        lifecycleId: m.get('lifecycleId')!,
+        zoneId: m.get('zoneId')!,
+        symbol: m.get('symbol')!,
+        source: m.get('source')! as V5ZoneSource,
+        zoneTimeframe: m.get('zoneTimeframe')! as V5ZoneTimeframe,
+        zoneSide: m.get('zoneSide')! as V5ZoneSide,
+        zoneDirection: m.get('zoneDirection')! as V5Direction,
+        eventType: m.get('eventType')! as V5ZoneLifecycleEvent,
+        eventDirection: m.get('eventDirection') === '' ? null : (m.get('eventDirection')! as V5Direction),
+        zoneActivity: m.get('zoneActivity')! as V5ZoneActivityState,
+        eventRole: 'ZONE_LIFECYCLE',
+        outcomeEligible: false,
+        retestCount: parseIntNonNeg(m.get('retestCount'), 'retestCount'),
+        retestEpisodeId: m.get('retestEpisodeId') === '' ? null : m.get('retestEpisodeId')!,
+        zoneTop: parseFiniteNum(m.get('zoneTop'), 'zoneTop'),
+        zoneBot: parseFiniteNum(m.get('zoneBot'), 'zoneBot'),
+        createdSourceTimestamp: parseIntNonNeg(m.get('createdSourceTimestamp'), 'createdSourceTimestamp'),
+        createdConfirmationTimestamp: parseIntNonNeg(m.get('createdConfirmationTimestamp'), 'createdConfirmationTimestamp'),
+        confirmationTimestamp: parseIntNonNeg(m.get('confirmationTimestamp'), 'confirmationTimestamp'),
+        createdBaseBarIndex: parseIntNonNeg(m.get('createdBaseBarIndex'), 'createdBaseBarIndex'),
+        confirmationBaseBarIndex: parseIntNonNeg(m.get('confirmationBaseBarIndex'), 'confirmationBaseBarIndex'),
+        createdNativeBarIndex: parseIntNonNeg(m.get('createdNativeBarIndex'), 'createdNativeBarIndex'),
+        confirmationNativeBarIndex: parseIntNonNeg(m.get('confirmationNativeBarIndex'), 'confirmationNativeBarIndex'),
+        zoneAgeBaseBars: parseIntNonNeg(m.get('zoneAgeBaseBars'), 'zoneAgeBaseBars'),
+        zoneAgeNativeBars: parseIntNonNeg(m.get('zoneAgeNativeBars'), 'zoneAgeNativeBars'),
+        touchDepthNormRaw: parseNullableFiniteNum(m.get('touchDepthNormRaw'), 'touchDepthNormRaw'),
+        touchDepthNormClamped: parseNullableFiniteNum(m.get('touchDepthNormClamped'), 'touchDepthNormClamped'),
+        closeDepthNormRaw: parseNullableFiniteNum(m.get('closeDepthNormRaw'), 'closeDepthNormRaw'),
+        closeDepthNormClamped: parseNullableFiniteNum(m.get('closeDepthNormClamped'), 'closeDepthNormClamped'),
+        atr14Valid: parseBoolCell(m.get('atr14Valid'), 'atr14Valid'),
+        zoneWidthAtr: parseNullableFiniteNum(m.get('zoneWidthAtr'), 'zoneWidthAtr'),
+        supersededByZoneId: m.get('supersededByZoneId') === '' ? null : m.get('supersededByZoneId')!,
+        phlLegId: m.get('phlLegId') === '' ? null : m.get('phlLegId')!,
+        mitigationStatus: m.get('mitigationStatus')! as V5MitigationStatus,
+        isMitigated: parseBoolCell(m.get('isMitigated'), 'isMitigated'),
+        mitigatedBaseBarIndex: parseNullableIntNonNeg(m.get('mitigatedBaseBarIndex'), 'mitigatedBaseBarIndex'),
+        mitigatedTimestamp: parseNullableIntNonNeg(m.get('mitigatedTimestamp'), 'mitigatedTimestamp'),
+        mitigationDepthRaw: parseNullableFiniteNum(m.get('mitigationDepthRaw'), 'mitigationDepthRaw'),
+        bodyMitigationPrice: parseNullableFiniteNum(m.get('bodyMitigationPrice'), 'bodyMitigationPrice'),
+        mitigationThreshold: parseFiniteNum(m.get('mitigationThreshold'), 'mitigationThreshold') as typeof V5_1_MITIGATION_THRESHOLD
+    };
+    validateV51LifecycleRecord(rec);
+    return rec;
+}
+
+function parseV51SummaryRecordRow(cells: readonly string[]): V5DtfxZoneSummaryRecord {
+    const m = new Map<string, string>();
+    for (let i = 0; i < V5_1_DTFX_ZONE_SUMMARY_COLUMNS.length; i++) {
+        m.set(String(V5_1_DTFX_ZONE_SUMMARY_COLUMNS[i]), cells[i]);
+    }
+    const rec: V5DtfxZoneSummaryRecord = {
+        zoneId: m.get('zoneId')!,
+        symbol: m.get('symbol')!,
+        phlLegId: m.get('phlLegId') === '' ? null : m.get('phlLegId')!,
+        zoneTimeframe: m.get('zoneTimeframe')! as V5ZoneTimeframe,
+        zoneSide: m.get('zoneSide')! as 'DEMAND' | 'SUPPLY',
+        zoneDirection: m.get('zoneDirection')! as V5Direction,
+        zoneTop: parseFiniteNum(m.get('zoneTop'), 'zoneTop'),
+        zoneBot: parseFiniteNum(m.get('zoneBot'), 'zoneBot'),
+        fib05: parseFiniteNum(m.get('fib05'), 'fib05'),
+        createdBaseBarIndex: parseIntNonNeg(m.get('createdBaseBarIndex'), 'createdBaseBarIndex'),
+        createdConfirmationTimestamp: parseIntNonNeg(m.get('createdConfirmationTimestamp'), 'createdConfirmationTimestamp'),
+        terminalBaseBarIndex: parseIntNonNeg(m.get('terminalBaseBarIndex'), 'terminalBaseBarIndex'),
+        terminalTimestamp: parseIntNonNeg(m.get('terminalTimestamp'), 'terminalTimestamp'),
+        retestCountWithinLeg: parseIntNonNeg(m.get('retestCountWithinLeg'), 'retestCountWithinLeg'),
+        mitigation_status: m.get('mitigation_status')! as V5MitigationStatus,
+        is_mitigated: parseBoolCell(m.get('is_mitigated'), 'is_mitigated'),
+        mitigated_base_bar_index: parseNullableIntNonNeg(m.get('mitigated_base_bar_index'), 'mitigated_base_bar_index'),
+        mitigated_timestamp: parseNullableIntNonNeg(m.get('mitigated_timestamp'), 'mitigated_timestamp'),
+        mitigation_depth_raw: parseFiniteNum(m.get('mitigation_depth_raw'), 'mitigation_depth_raw'),
+        mitigation_threshold: parseFiniteNum(m.get('mitigation_threshold'), 'mitigation_threshold') as typeof V5_1_MITIGATION_THRESHOLD,
+        termination_reason: m.get('termination_reason')! as V5DtfxTerminationReason
+    };
+    validateV5DtfxZoneSummaryRecord(rec);
+    return rec;
+}
+
+export class V51ArtifactAuditor {
+    public static async audit(params: V51AuditInput): Promise<IntegrityAuditResults> {
+        let chronologyValid = true;
+        let identityUnique = true;
+        let inputOutcomeSeparationValid = true;
+        const remarks: string[] = [];
+
+        const fail = (cat: 'chrono' | 'id' | 'sep' | 'other', msg: string): IntegrityAuditResults => {
+            if (cat === 'chrono') chronologyValid = false;
+            if (cat === 'id') identityUnique = false;
+            if (cat === 'sep') inputOutcomeSeparationValid = false;
+            remarks.push(msg);
+            return Object.freeze({
+                passed: false,
+                chronologyValid,
+                identityUnique,
+                inputOutcomeSeparationValid,
+                remarks: Object.freeze([...remarks])
+            });
+        };
+
+        try {
+            if (!Array.isArray(params.rawCandles as unknown) || params.rawCandles.length === 0) {
+                return fail('chrono', 'V5.1 Audit Error: rawCandles must be a non-empty array.');
+            }
+
+            // 1. Parse & validate V5.1 Manifest + DTFX Zone Summary CSV count compatibility
+            const manifest = JSON.parse(params.manifestJson) as DatasetManifest;
+            validateV51ManifestCompatibilityFromCsv(manifest, params.dtfxZoneSummaryCsv);
+
+            if (manifest.timeframe !== '1m' || manifest.buildConfig.sourceIntervalMs !== 60_000) {
+                return fail('chrono', `V5.1 Audit Error: requires '1m' (60000ms), got '${manifest.timeframe}' (${manifest.buildConfig.sourceIntervalMs}).`);
+            }
+            if (!manifest.v5PipelineSettings || !manifest.teacherTimeframes || !manifest.v5OutcomeAndCensoringAccounting || !manifest.zoneLifecycleAccounting) {
+                return fail('other', 'V5.1 Audit Error: manifest missing required V5 pipeline settings or accounting.');
+            }
+
+            const { requireContiguous, include3m5mMtf } = manifest.v5PipelineSettings;
+            const manifestHasMtf = manifest.featureVersion.includes(V5_3M5M_MTF_VERSION);
+            if (manifestHasMtf !== include3m5mMtf) {
+                return fail('sep', `V5.1 Audit Error: manifest featureVersion '${manifest.featureVersion}' disagrees with include3m5mMtf (${include3m5mMtf}).`);
+            }
+            if (params.include3m5mMtf !== undefined && params.include3m5mMtf !== include3m5mMtf) {
+                return fail('sep', `V5.1 Audit Error: include3m5mMtf (${params.include3m5mMtf}) disagrees with manifest (${include3m5mMtf}).`);
+            }
+            const allowGaps = params.allowGaps ?? !requireContiguous;
+            if (params.allowGaps !== undefined && params.allowGaps !== !requireContiguous) {
+                return fail('chrono', `V5.1 Audit Error: allowGaps (${params.allowGaps}) disagrees with requireContiguous (${requireContiguous}).`);
+            }
+            const expectedMinUptime = requireContiguous ? 1.0 : undefined;
+            if (manifest.buildConfig.integrityPolicy.requireMinimumUptimeFraction !== expectedMinUptime) {
+                return fail('chrono', 'V5.1 Audit Error: manifest integrityPolicy.requireMinimumUptimeFraction disagrees with requireContiguous.');
+            }
+
+            const cfg = params.pipelineConfig ?? createV51PipelineConfig({
+                symbol: manifest.symbol,
+                interval: manifest.timeframe,
+                intervalMs: manifest.buildConfig.sourceIntervalMs,
+                include3m5mMtf,
+                requireContiguous
+            });
+            if (cfg.enableBodyFib05Mitigation !== true ||
+                cfg.symbol !== manifest.symbol ||
+                cfg.interval !== manifest.timeframe ||
+                cfg.intervalMs !== manifest.buildConfig.sourceIntervalMs ||
+                Boolean(cfg.mtfConfig) !== include3m5mMtf ||
+                getV5FeatureConfigVersion(cfg) !== manifest.featureVersion ||
+                cfg.requireContiguous !== requireContiguous ||
+                cfg.phlTimeframes.join(',') !== manifest.teacherTimeframes.phl.join(',') ||
+                cfg.dtfxTimeframes.join(',') !== manifest.teacherTimeframes.dtfxStrictCbc.join(',')) {
+                return fail('sep', 'V5.1 Audit Error: supplied pipelineConfig disagrees with manifest contract.');
+            }
+
+            const manifestCand = manifest.v5OutcomeAndCensoringAccounting.candidateAccounting;
+            const manifestReducer = manifest.v5OutcomeAndCensoringAccounting.dtfxReducerSummary;
+            assertV5CandidateAccountingEquations(manifestCand);
+            assertV51DtfxReducerSummary(manifestReducer as V51DtfxReducerSummary);
+
+            const fileNames = getV51FileNames(manifest.symbol, manifest.timeframe);
+            const expectedFiles = [
+                fileNames.continuousFileName,
+                fileNames.lifecycleFileName,
+                fileNames.dtfxZoneSummaryFileName,
+                fileNames.representationFileName,
+                fileNames.strategyEventsFileName
+            ];
+
+            // 2. Verify SHA-256 digests across all 5 CSV files
+            if (!manifest.fileChecksums || Object.keys(manifest.fileChecksums).length !== expectedFiles.length) {
+                return fail('other', 'V5.1 Audit Error: manifest.fileChecksums keys count mismatch.');
+            }
+            const [contSha, lifeSha, sumSha, repSha, evSha] = await Promise.all([
+                computeUtf8Sha256Hex(params.continuousCsv),
+                computeUtf8Sha256Hex(params.lifecycleCsv),
+                computeUtf8Sha256Hex(params.dtfxZoneSummaryCsv),
+                computeUtf8Sha256Hex(params.representationCsv),
+                computeUtf8Sha256Hex(params.strategyEventsCsv)
+            ]);
+            const shaChecks: ReadonlyArray<readonly [string, string]> = [
+                [fileNames.continuousFileName, contSha],
+                [fileNames.lifecycleFileName, lifeSha],
+                [fileNames.dtfxZoneSummaryFileName, sumSha],
+                [fileNames.representationFileName, repSha],
+                [fileNames.strategyEventsFileName, evSha]
+            ];
+            for (const [fName, actualSha] of shaChecks) {
+                const expectedSha = manifest.fileChecksums[fName];
+                if (actualSha !== expectedSha) {
+                    return fail('other', `SHA-256 mismatch on '${fName}': actual ${actualSha} !== manifest ${String(expectedSha)}.`);
+                }
+            }
+
+            // Verify exportAccounting
+            const ea = manifest.exportAccounting;
+            const eaCounts = ea.actualFileRowCounts;
+            if (!eaCounts || Object.keys(eaCounts).length !== expectedFiles.length ||
+                expectedFiles.some(f => !Object.prototype.hasOwnProperty.call(eaCounts, f))) {
+                return fail('other', 'V5.1 Audit Error: exportAccounting.actualFileRowCounts keys mismatch.');
+            }
+            if (ea.rawSourceCandleCount !== ea.acceptedSourceObservationCount + ea.rejectedSourceObservationCount ||
+                ea.acceptedSourceObservationCount !== manifest.acceptedObservationCount ||
+                ea.tierAContinuousObservationCount !== eaCounts[fileNames.continuousFileName] ||
+                ea.tierAEventRepresentationRowCount !== eaCounts[fileNames.representationFileName] ||
+                ea.tierBConfirmedTeacherEventCount !== eaCounts[fileNames.lifecycleFileName] ||
+                ea.tierCOutcomeRowCount !== eaCounts[fileNames.strategyEventsFileName] ||
+                eaCounts[fileNames.representationFileName] !== eaCounts[fileNames.strategyEventsFileName] ||
+                eaCounts[fileNames.strategyEventsFileName] !== manifestCand.eligibleCandidateRows ||
+                eaCounts[fileNames.dtfxZoneSummaryFileName] !== manifestReducer.totalZonesCreated) {
+                return fail('other', 'V5.1 Audit Error: exportAccounting disagrees with actualFileRowCounts or accounting totals.');
+            }
+
+            // 3. Validate rawCandles timeline
+            const rawCandles = params.rawCandles;
+            if (rawCandles.length !== manifest.sourceRowCount || rawCandles.length !== manifest.acceptedObservationCount) {
+                return fail('other', `V5.1 Audit Error: rawCandles length (${rawCandles.length}) !== manifest source/accepted count (${manifest.acceptedObservationCount}).`);
+            }
+            const gridAnchor = rawCandles[0].time;
+            for (let i = 0; i < rawCandles.length; i++) {
+                const c = rawCandles[i];
+                if (!validateCandleOhlcv(c) || c.time < 1e12 || (c.time - gridAnchor) % 60_000 !== 0) {
+                    return fail('chrono', `V5.1 Audit Error: invalid or off-grid raw candle at bar ${i}.`);
+                }
+                if (i > 0) {
+                    const delta = c.time - rawCandles[i - 1].time;
+                    if (delta <= 0) return fail('chrono', `V5.1 Audit Error: non-increasing raw candle timestamp at bar ${i}.`);
+                    if (!allowGaps && delta !== 60_000) {
+                        return fail('chrono', `V5.1 Audit Error: unexpected gap (${delta}ms) at bar ${i} with allowGaps=false.`);
+                    }
+                }
+            }
+
+            // 4. Parse Continuous CSV & verify independent raw-candle 1m + MTF replay
+            const contRows = parseCsvDocumentCRLF(params.continuousCsv);
+            const contHeader = contRows[0] ?? [];
+            const canonicalFeatures = getV5Canonical1mFeatureKeys();
+            const expectedContHeaders = getV5ContinuousColumns(canonicalFeatures, include3m5mMtf);
+
+            if (contHeader.some(c => QUARANTINED_LOWER.has(c.toLowerCase())) ||
+                contHeader.includes('context15m') || contHeader.includes('htf15mDiagnostic') ||
+                contHeader.includes('context1h') || contHeader.includes('htf1hDiagnostic')) {
+                return fail('sep', 'V5.1 Continuous header contains forbidden 15m/1h or Tier C columns.');
+            }
+            if (contHeader.length !== expectedContHeaders.length ||
+                contHeader.some((c, i) => c !== expectedContHeaders[i])) {
+                return fail('sep', 'V5.1 Continuous header does not match exact ordered 150-feature V5 schema.');
+            }
+            if (contRows.length - 1 !== rawCandles.length ||
+                contRows.length - 1 !== eaCounts[fileNames.continuousFileName]) {
+                return fail('other', `V5.1 Continuous row count (${contRows.length - 1}) !== expected (${rawCandles.length}).`);
+            }
+
+            const replayFeatureConfig = validateML1ConfigV6({
+                ...ML1_CONFIG_D,
+                symbol: manifest.symbol,
+                timeframe: '1m',
+                expectedIntervalMs: 60_000,
+                gapDiscontinuityThresholdMs: Math.max(ML1_CONFIG_D.gapDiscontinuityThresholdMs, 60_000 * 5),
+                emaPeriods: [...ML1_CONFIG_D.emaPeriods],
+                atrPeriods: [...ML1_CONFIG_D.atrPeriods],
+                rollingRangePeriods: [...ML1_CONFIG_D.rollingRangePeriods],
+                momentumPeriods: [...ML1_CONFIG_D.momentumPeriods],
+                volumeSmaPeriods: [...ML1_CONFIG_D.volumeSmaPeriods],
+                cciPeriods: [...ML1_CONFIG_D.cciPeriods],
+                volumeCandleSizePeriods: [...ML1_CONFIG_D.volumeCandleSizePeriods],
+                enableVAM: ML1_CONFIG_D.enableVAM,
+                smaPeriods: [...ML1_CONFIG_D.smaPeriods],
+                enableMACD: ML1_CONFIG_D.enableMACD,
+                bbPeriod: ML1_CONFIG_D.bbPeriod,
+                bbStdMult: ML1_CONFIG_D.bbStdMult
+            });
+            let replayFeatureState = createInitialML1FeatureStateV6(replayFeatureConfig);
+            const replayMtfConfig = include3m5mMtf ? buildReplayMtfConfig(manifest.symbol) : null;
+            let replayMtfState: V4MTFState | null = replayMtfConfig ? createInitialV4MTFState(replayMtfConfig) : null;
+
+            const seenObsIds = new Set<string>();
+            const obsIdByBar = new Array<string>(rawCandles.length);
+            const atr14ByBar = new Array<number>(rawCandles.length);
+            const atrValidByBar = new Array<boolean>(rawCandles.length);
+            const fixedOffset = 11;
+            const featCount = canonicalFeatures.length;
+
+            for (let rowIdx = 0; rowIdx < rawCandles.length; rowIdx++) {
+                const cells = contRows[rowIdx + 1];
+                if (!cells || cells.length !== expectedContHeaders.length) {
+                    return fail('other', `V5.1 Continuous row ${rowIdx} column count mismatch.`);
+                }
+                const obsId = cells[0];
+                const expectedObsId = generateObservationId(manifest.symbol, manifest.timeframe, rawCandles[rowIdx].time, V5_DATASET_VERSION);
+                if (!obsId || obsId.trim() === '' || obsId !== expectedObsId || seenObsIds.has(obsId)) {
+                    return fail('id', `V5.1 Continuous row ${rowIdx} invalid/duplicate observation_id '${obsId}'.`);
+                }
+                seenObsIds.add(obsId);
+                obsIdByBar[rowIdx] = obsId;
+
+                const candle = rawCandles[rowIdx];
+                const srcTs = parseIntNonNeg(cells[1], 'source_timestamp');
+                const obsTs = parseIntNonNeg(cells[2], 'observation_timestamp');
+                if (srcTs !== candle.time || obsTs !== srcTs + 60_000) {
+                    return fail('chrono', `V5.1 Continuous row ${rowIdx} timestamp mismatch.`);
+                }
+                const o = parseFiniteNum(cells[3], 'open');
+                const h = parseFiniteNum(cells[4], 'high');
+                const l = parseFiniteNum(cells[5], 'low');
+                const c = parseFiniteNum(cells[6], 'close');
+                const v = parseFiniteNum(cells[7], 'volume');
+                if (Math.abs(o - candle.open) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(h - candle.high) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(l - candle.low) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(c - candle.close) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(v - candle.volume) > V5_REPLAY_TOLERANCE) {
+                    return fail('other', `V5.1 Continuous row ${rowIdx} OHLCV diverges from raw candle.`);
+                }
+                if (cells[8] !== manifest.symbol || cells[9] !== '1m') {
+                    return fail('sep', `V5.1 Continuous row ${rowIdx} symbol/timeframe mismatch.`);
+                }
+
+                const dq = assertExactPlainObject(JSON.parse(cells[10]), 'data_quality', DATA_QUALITY_KEYS);
+                const replayCandle: ML1Candle = Object.freeze({
+                    time: candle.time,
+                    open: candle.open,
+                    high: candle.high,
+                    low: candle.low,
+                    close: candle.close,
+                    volume: candle.volume,
+                    isSynthetic: false as const
+                });
+                const featStep = stepML1FeaturesV6(replayCandle, rowIdx, replayFeatureState, replayFeatureConfig);
+                replayFeatureState = featStep.nextState;
+                const expectedDq = extractDataQuality(featStep.observation);
+                for (const dk of DATA_QUALITY_KEYS) {
+                    if (dq[dk] !== expectedDq[dk]) {
+                        return fail('other', `V5.1 Continuous row ${rowIdx} data_quality.${dk} diverges from replay.`);
+                    }
+                }
+                if (dq['isSourceValid'] !== true) {
+                    return fail('other', `V5.1 Continuous row ${rowIdx} data_quality.isSourceValid !== true.`);
+                }
+
+                for (let f = 0; f < featCount; f++) {
+                    const fk = canonicalFeatures[f];
+                    const parsedVal = parseFiniteNum(cells[fixedOffset + f], fk);
+                    const parsedValid = parseBoolCell(cells[fixedOffset + featCount + f], `valid_${fk}`);
+                    const expVal = featStep.observation.features[fk];
+                    const expValid = featStep.observation.validity[fk];
+                    if (!Number.isFinite(expVal) || Math.abs(parsedVal - expVal) > V5_REPLAY_TOLERANCE) {
+                        return fail('other', `V5.1 Continuous row ${rowIdx} feature '${fk}' diverges from replay.`);
+                    }
+                    if (parsedValid !== expValid) {
+                        return fail('other', `V5.1 Continuous row ${rowIdx} validity 'valid_${fk}' diverges from replay.`);
+                    }
+                }
+                atr14ByBar[rowIdx] = featStep.observation.features['ATR_14'];
+                atrValidByBar[rowIdx] = featStep.observation.validity['ATR_14'] === true;
+
+                if (include3m5mMtf && replayMtfState !== null && replayMtfConfig !== null) {
+                    const combined = stepV4MTFCombined(replayCandle, true, replayMtfState, replayMtfConfig, rowIdx);
+                    replayMtfState = combined.nextState;
+                    const expectedAligned = alignV4MTFContext(obsTs, manifest.symbol, replayMtfState, replayMtfConfig);
+                    validateHtfJsonPair(
+                        cells[cells.length - 4],
+                        cells[cells.length - 3],
+                        '3m',
+                        obsTs,
+                        expectedAligned.context3m,
+                        replayMtfState.state3m.aggregation.lastDiagnostic
+                    );
+                    validateHtfJsonPair(
+                        cells[cells.length - 2],
+                        cells[cells.length - 1],
+                        '5m',
+                        obsTs,
+                        expectedAligned.context5m,
+                        replayMtfState.state5m.aggregation.lastDiagnostic
+                    );
+                }
+            }
+
+            // 5. V5.1 ZoneLifecycle CSV audit + timeline + native indices + transactional sequence accumulator
+            const continuousBaseTimestamps = rawCandles.map(c => c.time);
+            const nativeTimelineByTf: Record<V5ZoneTimeframe, number[]> = {
+                '1m': buildCompletedNativeIndexTimeline(continuousBaseTimestamps, 60_000, 60_000, allowGaps),
+                '3m': buildCompletedNativeIndexTimeline(continuousBaseTimestamps, 180_000, 60_000, allowGaps),
+                '5m': buildCompletedNativeIndexTimeline(continuousBaseTimestamps, 300_000, 60_000, allowGaps)
+            };
+
+            const lifeRows = parseCsvDocumentCRLF(params.lifecycleCsv);
+            const lifeHdr = lifeRows[0] ?? [];
+            if (lifeHdr.length !== V5_1_ZONE_LIFECYCLE_COLUMNS.length ||
+                lifeHdr.some((c, i) => c !== String(V5_1_ZONE_LIFECYCLE_COLUMNS[i]))) {
+                return fail('other', 'V5.1 ZoneLifecycle CSV header mismatch.');
+            }
+            if (lifeRows.length - 1 !== eaCounts[fileNames.lifecycleFileName]) {
+                return fail('other', `V5.1 ZoneLifecycle row count (${lifeRows.length - 1}) !== manifest (${eaCounts[fileNames.lifecycleFileName]}).`);
+            }
+
+            const lifeAccum = new V51IncrementalLifecycleAccumulator();
+            const seenLifecycleIds = new Set<string>();
+            const phlByBar = new Map<number, V51ZoneLifecycleRecord[]>();
+            const dtfxByBar = new Map<number, V51ZoneLifecycleRecord[]>();
+            const phlCreatedBarByZoneId = new Map<string, number>();
+            const phlTerminalByZoneIdPre = new Map<string, { bar: number; eventType: 'BROKEN' | 'SUPERSEDED' | 'GAP_RESET' }>();
+            const phlEvictedByZoneIdPre = new Map<string, number>();
+            const phlRetestByEpisodeId = new Map<string, {
+                readonly zoneId: string;
+                readonly bar: number;
+                readonly tf: V5ZoneTimeframe;
+                readonly side: V5ZoneSide;
+                readonly dir: V5Direction;
+                readonly retestCount: number;
+            }>();
+            const mitDemandDeltaAtBar = new Int32Array(rawCandles.length);
+            const mitSupplyDeltaAtBar = new Int32Array(rawCandles.length);
+
+            for (let r = 1; r < lifeRows.length; r++) {
+                const cells = lifeRows[r];
+                if (!cells || cells.length !== V5_1_ZONE_LIFECYCLE_COLUMNS.length) {
+                    return fail('other', `V5.1 ZoneLifecycle row ${r} column count mismatch.`);
+                }
+                const rec = parseV51LifecycleRecordRow(cells);
+                if (rec.symbol !== manifest.symbol) {
+                    return fail('sep', `V5.1 ZoneLifecycle row ${r} symbol '${rec.symbol}' !== '${manifest.symbol}'.`);
+                }
+                if (seenLifecycleIds.has(rec.lifecycleId)) {
+                    return fail('id', `Duplicate lifecycleId '${rec.lifecycleId}'.`);
+                }
+                seenLifecycleIds.add(rec.lifecycleId);
+
+                if (rec.createdBaseBarIndex < 0 || rec.createdBaseBarIndex >= rawCandles.length ||
+                    rec.confirmationBaseBarIndex < 0 || rec.confirmationBaseBarIndex >= rawCandles.length) {
+                    return fail('chrono', `Lifecycle bar index out of range on '${rec.lifecycleId}'.`);
+                }
+                if (rec.createdConfirmationTimestamp !== continuousBaseTimestamps[rec.createdBaseBarIndex] ||
+                    rec.confirmationTimestamp !== continuousBaseTimestamps[rec.confirmationBaseBarIndex]) {
+                    return fail('chrono', `Lifecycle timestamp/bar mismatch on '${rec.lifecycleId}'.`);
+                }
+
+                const tfTimeline = nativeTimelineByTf[rec.zoneTimeframe];
+                const expectedCreatedNative = tfTimeline[rec.createdBaseBarIndex];
+                const confLookupIdx = rec.eventType === 'GAP_RESET'
+                    ? rec.confirmationBaseBarIndex - 1
+                    : rec.confirmationBaseBarIndex;
+                const expectedConfNative = tfTimeline[confLookupIdx];
+                if (expectedCreatedNative === undefined || expectedCreatedNative < 0 || rec.createdNativeBarIndex !== expectedCreatedNative ||
+                    expectedConfNative === undefined || expectedConfNative < 0 || rec.confirmationNativeBarIndex !== expectedConfNative ||
+                    rec.zoneAgeNativeBars !== expectedConfNative - expectedCreatedNative) {
+                    return fail('chrono', `Native bar index/age mismatch on '${rec.lifecycleId}'.`);
+                }
+
+                lifeAccum.push(rec);
+
+                const bucket = rec.source === 'PHL' ? phlByBar : dtfxByBar;
+                const list = bucket.get(rec.confirmationBaseBarIndex);
+                if (list) list.push(rec);
+                else bucket.set(rec.confirmationBaseBarIndex, [rec]);
+
+                if (rec.source === 'PHL') {
+                    if (rec.phlLegId !== null) {
+                        return fail('other', `PHL lifecycle row '${rec.lifecycleId}' must have null phlLegId.`);
+                    }
+                    if (rec.eventType === 'CREATED') {
+                        if (phlCreatedBarByZoneId.has(rec.zoneId)) {
+                            return fail('id', `Duplicate PHL CREATED for '${rec.zoneId}'.`);
+                        }
+                        phlCreatedBarByZoneId.set(rec.zoneId, rec.confirmationBaseBarIndex);
+                    } else if (rec.eventType === 'RETESTED') {
+                        if (!rec.retestEpisodeId || phlRetestByEpisodeId.has(rec.retestEpisodeId)) {
+                            return fail('id', `Duplicate or missing PHL retestEpisodeId '${String(rec.retestEpisodeId)}'.`);
+                        }
+                        phlRetestByEpisodeId.set(rec.retestEpisodeId, {
+                            zoneId: rec.zoneId,
+                            bar: rec.confirmationBaseBarIndex,
+                            tf: rec.zoneTimeframe,
+                            side: rec.zoneSide,
+                            dir: rec.zoneDirection,
+                            retestCount: rec.retestCount
+                        });
+                    } else if (rec.eventType === 'EVICTED') {
+                        if (phlTerminalByZoneIdPre.has(rec.zoneId) || phlEvictedByZoneIdPre.has(rec.zoneId)) {
+                            return fail('other', `Duplicate/contradictory PHL EVICTED for '${rec.zoneId}'.`);
+                        }
+                        phlEvictedByZoneIdPre.set(rec.zoneId, rec.confirmationBaseBarIndex);
+                    } else if (rec.eventType === 'BROKEN' || rec.eventType === 'SUPERSEDED' || rec.eventType === 'GAP_RESET') {
+                        if (phlTerminalByZoneIdPre.has(rec.zoneId) || phlEvictedByZoneIdPre.has(rec.zoneId)) {
+                            return fail('other', `Duplicate/contradictory PHL terminal for '${rec.zoneId}'.`);
+                        }
+                        phlTerminalByZoneIdPre.set(rec.zoneId, { bar: rec.confirmationBaseBarIndex, eventType: rec.eventType });
+                    }
+                } else {
+                    if (rec.eventType === 'MITIGATED') {
+                        // Independent raw-candle verification of body-fib05 mitigation (rejects wick-only tampering!)
+                        const mc = rawCandles[rec.confirmationBaseBarIndex];
+                        const brokeOnBar = rec.zoneDirection === 'bull' ? mc.close < rec.zoneBot : mc.close > rec.zoneTop;
+                        if (brokeOnBar) {
+                            return fail('other', `DTFX MITIGATED '${rec.lifecycleId}' violates BROKEN precedence on candle close.`);
+                        }
+                        const evalMit = evaluateV5BodyMitigation({
+                            zoneDirection: rec.zoneDirection,
+                            zoneTop: rec.zoneTop,
+                            zoneBot: rec.zoneBot,
+                            fib05: (rec.zoneTop + rec.zoneBot) * 0.5,
+                            open: mc.open,
+                            close: mc.close
+                        });
+                        if (!evalMit.mitigated ||
+                            Math.abs(evalMit.bodyExtreme - rec.bodyMitigationPrice!) > V5_REPLAY_TOLERANCE ||
+                            Math.abs(evalMit.bodyDepthRaw - rec.mitigationDepthRaw!) > V5_REPLAY_TOLERANCE) {
+                            return fail('other', `DTFX MITIGATED '${rec.lifecycleId}' fails independent raw-candle body-fib05 verification.`);
+                        }
+                        if (rec.zoneSide === 'DEMAND') mitDemandDeltaAtBar[rec.confirmationBaseBarIndex]++;
+                        else mitSupplyDeltaAtBar[rec.confirmationBaseBarIndex]++;
+                    } else if (rec.eventType === 'BROKEN') {
+                        const bc = rawCandles[rec.confirmationBaseBarIndex];
+                        const brokeOnBar = rec.zoneDirection === 'bull' ? bc.close < rec.zoneBot : bc.close > rec.zoneTop;
+                        if (!brokeOnBar) {
+                            return fail('other', `DTFX BROKEN '${rec.lifecycleId}' candle close did not break zone bounds.`);
+                        }
+                    }
+                }
+            }
+
+            // Reconcile incremental lifecycle accounting with manifest.zoneLifecycleAccounting
+            const lifeSummary = lifeAccum.getSummary();
+            const mLife = manifest.zoneLifecycleAccounting;
+            if (!mLife.dtfxLegEndedByTimeframe ||
+                lifeSummary.dtfxCreatedCount !== mLife.dtfxCreatedCount ||
+                lifeSummary.dtfxRetestedCount !== mLife.dtfxRetestedCount ||
+                lifeSummary.dtfxBrokenCount !== mLife.dtfxBrokenCount ||
+                lifeSummary.dtfxMitigatedCount !== mLife.dtfxMitigatedCount ||
+                lifeSummary.dtfxEvictedCount !== mLife.dtfxEvictedCount ||
+                lifeSummary.dtfxGapResetCount !== mLife.dtfxGapResetCount ||
+                lifeSummary.dtfxLegEndedCount !== mLife.dtfxLegEndedCount ||
+                lifeSummary.dtfxLegEndedByTimeframe['1m'] !== mLife.dtfxLegEndedByTimeframe['1m'] ||
+                lifeSummary.dtfxLegEndedByTimeframe['3m'] !== mLife.dtfxLegEndedByTimeframe['3m'] ||
+                lifeSummary.dtfxLegEndedByTimeframe['5m'] !== mLife.dtfxLegEndedByTimeframe['5m'] ||
+                lifeSummary.phlCreatedCount !== mLife.phlCreatedCount ||
+                lifeSummary.phlRetestedCount !== mLife.phlRetestedCount ||
+                lifeSummary.phlBrokenCount !== mLife.phlBrokenCount ||
+                lifeSummary.phlEvictedCount !== mLife.phlEvictedCount ||
+                lifeSummary.phlSupersededCount !== mLife.phlSupersededCount ||
+                lifeSummary.phlGapResetCount !== mLife.phlGapResetCount) {
+                return fail('other', 'V5.1 ZoneLifecycle accounting disagrees with manifest.zoneLifecycleAccounting.');
+            }
+
+            for (const [epId, ep] of phlRetestByEpisodeId.entries()) {
+                const cBar = phlCreatedBarByZoneId.get(ep.zoneId);
+                if (cBar === undefined || ep.bar <= cBar) {
+                    return fail('chrono', `PHL RETESTED '${epId}' lacks prior CREATED or predates creation.`);
+                }
+                const term = phlTerminalByZoneIdPre.get(ep.zoneId);
+                if (term && ep.bar >= term.bar) {
+                    return fail('chrono', `PHL RETESTED '${epId}' occurs on/after terminal '${term.eventType}'.`);
+                }
+                const evBar = phlEvictedByZoneIdPre.get(ep.zoneId);
+                if (evBar !== undefined && ep.bar >= evBar) {
+                    return fail('chrono', `PHL RETESTED '${epId}' occurs on/after EVICTED bar ${evBar}.`);
+                }
+            }
+            for (const [zId, terminal] of phlTerminalByZoneIdPre.entries()) {
+                const cBar = phlCreatedBarByZoneId.get(zId);
+                if (cBar === undefined || terminal.bar <= cBar) {
+                    return fail('chrono', `PHL terminal '${terminal.eventType}' for '${zId}' precedes creation.`);
+                }
+            }
+            for (const [zId, evBar] of phlEvictedByZoneIdPre.entries()) {
+                const cBar = phlCreatedBarByZoneId.get(zId);
+                if (cBar === undefined || evBar < cBar) {
+                    return fail('chrono', `PHL EVICTED for '${zId}' lacks CREATED or precedes creation.`);
+                }
+            }
+            if (phlRetestByEpisodeId.size !== manifestCand.totalCandidateEvents) {
+                return fail('other', `PHL RETESTED count (${phlRetestByEpisodeId.size}) !== manifest totalCandidateEvents (${manifestCand.totalCandidateEvents}).`);
+            }
+
+            // 6. Independent reducer + raw-candle surviving body-depth replay & DtfxZoneSummary verification
+            const activeLegByTf: Record<V5ZoneTimeframe, string | null> = { '1m': null, '3m': null, '5m': null };
+            const phlZoneTerminals = new Map<string, {
+                readonly bar: number;
+                readonly reason: 'PHL_LEG_BROKEN' | 'PHL_LEG_SUPERSEDED' | 'GAP_RESET';
+            }>();
+            const phlEvictedByZoneId = new Map<string, number>();
+            const reducer = new V5DtfxZoneLifecycleReducer();
+
+            const phlPhaseRank: Record<string, number> = {
+                RETESTED: 0,
+                GAP_RESET: 1,
+                EVICTED: 2,
+                BROKEN: 2,
+                SUPERSEDED: 2,
+                CREATED: 3
+            };
+            const dtfxPhaseRank: Record<string, number> = {
+                LEG_ENDED: 0,
+                BROKEN: 1,
+                GAP_RESET: 1,
+                CREATED: 2,
+                RETESTED: 3,
+                MITIGATED: 4,
+                EVICTED: 5
+            };
+            const orderedPhlBars = [...phlByBar.keys()].sort((a, b) => a - b);
+            const phlReplayMap = new Map<number, V51ZoneLifecycleRecord[]>();
+            for (const b of orderedPhlBars) {
+                phlReplayMap.set(
+                    b,
+                    [...phlByBar.get(b)!].sort((x, y) =>
+                        (phlPhaseRank[x.eventType] ?? 9) - (phlPhaseRank[y.eventType] ?? 9) || x.zoneId.localeCompare(y.zoneId)
+                    )
+                );
+            }
+
+            const activeDtfxZones = new Map<string, {
+                readonly zoneDirection: V5Direction;
+                readonly zoneTop: number;
+                readonly zoneBot: number;
+                readonly fib05: number;
+                readonly createdBaseBarIndex: number;
+            }>();
+
+            for (let b = 0; b < rawCandles.length; b++) {
+                const phlEvents = phlReplayMap.get(b) ?? [];
+                for (const tf of ['1m', '3m', '5m'] as const) {
+                    const tfPhl = phlEvents.filter(ev => ev.zoneTimeframe === tf);
+                    const sameBarTerminatedIds = new Set<string>();
+                    for (const ev of tfPhl) {
+                        if (ev.eventType === 'RETESTED') {
+                            if (phlEvictedByZoneId.has(ev.zoneId) || phlZoneTerminals.has(ev.zoneId)) {
+                                return fail('other', `PHL RETESTED after terminal/eviction on '${ev.zoneId}'.`);
+                            }
+                        }
+                    }
+                    const gapEv = tfPhl.find(ev => ev.eventType === 'GAP_RESET');
+                    if (gapEv) {
+                        activeLegByTf[tf] = null;
+                        if (phlZoneTerminals.has(gapEv.zoneId) || phlEvictedByZoneId.has(gapEv.zoneId)) {
+                            return fail('other', `Duplicate/contradictory PHL terminal for '${gapEv.zoneId}'.`);
+                        }
+                        phlZoneTerminals.set(gapEv.zoneId, { bar: b, reason: 'GAP_RESET' });
+                        sameBarTerminatedIds.add(gapEv.zoneId);
+                        continue;
+                    }
+                    for (const ev of tfPhl) {
+                        if (ev.eventType === 'EVICTED') {
+                            if (phlZoneTerminals.has(ev.zoneId) || phlEvictedByZoneId.has(ev.zoneId)) {
+                                return fail('other', `Duplicate/contradictory PHL EVICTED for '${ev.zoneId}'.`);
+                            }
+                            phlEvictedByZoneId.set(ev.zoneId, b);
+                            sameBarTerminatedIds.add(ev.zoneId);
+                            if (activeLegByTf[tf] === ev.zoneId) activeLegByTf[tf] = null;
+                        } else if (ev.eventType === 'BROKEN' || ev.eventType === 'SUPERSEDED') {
+                            if (phlZoneTerminals.has(ev.zoneId) || phlEvictedByZoneId.has(ev.zoneId)) {
+                                return fail('other', `Duplicate/contradictory PHL terminal for '${ev.zoneId}'.`);
+                            }
+                            phlZoneTerminals.set(ev.zoneId, {
+                                bar: b,
+                                reason: ev.eventType === 'BROKEN' ? 'PHL_LEG_BROKEN' : 'PHL_LEG_SUPERSEDED'
+                            });
+                            sameBarTerminatedIds.add(ev.zoneId);
+                            if (activeLegByTf[tf] === ev.zoneId) activeLegByTf[tf] = null;
+                        }
+                    }
+                    for (const ev of tfPhl) {
+                        if (ev.eventType === 'CREATED' && !sameBarTerminatedIds.has(ev.zoneId) && activeLegByTf[tf] === null) {
+                            activeLegByTf[tf] = ev.zoneId;
+                        }
+                    }
+                }
+
+                const candleB = rawCandles[b];
+                const dtfxEvents = (dtfxByBar.get(b) ?? [])
+                    .slice()
+                    .sort((a, z) =>
+                        a.confirmationBaseBarIndex - z.confirmationBaseBarIndex ||
+                        a.zoneTimeframe.localeCompare(z.zoneTimeframe) ||
+                        (dtfxPhaseRank[a.eventType] ?? 9) - (dtfxPhaseRank[z.eventType] ?? 9) ||
+                        a.lifecycleId.localeCompare(z.lifecycleId)
+                    )
+                    .map(ev => {
+                        if (ev.eventType === 'MITIGATED') {
+                            return Object.freeze({
+                                ...ev,
+                                eventOpenPrice: candleB.open,
+                                eventClosePrice: candleB.close,
+                                bodyMitigationPrice: ev.bodyMitigationPrice,
+                                bodyMitigationDepthRaw: ev.mitigationDepthRaw
+                            });
+                        }
+                        return ev;
+                    });
+                reducer.applyEvents(dtfxEvents, activeLegByTf);
+
+                for (const ev of dtfxEvents) {
+                    if (ev.eventType === 'CREATED') {
+                        activeDtfxZones.set(ev.zoneId, {
+                            zoneDirection: ev.zoneDirection,
+                            zoneTop: ev.zoneTop,
+                            zoneBot: ev.zoneBot,
+                            fib05: (ev.zoneTop + ev.zoneBot) * 0.5,
+                            createdBaseBarIndex: ev.createdBaseBarIndex
+                        });
+                    } else if (ev.eventType === 'BROKEN' || ev.eventType === 'MITIGATED' ||
+                        ev.eventType === 'LEG_ENDED' || ev.eventType === 'GAP_RESET' || ev.eventType === 'EVICTED') {
+                        activeDtfxZones.delete(ev.zoneId);
+                    }
+                }
+
+                for (const [zId, zMeta] of activeDtfxZones.entries()) {
+                    if (b > zMeta.createdBaseBarIndex) {
+                        const broke = zMeta.zoneDirection === 'bull'
+                            ? candleB.close < zMeta.zoneBot
+                            : candleB.close > zMeta.zoneTop;
+                        if (broke) {
+                            return fail('other', `Surviving zone '${zId}' broke on bar ${b} without BROKEN event.`);
+                        }
+                        const mit = evaluateV5BodyMitigation({
+                            zoneDirection: zMeta.zoneDirection,
+                            zoneTop: zMeta.zoneTop,
+                            zoneBot: zMeta.zoneBot,
+                            fib05: zMeta.fib05,
+                            open: candleB.open,
+                            close: candleB.close
+                        });
+                        if (mit.mitigated) {
+                            return fail('other', `Surviving zone '${zId}' reached body-fib05 on bar ${b} without MITIGATED event.`);
+                        }
+                        reducer.recordSurvivingBarBodyDepth(zId, mit.bodyDepthRaw, b, candleB.time);
+                    }
+                }
+            }
+            const lastBarIndex = rawCandles.length - 1;
+            reducer.finalizeEndOfStream(lastBarIndex, rawCandles[lastBarIndex].time);
+
+            const replayedV51Summary = reducer.getV51Summary();
+            const reducerFields = [
+                'totalZonesCreated',
+                'zonesCompletedBrokenBeforeBoundary',
+                'zonesCompletedMitigated',
+                'zonesCensoredByLegEnded',
+                'zonesCensoredByGapReset',
+                'zonesCensoredByEviction',
+                'zonesCensoredByEndOfStream',
+                'zonesWithRetestInteractionCount',
+                'crossLegLifecycleOrOutcomeCount'
+            ] as const;
+            for (const k of reducerFields) {
+                if (replayedV51Summary[k] !== manifestReducer[k]) {
+                    return fail('other', `V5.1 DTFX reducer replay mismatch on '${k}': replayed ${replayedV51Summary[k]} !== manifest ${manifestReducer[k]}.`);
+                }
+            }
+
+            // Reconcile V5_DtfxZoneSummary.csv against replayed summaries & raw candles
+            const sumRows = parseCsvDocumentCRLF(params.dtfxZoneSummaryCsv);
+            const sumHdr = sumRows[0] ?? [];
+            if (sumHdr.length !== V5_1_DTFX_ZONE_SUMMARY_COLUMNS.length ||
+                sumHdr.some((c, i) => c !== String(V5_1_DTFX_ZONE_SUMMARY_COLUMNS[i]))) {
+                return fail('other', 'V5_DtfxZoneSummary.csv header mismatch.');
+            }
+            const expectedSummaries = reducer.getV51ZoneSummaries();
+            if (sumRows.length - 1 !== expectedSummaries.length) {
+                return fail('other', `V5_DtfxZoneSummary.csv row count (${sumRows.length - 1}) !== expected (${expectedSummaries.length}).`);
+            }
+            const expectedSummaryById = new Map<string, V5DtfxZoneSummaryRecord>();
+            for (const es of expectedSummaries) expectedSummaryById.set(es.zoneId, es);
+            const seenSummaryZoneIds = new Set<string>();
+
+            for (let r = 1; r < sumRows.length; r++) {
+                const cells = sumRows[r];
+                if (!cells || cells.length !== V5_1_DTFX_ZONE_SUMMARY_COLUMNS.length) {
+                    return fail('other', `V5_DtfxZoneSummary row ${r} column count mismatch.`);
+                }
+                const sRec = parseV51SummaryRecordRow(cells);
+                if (seenSummaryZoneIds.has(sRec.zoneId)) {
+                    return fail('id', `Duplicate zoneId '${sRec.zoneId}' in V5_DtfxZoneSummary.csv.`);
+                }
+                seenSummaryZoneIds.add(sRec.zoneId);
+
+                const exp = expectedSummaryById.get(sRec.zoneId);
+                if (!exp) {
+                    return fail('other', `V5_DtfxZoneSummary contains unknown zoneId '${sRec.zoneId}'.`);
+                }
+                if (sRec.symbol !== exp.symbol ||
+                    sRec.phlLegId !== exp.phlLegId ||
+                    sRec.zoneTimeframe !== exp.zoneTimeframe ||
+                    sRec.zoneSide !== exp.zoneSide ||
+                    sRec.zoneDirection !== exp.zoneDirection ||
+                    Math.abs(sRec.zoneTop - exp.zoneTop) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(sRec.zoneBot - exp.zoneBot) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(sRec.fib05 - exp.fib05) > V5_REPLAY_TOLERANCE ||
+                    sRec.createdBaseBarIndex !== exp.createdBaseBarIndex ||
+                    sRec.createdConfirmationTimestamp !== exp.createdConfirmationTimestamp ||
+                    sRec.terminalBaseBarIndex !== exp.terminalBaseBarIndex ||
+                    sRec.terminalTimestamp !== exp.terminalTimestamp ||
+                    sRec.retestCountWithinLeg !== exp.retestCountWithinLeg ||
+                    sRec.mitigation_status !== exp.mitigation_status ||
+                    sRec.is_mitigated !== exp.is_mitigated ||
+                    sRec.mitigated_base_bar_index !== exp.mitigated_base_bar_index ||
+                    sRec.mitigated_timestamp !== exp.mitigated_timestamp ||
+                    Math.abs(sRec.mitigation_depth_raw - exp.mitigation_depth_raw) > V5_REPLAY_TOLERANCE ||
+                    sRec.mitigation_threshold !== exp.mitigation_threshold ||
+                    sRec.termination_reason !== exp.termination_reason) {
+                    return fail('other', `V5_DtfxZoneSummary mismatch vs independent raw-candle replay on '${sRec.zoneId}'.`);
+                }
+            }
+
+            // Compute cumulative causal mitigation counts up to & including each bar
+            const cumMitDemandAtBar = new Int32Array(rawCandles.length);
+            const cumMitSupplyAtBar = new Int32Array(rawCandles.length);
+            for (let b = 0, d = 0, s = 0; b < rawCandles.length; b++) {
+                d += mitDemandDeltaAtBar[b];
+                s += mitSupplyDeltaAtBar[b];
+                cumMitDemandAtBar[b] = d;
+                cumMitSupplyAtBar[b] = s;
+            }
+
+            // 7. V5.1 Representation & StrategyEvents Headers, Zero Tier C Leakage, Parity & Outcomes
+            const repRows = parseCsvDocumentCRLF(params.representationCsv);
+            const evRows = parseCsvDocumentCRLF(params.strategyEventsCsv);
+            const repHdr = repRows[0] ?? [];
+            const evHdr = evRows[0] ?? [];
+
+            if (repHdr.length !== V5_1_REPRESENTATION_COLUMNS.length ||
+                repHdr.some((c, i) => c !== String(V5_1_REPRESENTATION_COLUMNS[i]))) {
+                return fail('sep', 'V5.1 Representation header mismatch.');
+            }
+            assertV51RepresentationZeroTierCLeakage(repHdr);
+
+            if (evHdr.length !== V5_1_STRATEGY_EVENT_COLUMNS.length ||
+                evHdr.some((c, i) => c !== String(V5_1_STRATEGY_EVENT_COLUMNS[i]))) {
+                return fail('chrono', 'V5.1 StrategyEvents header mismatch.');
+            }
+
+            const repDataCount = repRows.length - 1;
+            const evDataCount = evRows.length - 1;
+            if (repDataCount !== evDataCount ||
+                repDataCount !== manifestCand.eligibleCandidateRows ||
+                repDataCount !== eaCounts[fileNames.representationFileName] ||
+                evDataCount !== eaCounts[fileNames.strategyEventsFileName]) {
+                return fail('other', `V5.1 Representation/StrategyEvents row count mismatch (rep=${repDataCount}, ev=${evDataCount}, manifest=${manifestCand.eligibleCandidateRows}).`);
+            }
+
+            const seenEventIds = new Set<string>();
+            let completedAll = 0;
+            let partiallyCensored = 0;
+            let fullyCensored = 0;
+            const countsByTf: Record<V5ZoneTimeframe, number> = { '1m': 0, '3m': 0, '5m': 0 };
+
+            for (let r = 1; r <= evDataCount; r++) {
+                const repCells = repRows[r];
+                const evCells = evRows[r];
+                if (!repCells || repCells.length !== V5_1_REPRESENTATION_COLUMNS.length) {
+                    return fail('sep', `V5.1 Representation row ${r} column count mismatch.`);
+                }
+                if (!evCells || evCells.length !== V5_1_STRATEGY_EVENT_COLUMNS.length) {
+                    return fail('other', `V5.1 StrategyEvents row ${r} column count mismatch.`);
+                }
+
+                const repMap = new Map<string, string>();
+                for (let c = 0; c < V5_1_REPRESENTATION_COLUMNS.length; c++) {
+                    repMap.set(String(V5_1_REPRESENTATION_COLUMNS[c]), repCells[c]);
+                }
+                const evMap = new Map<string, string>();
+                for (let c = 0; c < V5_1_STRATEGY_EVENT_COLUMNS.length; c++) {
+                    evMap.set(String(V5_1_STRATEGY_EVENT_COLUMNS[c]), evCells[c]);
+                }
+
+                for (const colKey of V5_1_REPRESENTATION_COLUMNS) {
+                    const col = String(colKey);
+                    if (repMap.get(col) !== evMap.get(col)) {
+                        return fail('sep', `1:1 parity mismatch on column '${col}' at row ${r}.`);
+                    }
+                }
+
+                const eventId = evMap.get('v5_event_id')!;
+                if (!eventId || eventId.trim() === '' || seenEventIds.has(eventId)) {
+                    return fail('id', `Invalid or duplicate v5_event_id '${eventId}' at row ${r}.`);
+                }
+                seenEventIds.add(eventId);
+
+                if (evMap.get('symbol') !== manifest.symbol || evMap.get('timeframe') !== '1m' ||
+                    evMap.get('event_role') !== 'TRADE_CANDIDATE' || evMap.get('outcome_eligible') !== 'true') {
+                    return fail('sep', `Invalid symbol/timeframe/role/eligibility on '${eventId}'.`);
+                }
+
+                const phlTf = evMap.get('v5_phl_timeframe') as V5ZoneTimeframe;
+                if (phlTf !== '1m' && phlTf !== '3m' && phlTf !== '5m') {
+                    return fail('other', `Invalid v5_phl_timeframe '${String(phlTf)}' on '${eventId}'.`);
+                }
+                countsByTf[phlTf]++;
+
+                const phlSide = evMap.get('v5_phl_zone_side')!;
+                const phlDir = evMap.get('v5_phl_direction')!;
+                if ((phlSide === 'PHL_BUY_ZONE' && phlDir !== 'bull') ||
+                    (phlSide === 'PHL_SELL_ZONE' && phlDir !== 'bear') ||
+                    (phlSide !== 'PHL_BUY_ZONE' && phlSide !== 'PHL_SELL_ZONE')) {
+                    return fail('other', `Invalid PHL zone side/direction on '${eventId}'.`);
+                }
+
+                const confBar = parseIntNonNeg(evMap.get('v5_confirmation_bar_index'), 'v5_confirmation_bar_index');
+                const confTs = parseIntNonNeg(evMap.get('v5_confirmation_timestamp'), 'v5_confirmation_timestamp');
+                if (confBar >= rawCandles.length || confTs !== rawCandles[confBar].time) {
+                    return fail('chrono', `Confirmation bar/timestamp mismatch on '${eventId}'.`);
+                }
+                if (evMap.get('tierA_observation_id') !== obsIdByBar[confBar]) {
+                    return fail('id', `tierA_observation_id mismatch on '${eventId}'.`);
+                }
+
+                // Causal inclusive body-fib05 mitigation counts
+                const mitDem = parseIntNonNeg(repMap.get('v5_historical_mitigated_demand_count'), 'v5_historical_mitigated_demand_count');
+                const mitSup = parseIntNonNeg(repMap.get('v5_historical_mitigated_supply_count'), 'v5_historical_mitigated_supply_count');
+                if (mitDem !== cumMitDemandAtBar[confBar] || mitSup !== cumMitSupplyAtBar[confBar]) {
+                    return fail(
+                        'sep',
+                        `Causal mitigation count mismatch on '${eventId}' at bar ${confBar}: got (${mitDem}, ${mitSup}), expected (${cumMitDemandAtBar[confBar]}, ${cumMitSupplyAtBar[confBar]}).`
+                    );
+                }
+
+                const tierAAtr = parseFiniteNum(evMap.get('tierA_atr_14'), 'tierA_atr_14');
+                const atrAtConf = parseFiniteNum(evMap.get('atr_at_confirmation'), 'atr_at_confirmation');
+                if (!atrValidByBar[confBar] ||
+                    tierAAtr <= 0 ||
+                    Math.abs(tierAAtr - atr14ByBar[confBar]) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(atrAtConf - tierAAtr) > V5_REPLAY_TOLERANCE) {
+                    return fail('other', `ATR mismatch or unwarmed ATR on '${eventId}'.`);
+                }
+
+                const entryBar = parseIntNonNeg(evMap.get('entry_bar_index'), 'entry_bar_index');
+                const entryTime = parseIntNonNeg(evMap.get('entry_time'), 'entry_time');
+                const entryPrice = parseFiniteNum(evMap.get('entry_price'), 'entry_price');
+                if (entryBar !== confBar + 1 || entryBar >= rawCandles.length ||
+                    entryTime !== rawCandles[entryBar].time || entryTime <= confTs ||
+                    Math.abs(entryPrice - rawCandles[entryBar].open) > V5_REPLAY_TOLERANCE) {
+                    return fail('chrono', `Entry bar/time/price mismatch on '${eventId}'.`);
+                }
+
+                const isBull = phlDir === 'bull';
+                const stopDist = atrAtConf * V5_STOP_ATR_MULT;
+                const targetDist = stopDist * V5_TARGET_R_MULT;
+                const expStop = isBull ? entryPrice - stopDist : entryPrice + stopDist;
+                const expTarget = isBull ? entryPrice + targetDist : entryPrice - targetDist;
+                const stopPrice = parseFiniteNum(evMap.get('stop_price'), 'stop_price');
+                const targetPrice = parseFiniteNum(evMap.get('target_price'), 'target_price');
+                if (Math.abs(stopPrice - expStop) > V5_REPLAY_TOLERANCE ||
+                    Math.abs(targetPrice - expTarget) > V5_REPLAY_TOLERANCE) {
+                    return fail('other', `Stop/target price mismatch on '${eventId}'.`);
+                }
+
+                const phlZoneId = evMap.get('v5_phl_zone_id')!;
+                const phlRetestEpisodeId = evMap.get('v5_phl_retest_episode_id')!;
+                const phlRetestCount = parseIntNonNeg(evMap.get('v5_phl_retest_count'), 'v5_phl_retest_count');
+                const linkedEp = phlRetestByEpisodeId.get(phlRetestEpisodeId);
+                if (!linkedEp ||
+                    linkedEp.zoneId !== phlZoneId ||
+                    linkedEp.bar !== confBar ||
+                    linkedEp.tf !== phlTf ||
+                    linkedEp.side !== phlSide ||
+                    linkedEp.dir !== phlDir ||
+                    linkedEp.retestCount !== phlRetestCount) {
+                    return fail('id', `Candidate '${eventId}' missing matching PHL RETESTED lifecycle episode '${phlRetestEpisodeId}'.`);
+                }
+
+                const alignedDsCnt = parseIntNonNeg(evMap.get('v5_aligned_active_ds_count'), 'v5_aligned_active_ds_count');
+                const overlapRatio = parseFiniteNum(evMap.get('v5_best_overlap_phl_to_ds_ratio'), 'v5_best_overlap_phl_to_ds_ratio');
+                const overlapId = evMap.get('v5_best_overlap_ds_zone_id') ?? '';
+                const overlapTf = evMap.get('v5_best_overlap_ds_timeframe') ?? '';
+                if ((alignedDsCnt === 0 && (overlapRatio !== 0 || overlapId !== '' || overlapTf !== '')) ||
+                    (alignedDsCnt > 0 && (overlapRatio <= 0 || overlapId === '' || overlapTf === ''))) {
+                    return fail('other', `Overlap consistency violation on '${eventId}'.`);
+                }
+
+                const phlTerm = phlZoneTerminals.get(phlZoneId);
+                const evictBar = phlEvictedByZoneId.get(phlZoneId);
+                const h180End = entryBar + V5_MAX_HORIZON_BARS - 1;
+                let expTermReason: 'NONE' | 'PHL_LEG_BROKEN' | 'PHL_LEG_SUPERSEDED' | 'GAP_RESET' = 'NONE';
+                let expTermBar: number | null = null;
+                let expCutoff = Math.min(h180End, lastBarIndex);
+
+                if (phlTerm && (phlTerm.reason === 'GAP_RESET' ? phlTerm.bar <= h180End : phlTerm.bar < h180End)) {
+                    expTermReason = phlTerm.reason;
+                    expTermBar = phlTerm.bar;
+                    expCutoff = phlTerm.reason === 'GAP_RESET' ? phlTerm.bar - 1 : phlTerm.bar;
+                }
+
+                const actTermBar = parseNullableIntNonNeg(evMap.get('phl_leg_terminal_bar_index'), 'phl_leg_terminal_bar_index');
+                const actTermReason = evMap.get('phl_leg_terminal_reason')!;
+                const actCutoff = parseIntNonNeg(evMap.get('observation_cutoff_bar_index'), 'observation_cutoff_bar_index');
+                if (evictBar !== undefined &&
+                    (actCutoff > evictBar || actTermReason === 'PHL_LEG_BROKEN' || actTermReason === 'PHL_LEG_SUPERSEDED')) {
+                    return fail('chrono', `Evicted PHL zone '${phlZoneId}' cannot have post-eviction outcomes or be labelled ${actTermReason}.`);
+                }
+                if (actTermReason !== expTermReason || actTermBar !== expTermBar || actCutoff !== expCutoff) {
+                    return fail('chrono', `Boundary/cutoff mismatch on '${eventId}'.`);
+                }
+
+                let resolvedBarrier = false;
+                let barrierKind: 'hard_stop' | 'full_target' = 'hard_stop';
+                let barrierExitPrice = 0;
+                let barrierHitBar = -1;
+
+                for (let f = entryBar; f <= expCutoff; f++) {
+                    const b = rawCandles[f];
+                    if (isBull) {
+                        if (b.open <= expStop) { barrierExitPrice = b.open; barrierKind = 'hard_stop'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.open >= expTarget) { barrierExitPrice = b.open; barrierKind = 'full_target'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.low <= expStop) { barrierExitPrice = expStop; barrierKind = 'hard_stop'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.high >= expTarget) { barrierExitPrice = expTarget; barrierKind = 'full_target'; resolvedBarrier = true; barrierHitBar = f; break; }
+                    } else {
+                        if (b.open >= expStop) { barrierExitPrice = b.open; barrierKind = 'hard_stop'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.open <= expTarget) { barrierExitPrice = b.open; barrierKind = 'full_target'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.high >= expStop) { barrierExitPrice = expStop; barrierKind = 'hard_stop'; resolvedBarrier = true; barrierHitBar = f; break; }
+                        if (b.low <= expTarget) { barrierExitPrice = expTarget; barrierKind = 'full_target'; resolvedBarrier = true; barrierHitBar = f; break; }
+                    }
+                }
+
+                let rowCensoredCount = 0;
+                for (const h of V5_HORIZONS) {
+                    const hEnd = entryBar + h - 1;
+                    const actOutcome = evMap.get(`outcome_${h}`) as V5HorizonOutcomeClass;
+                    const actExit = parseNullableFiniteNum(evMap.get(`exit_price_${h}`), `exit_price_${h}`);
+                    const actNetR = parseNullableFiniteNum(evMap.get(`net_r_${h}`), `net_r_${h}`);
+                    const actResBar = parseIntNonNeg(evMap.get(`resolved_bar_index_${h}`), `resolved_bar_index_${h}`);
+                    const actCensored = parseIntNonNeg(evMap.get(`censored_${h}`), `censored_${h}`);
+                    const actCensorReason = evMap.get(`censor_reason_${h}`) as V5CensorReason;
+
+                    if (!VALID_V5_OUTCOMES.has(actOutcome) || !VALID_CENSOR_REASONS.has(actCensorReason) ||
+                        (actCensored !== 0 && actCensored !== 1) || actResBar < entryBar || actResBar > expCutoff) {
+                        return fail('other', `Invalid H${h} outcome/censor schema on '${eventId}'.`);
+                    }
+
+                    let expCensored = 0;
+                    let expCensorReason: V5CensorReason = 'NONE';
+                    let expOutcome: V5HorizonOutcomeClass;
+                    let expExitPrice: number | null;
+                    let expNetR: number | null;
+                    let expResBar: number;
+
+                    if (expCutoff >= hEnd) {
+                        const hitWithinH = resolvedBarrier && barrierHitBar <= hEnd;
+                        expResBar = hitWithinH ? barrierHitBar : hEnd;
+                        const px = hitWithinH ? barrierExitPrice : rawCandles[hEnd].close;
+                        expExitPrice = px;
+                        const grossR = isBull
+                            ? (px - entryPrice) / stopDist
+                            : (entryPrice - px) / stopDist;
+                        expNetR = grossR - V5_TRADE_COST_R;
+                        expOutcome = hitWithinH
+                            ? barrierKind
+                            : (expNetR > 0 ? 'timeout_net_gain' : 'timeout_net_loss') as V3HorizonOutcomeClass;
+                    } else if (expTermReason !== 'GAP_RESET' && resolvedBarrier) {
+                        expResBar = barrierHitBar;
+                        const px = barrierExitPrice;
+                        expExitPrice = px;
+                        const grossR = isBull
+                            ? (px - entryPrice) / stopDist
+                            : (entryPrice - px) / stopDist;
+                        expNetR = grossR - V5_TRADE_COST_R;
+                        expOutcome = barrierKind;
+                    } else {
+                        expCensored = 1;
+                        expCensorReason = expTermReason === 'NONE' ? 'END_OF_STREAM' : expTermReason;
+                        expOutcome = 'censored';
+                        expExitPrice = null;
+                        expNetR = null;
+                        expResBar = expCutoff;
+                    }
+
+                    if (actCensored !== expCensored ||
+                        actCensorReason !== expCensorReason ||
+                        actOutcome !== expOutcome ||
+                        actResBar !== expResBar) {
+                        return fail('other', `H${h} outcome/censor mismatch on '${eventId}'.`);
+                    }
+                    if (expCensored === 1) {
+                        if (actExit !== null || actNetR !== null) {
+                            return fail('other', `H${h} censored row must have null exit_price/net_r on '${eventId}'.`);
+                        }
+                    } else {
+                        if (actExit === null || actNetR === null ||
+                            Math.abs(actExit - expExitPrice!) > V5_REPLAY_TOLERANCE ||
+                            Math.abs(actNetR - expNetR!) > V5_REPLAY_TOLERANCE) {
+                            return fail('other', `H${h} numeric replay mismatch on '${eventId}'.`);
+                        }
+                    }
+
+                    rowCensoredCount += expCensored;
+                }
+
+                if (rowCensoredCount === 0) completedAll++;
+                else if (rowCensoredCount === 3) fullyCensored++;
+                else partiallyCensored++;
+            }
+
+            if (completedAll !== manifestCand.candidatesCompletedAllHorizons ||
+                partiallyCensored !== manifestCand.candidatesPartiallyCensored ||
+                fullyCensored !== manifestCand.candidatesFullyCensored ||
+                countsByTf['1m'] !== manifestCand.countsByTimeframe['1m'] ||
+                countsByTf['3m'] !== manifestCand.countsByTimeframe['3m'] ||
+                countsByTf['5m'] !== manifestCand.countsByTimeframe['5m']) {
+                return fail('other', 'V5.1 StrategyEvents censoring/timeframe counts disagree with manifest candidateAccounting.');
+            }
+
+            return Object.freeze({
+                passed: true,
+                chronologyValid: true,
+                identityUnique: true,
+                inputOutcomeSeparationValid: true,
+                remarks: Object.freeze([])
+            });
+        } catch (e: any) {
+            return fail('other', e?.message || String(e));
+        }
+    }
+}
+
