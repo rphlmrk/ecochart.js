@@ -1165,13 +1165,52 @@ export interface V51ZoneLifecycleRecord extends V5ZoneLifecycleRecord {
  * has been observed, V5.1 summary records emit 0.0 as the explicit sentinel for zero
  * observed post-creation body penetration.
  */
+export function validateV51LifecycleRecord(r: V51ZoneLifecycleRecord): void {
+    validateV5ZoneLifecycleRecord(r);
+    if (r.mitigationThreshold !== V5_1_MITIGATION_THRESHOLD) {
+        throw new Error(`V5.1 Lifecycle Error: invalid mitigationThreshold ${String(r.mitigationThreshold)}.`);
+    }
+    if (r.eventType === 'MITIGATED') {
+        if (r.source !== 'DTFX_STRICTCBC' ||
+            r.zoneActivity !== 'MITIGATED' ||
+            r.eventDirection !== null ||
+            r.outcomeEligible !== false ||
+            r.mitigationStatus !== 'MITIGATED' ||
+            r.isMitigated !== true ||
+            r.mitigatedBaseBarIndex === null ||
+            !Number.isSafeInteger(r.mitigatedBaseBarIndex) ||
+            r.mitigatedBaseBarIndex < 0 ||
+            r.mitigatedBaseBarIndex !== r.confirmationBaseBarIndex ||
+            r.mitigatedTimestamp === null ||
+            !Number.isSafeInteger(r.mitigatedTimestamp) ||
+            r.mitigatedTimestamp <= 0 ||
+            r.mitigatedTimestamp !== r.confirmationTimestamp ||
+            r.mitigationDepthRaw === null ||
+            !Number.isFinite(r.mitigationDepthRaw) ||
+            r.mitigationDepthRaw < V5_1_MITIGATION_THRESHOLD - 1e-12 ||
+            r.bodyMitigationPrice === null ||
+            !Number.isFinite(r.bodyMitigationPrice) ||
+            r.bodyMitigationPrice <= 0) {
+            throw new Error(`V5.1 Lifecycle Error: invalid MITIGATED fields on '${r.lifecycleId}'.`);
+        }
+    } else {
+        if (r.mitigationStatus !== 'UNMITIGATED' ||
+            r.isMitigated !== false ||
+            r.mitigatedBaseBarIndex !== null ||
+            r.mitigatedTimestamp !== null ||
+            r.mitigationDepthRaw !== null ||
+            r.bodyMitigationPrice !== null) {
+            throw new Error(`V5.1 Lifecycle Error: non-MITIGATED event '${r.lifecycleId}' must keep mitigation fields UNMITIGATED/null.`);
+        }
+    }
+}
+
 export function toV51LifecycleRecord(
     rec: V5ZoneLifecycleRecord & {
         readonly bodyMitigationPrice?: number | null;
         readonly bodyMitigationDepthRaw?: number | null;
     }
 ): V51ZoneLifecycleRecord {
-    // Strip teacher-only extra fields before validating core V5ZoneLifecycleRecord
     const baseRecord: V5ZoneLifecycleRecord = Object.freeze({
         lifecycleId: rec.lifecycleId,
         zoneId: rec.zoneId,
@@ -1210,24 +1249,18 @@ export function toV51LifecycleRecord(
     validateV5ZoneLifecycleRecord(baseRecord);
 
     const isMit = baseRecord.eventType === 'MITIGATED';
-    if (isMit) {
-        if (rec.bodyMitigationPrice === null || rec.bodyMitigationPrice === undefined || !Number.isFinite(rec.bodyMitigationPrice) ||
-            rec.bodyMitigationDepthRaw === null || rec.bodyMitigationDepthRaw === undefined ||
-            !Number.isFinite(rec.bodyMitigationDepthRaw) || rec.bodyMitigationDepthRaw < V5_1_MITIGATION_THRESHOLD - 1e-12) {
-            throw new Error(`V5.1 Bridge Error: MITIGATED event '${baseRecord.lifecycleId}' missing finite body mitigation evidence.`);
-        }
-    }
-
-    return Object.freeze({
+    const out: V51ZoneLifecycleRecord = Object.freeze({
         ...baseRecord,
         mitigationStatus: isMit ? 'MITIGATED' : 'UNMITIGATED',
         isMitigated: isMit,
         mitigatedBaseBarIndex: isMit ? baseRecord.confirmationBaseBarIndex : null,
         mitigatedTimestamp: isMit ? baseRecord.confirmationTimestamp : null,
-        mitigationDepthRaw: isMit ? rec.bodyMitigationDepthRaw! : null,
-        bodyMitigationPrice: isMit ? rec.bodyMitigationPrice! : null,
+        mitigationDepthRaw: isMit ? (rec.bodyMitigationDepthRaw ?? null) : null,
+        bodyMitigationPrice: isMit ? (rec.bodyMitigationPrice ?? null) : null,
         mitigationThreshold: V5_1_MITIGATION_THRESHOLD
     });
+    validateV51LifecycleRecord(out);
+    return out;
 }
 
 

@@ -104,8 +104,13 @@ export class V5DtfxZoneLifecycleReducer {
         if (!Number.isSafeInteger(barIndex) || barIndex <= snap.lastSurvivingBarIndex) {
             throw new Error(`V5.1 Reducer Error: non-advancing surviving barIndex (${barIndex} <= ${snap.lastSurvivingBarIndex}) on '${zoneId}'.`);
         }
-        if (!Number.isSafeInteger(timestamp) || timestamp < snap.lastTimestamp) {
-            throw new Error(`V5.1 Reducer Error: timestamp regressed (${timestamp} < ${snap.lastTimestamp}) on '${zoneId}'.`);
+        const lastEvBar = this.lastEventBarByZoneId.get(zoneId);
+        if (!Number.isSafeInteger(timestamp) || timestamp < snap.lastTimestamp ||
+            (timestamp === snap.lastTimestamp && barIndex !== lastEvBar) ||
+            (barIndex === lastEvBar && timestamp !== snap.lastTimestamp)) {
+            throw new Error(
+                `V5.1 Reducer Error: invalid timestamp/bar ordering (${timestamp}@${barIndex} vs ${snap.lastTimestamp}@${String(lastEvBar)}) on '${zoneId}'.`
+            );
         }
         if (!Number.isFinite(bodyDepthRaw) || bodyDepthRaw >= V5_1_MITIGATION_THRESHOLD) {
             throw new Error(`V5.1 Reducer Error: surviving zone '${zoneId}' bodyDepthRaw (${bodyDepthRaw}) >= 0.5.`);
@@ -263,14 +268,12 @@ export class V5DtfxZoneLifecycleReducer {
                 }
                 const evMitDepth = (ev as Partial<V5DTFXLifecycleEvent>).bodyMitigationDepthRaw;
                 const evMitPrice = (ev as Partial<V5DTFXLifecycleEvent>).bodyMitigationPrice;
-                if (evMitDepth === null || evMitDepth === undefined ||
+                if (evMitPrice === null || evMitPrice === undefined ||
+                    !Number.isFinite(evMitPrice) ||
+                    evMitDepth === null || evMitDepth === undefined ||
                     !Number.isFinite(evMitDepth) ||
                     evMitDepth < V5_1_MITIGATION_THRESHOLD - 1e-12) {
-                    throw new Error(`V5 Reducer Error: invalid or missing bodyMitigationDepthRaw on '${ev.zoneId}'.`);
-                }
-                if (evMitPrice === null || evMitPrice === undefined ||
-                    !Number.isFinite(evMitPrice)) {
-                    throw new Error(`V5 Reducer Error: missing finite bodyMitigationPrice on '${ev.zoneId}'.`);
+                    throw new Error(`V5 Reducer Error: MITIGATED missing finite body evidence on '${ev.zoneId}'.`);
                 }
                 const evOpenPrice = (ev as Partial<V5DTFXLifecycleEvent>).eventOpenPrice;
                 const evClosePrice = (ev as Partial<V5DTFXLifecycleEvent>).eventClosePrice;

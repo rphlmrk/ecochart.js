@@ -10,7 +10,10 @@ import {
     V5PipelineRunner
 } from '../indicators/mlr1/pipeline/V5PipelineEngine';
 import {
+    evaluateV5BodyMitigation,
     summarizeV51ZoneLifecycleAccounting,
+    toV51LifecycleRecord,
+    validateV51LifecycleRecord,
     validateV5DtfxZoneSummaryRecord
 } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
 
@@ -99,8 +102,20 @@ export function runPhaseAV51MitigationAcceptanceTests(): boolean {
                 assert(res.lifecycleEvents.some(e => e.eventType === 'RETESTED' && e.retestCount === 1) &&
                     !res.lifecycleEvents.some(e => e.eventType === 'MITIGATED') && st.activeZones.length === 1,
                     'Demand wick-only at bar 6 must emit R1 and stay ACTIVE');
-                // Same-bar RETESTED (without MITIGATED) + surviving body depth on exact same timestamp must succeed!
-                redSameBar.recordSurvivingBarBodyDepth(zoneId, 0.2857142857142857, i, t0 + i * dt);
+                const bar6Depth = evaluateV5BodyMitigation({
+                    zoneDirection: 'bull', zoneTop: 105, zoneBot: 98, fib05: 101.5, open: o, close: c
+                }).bodyDepthRaw;
+                redSameBar.recordSurvivingBarBodyDepth(zoneId, bar6Depth, i, t0 + i * dt);
+
+                for (const [badBar, badTs, lbl] of [
+                    [i, t0 + i * dt, 'duplicate barIndex'],
+                    [i + 1, t0 + i * dt, 'same timestamp with different barIndex'],
+                    [i + 1, t0 + (i - 1) * dt, 'timestamp regression']
+                ] as const) {
+                    let threw = false;
+                    try { redSameBar.recordSurvivingBarBodyDepth(zoneId, bar6Depth, badBar, badTs); } catch { threw = true; }
+                    assert(threw, `recordSurvivingBarBodyDepth must reject ${lbl}`);
+                }
             }
             if (i === 8) {
                 const types = res.lifecycleEvents.filter(e => e.zoneId === zoneId).map(e => e.eventType);
@@ -230,9 +245,9 @@ export function runPhaseAV51MitigationAcceptanceTests(): boolean {
             );
             st = res.nextState;
             if (i === 4) {
-                const c1 = res.lifecycleEvents.find(e => e.eventType === 'CREATED');
-                assert(c1 !== undefined, 'Bar 4 must create Z1');
-                z1Id = c1.zoneId;
+                const created4 = res.lifecycleEvents.filter(e => e.eventType === 'CREATED');
+                assert(created4.length === 1, `Bar 4 must emit exactly 1 CREATED event (got ${created4.length})`);
+                z1Id = created4[0].zoneId;
             }
             if (i === 6) {
                 assert(res.lifecycleEvents.some(e => e.zoneId === z1Id && e.eventType === 'MITIGATED'), 'Bar 6 must mitigate Z1');
@@ -243,15 +258,25 @@ export function runPhaseAV51MitigationAcceptanceTests(): boolean {
                 }
             }
             if (i === 7) {
-                const c2 = res.lifecycleEvents.find(e => e.eventType === 'CREATED');
-                assert(c2 !== undefined && c2.zoneTop === 107 && c2.zoneBot === 101, 'Bar 7 must deterministically create Z2 [101, 107]');
-                z2Id = c2.zoneId;
+                const created7 = res.lifecycleEvents.filter(e => e.eventType === 'CREATED');
+                assert(created7.length === 1 && created7[0].zoneTop === 107 && created7[0].zoneBot === 101,
+                    'Expected exactly one CREATED event (Z2 [101, 107]) at bar 7');
+                z2Id = created7[0].zoneId;
+                assert(!res.lifecycleEvents.some(e => e.zoneId === z2Id && e.eventType === 'MITIGATED'),
+                    'Newly created Z2 must not be mitigated on its creation candle');
+                assert(!res.lifecycleEvents.some(e => e.zoneId === z2Id && (e.eventType === 'RETESTED' || e.eventType === 'BROKEN')),
+                    'Bar 7 must emit 0 RETESTED/BROKEN events for Z2');
+            }
+            if (i === 8) {
+                assert(!res.lifecycleEvents.some(e => e.zoneId === z2Id && (e.eventType === 'RETESTED' || e.eventType === 'BROKEN' || e.eventType === 'MITIGATED')),
+                    'Z2 must stay clean before bar 9 LEG_ENDED');
             }
             if (i === 9) bar9Events = res.lifecycleEvents;
         }
         assert(z1EventsAfter6.length === 0, 'Mitigated Z1 must never emit any later event');
         const legEndedIds = bar9Events.filter(e => e.eventType === 'LEG_ENDED').map(e => e.zoneId);
-        assert(legEndedIds.length === 1 && legEndedIds[0] === z2Id && st.activeZones.length === 0 && st.currentPhlLegId === 'LEG_2',
+        assert(legEndedIds.length === 1 && legEndedIds[0] === z2Id && !legEndedIds.includes(z1Id) &&
+            st.activeZones.length === 0 && st.currentPhlLegId === 'LEG_2',
             'Bar 9 must emit LEG_ENDED for Z2 only and leave LEG_2 empty');
 
         // 3m config increments 3m mitigation counter strictly once per mitigated 3m zone (not once per 1m bar)
@@ -286,16 +311,58 @@ export function runPhaseAV51MitigationAcceptanceTests(): boolean {
         });
         red.applyEvents([mkEv('CREATED', 0, 108, 111, null, null)], { '1m': 'LEG_1', '3m': null, '5m': null });
 
-        // Reject forged bodyMitigationPrice (104) when actual candle open/close was (107, 108)
+        // Reject forged / missing / NaN / undefined body mitigation evidence using fresh isolated reducers
         for (const [badMit, label] of [
-            [mkEv('MITIGATED', 2, 104, 108, null, 0.6), 'missing bodyMitigationPrice'],
-            [mkEv('MITIGATED', 2, 104, 108, 104, null), 'missing bodyMitigationDepthRaw'],
+            [mkEv('MITIGATED', 2, 104, 108, null, 0.6), 'null bodyMitigationPrice'],
+            [mkEv('MITIGATED', 2, 104, 108, undefined as any, 0.6), 'undefined bodyMitigationPrice'],
+            [mkEv('MITIGATED', 2, 104, 108, Number.NaN, 0.6), 'NaN bodyMitigationPrice'],
+            [mkEv('MITIGATED', 2, 104, 108, 104, null), 'null bodyMitigationDepthRaw'],
+            [mkEv('MITIGATED', 2, 104, 108, 104, undefined as any), 'undefined bodyMitigationDepthRaw'],
+            [mkEv('MITIGATED', 2, 104, 108, 104, Number.NaN), 'NaN bodyMitigationDepthRaw'],
             [mkEv('MITIGATED', 2, 106, 108, 106, 0.4), 'candle did not reach fib05'],
             [mkEv('MITIGATED', 2, 107, 108, 104, 0.6), 'forged bodyMitigationPrice vs actual candle (107,108)']
         ] as const) {
+            const isolated = new V5DtfxZoneLifecycleReducer();
+            isolated.applyEvents([mkEv('CREATED', 0, 108, 111, null, null)], { '1m': 'LEG_1', '3m': null, '5m': null });
             let threw = false;
-            try { red.applyEvents([badMit], { '1m': 'LEG_1', '3m': null, '5m': null }); } catch { threw = true; }
+            try { isolated.applyEvents([badMit], { '1m': 'LEG_1', '3m': null, '5m': null }); } catch { threw = true; }
             assert(threw, `Reducer must reject MITIGATED (${label})`);
+        }
+        void red;
+
+        // Negative checks on validateV51LifecycleRecord
+        const validCreatedV51 = {
+            ...mkEv('CREATED', 0, 108, 111, null, null),
+            mitigationStatus: 'UNMITIGATED' as const,
+            isMitigated: false,
+            mitigatedBaseBarIndex: null,
+            mitigatedTimestamp: null,
+            mitigationDepthRaw: null,
+            bodyMitigationPrice: null,
+            mitigationThreshold: 0.5 as const
+        };
+        const validMitigatedV51 = {
+            ...mkEv('MITIGATED', 2, 104, 108, 104, 0.6),
+            mitigationStatus: 'MITIGATED' as const,
+            isMitigated: true,
+            mitigatedBaseBarIndex: 2,
+            mitigatedTimestamp: t0 + 2 * dt,
+            mitigationDepthRaw: 0.6,
+            bodyMitigationPrice: 104,
+            mitigationThreshold: 0.5 as const
+        };
+        validateV51LifecycleRecord(validCreatedV51);
+        validateV51LifecycleRecord(validMitigatedV51);
+        for (const [badRec, lbl] of [
+            [{ ...validCreatedV51, isMitigated: true }, 'CREATED with isMitigated=true'],
+            [{ ...validCreatedV51, mitigationDepthRaw: 0.1 }, 'CREATED with non-null mitigationDepthRaw'],
+            [{ ...validMitigatedV51, bodyMitigationPrice: Number.NaN }, 'MITIGATED with NaN bodyMitigationPrice'],
+            [{ ...validMitigatedV51, mitigationDepthRaw: 0.4 }, 'MITIGATED with depth < 0.5'],
+            [{ ...validMitigatedV51, mitigationThreshold: 0.7 as any }, 'invalid mitigationThreshold']
+        ] as const) {
+            let threw = false;
+            try { validateV51LifecycleRecord(badRec); } catch { threw = true; }
+            assert(threw, `validateV51LifecycleRecord must reject ${lbl}`);
         }
 
         // Immediate termination before any surviving bar -> explicit 0.0 unmitigated depth sentinel
@@ -349,6 +416,45 @@ export function runPhaseAV51MitigationAcceptanceTests(): boolean {
             v51Sum.crossLegLifecycleOrOutcomeCount === 0 && fin.candidateAccounting.crossLegOutcomeCount === 0,
             'V5.1 summary, lifecycle, and teacher reconciliation failed');
         for (const s of summaries) validateV5DtfxZoneSummaryRecord(s);
+    });
+
+    runTest('6. Direct validateV51LifecycleRecord negative checks (MITIGATED & non-MITIGATED)', () => {
+        const wave = makeWaveCandles(1500, t0, dt);
+        const runner = new V5PipelineRunner(createV51PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt }));
+        let createdSample: ReturnType<typeof toV51LifecycleRecord> | null = null;
+        let mitigatedSample: ReturnType<typeof toV51LifecycleRecord> | null = null;
+
+        for (const c of wave) {
+            const step = runner.stepCandle(c);
+            for (const r of step.v51LifecycleEvents!) {
+                if (!createdSample && r.eventType === 'CREATED') createdSample = r;
+                if (!mitigatedSample && r.eventType === 'MITIGATED') mitigatedSample = r;
+            }
+            if (createdSample && mitigatedSample) break;
+        }
+        assert(createdSample !== null && mitigatedSample !== null, 'Expected real CREATED and MITIGATED V51ZoneLifecycleRecords');
+
+        const mustThrow = (label: string, rec: any) => {
+            let threw = false;
+            try { validateV51LifecycleRecord(rec); } catch { threw = true; }
+            assert(threw, `validateV51LifecycleRecord must reject ${label}`);
+        };
+
+        // Invalid MITIGATED cases
+        mustThrow('MITIGATED with wrong threshold', { ...mitigatedSample, mitigationThreshold: 0.49 });
+        mustThrow('MITIGATED with outcomeEligible=true', { ...mitigatedSample, outcomeEligible: true });
+        mustThrow('MITIGATED with non-null eventDirection', { ...mitigatedSample, eventDirection: 'bull' });
+        mustThrow('MITIGATED with UNMITIGATED status', { ...mitigatedSample, mitigationStatus: 'UNMITIGATED' });
+        mustThrow('MITIGATED with isMitigated=false', { ...mitigatedSample, isMitigated: false });
+        mustThrow('MITIGATED with mismatched mitigatedBaseBarIndex', { ...mitigatedSample, mitigatedBaseBarIndex: mitigatedSample.confirmationBaseBarIndex - 1 });
+        mustThrow('MITIGATED with mismatched mitigatedTimestamp', { ...mitigatedSample, mitigatedTimestamp: mitigatedSample.confirmationTimestamp - dt });
+        mustThrow('MITIGATED with depth < 0.5', { ...mitigatedSample, mitigationDepthRaw: 0.499 });
+        mustThrow('MITIGATED with non-positive bodyMitigationPrice', { ...mitigatedSample, bodyMitigationPrice: 0 });
+
+        // Invalid non-MITIGATED cases
+        mustThrow('CREATED with MITIGATED status', { ...createdSample, mitigationStatus: 'MITIGATED' });
+        mustThrow('CREATED with isMitigated=true', { ...createdSample, isMitigated: true });
+        mustThrow('CREATED with non-null mitigation fields', { ...createdSample, bodyMitigationPrice: 100 });
     });
 
     console.log(`\nStage B Part 1 (V5.1 Teacher & Reducer Mitigation) Acceptance: ${passed} passed, ${failed} failed.\n`);

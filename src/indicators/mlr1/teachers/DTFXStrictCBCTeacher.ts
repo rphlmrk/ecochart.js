@@ -1051,7 +1051,7 @@ export interface V5DTFXLifecycleEvent extends V5ZoneLifecycleRecord {
     readonly createdSourceBarIndex: number;
     readonly touchExtremePrice: number | null;
     readonly eventClosePrice: number;
-    readonly eventOpenPrice: number;
+    readonly eventOpenPrice?: number;
     readonly bodyMitigationPrice: number | null;
     readonly bodyMitigationDepthRaw: number | null;
 }
