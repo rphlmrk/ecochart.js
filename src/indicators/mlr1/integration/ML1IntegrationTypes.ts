@@ -6,7 +6,9 @@ import {
     MLR1_V4_MODEL_INPUT_SCHEMA_VERSION,
     MLR1_V4_REPRESENTATION_SCHEMA_VERSION,
     MLR1_V5_MODEL_INPUT_SCHEMA_VERSION,
-    MLR1_V5_REPRESENTATION_SCHEMA_VERSION
+    MLR1_V5_REPRESENTATION_SCHEMA_VERSION,
+    MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION,
+    MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION
 } from '../dataset/DatasetSchema';
 
 /**
@@ -233,13 +235,28 @@ export function validateML1ExportRequest(request: unknown): asserts request is M
         !VALID_PROFILES.has(request.exportProfile as ML1ExportProfile)) {
         throw new Error(`ML1 Export Request Error: Unknown export profile '${String(request.exportProfile)}'.`);
     }
+    const profile = request.exportProfile as ML1ExportProfile;
     const expectedSchema =
-        PROFILE_SCHEMA_VERSIONS_BY_DATASET_VERSION[request.datasetRef.datasetVersion as 3 | 4 | 5]?.[
-            request.exportProfile as ML1ExportProfile
-        ];
+        PROFILE_SCHEMA_VERSIONS_BY_DATASET_VERSION[request.datasetRef.datasetVersion as 3 | 4 | 5]?.[profile];
+    const validV5Schemas: Readonly<Record<ML1ExportProfile, readonly string[]>> = {
+        MODEL_INPUTS: [MLR1_V5_MODEL_INPUT_SCHEMA_VERSION, MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION],
+        STRUCTURAL_TEACHER: [MLR1_V5_REPRESENTATION_SCHEMA_VERSION, MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION],
+        FORWARD_OUTCOMES: [MLR1_V5_REPRESENTATION_SCHEMA_VERSION, MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION]
+    };
+    const isV5Allowed = request.datasetRef.datasetVersion === 5 &&
+        validV5Schemas[profile]?.includes(request.schemaVersion);
+    const isV51Schema =
+        request.schemaVersion === MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION ||
+        request.schemaVersion === MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION;
+    const expectedFeatureSchema = isV5Allowed
+        ? (isV51Schema ? MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION : MLR1_V5_MODEL_INPUT_SCHEMA_VERSION)
+        : PROFILE_SCHEMA_VERSIONS_BY_DATASET_VERSION[request.datasetRef.datasetVersion as 3 | 4 | 5]?.MODEL_INPUTS;
+    const isFeatureSchemaMatch =
+        request.datasetRef.featureSchemaVersion === request.schemaVersion ||
+        (profile !== 'MODEL_INPUTS' && request.datasetRef.featureSchemaVersion === expectedFeatureSchema);
     if (!expectedSchema ||
-        request.schemaVersion !== expectedSchema ||
-        request.datasetRef.featureSchemaVersion !== request.schemaVersion) {
+        (!isV5Allowed && request.schemaVersion !== expectedSchema) ||
+        !isFeatureSchemaMatch) {
         throw new Error(
             `ML1 Export Request Error: Unsupported schema version '${String(request.schemaVersion)}' ` +
             `for profile '${String(request.exportProfile)}'.`

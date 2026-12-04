@@ -1263,4 +1263,15 @@ export function toV51LifecycleRecord(
     return out;
 }
 
+export interface V51RepresentationRow extends V5RepresentationRow {
+    readonly v5_historical_mitigated_demand_count: number;
+    readonly v5_historical_mitigated_supply_count: number;
+}
+
+export interface V51CandidateOutcomeRow extends V5CandidateOutcomeRow {
+    readonly v5_historical_mitigated_demand_count: number;
+    readonly v5_historical_mitigated_supply_count: number;
+}
+
+
 
