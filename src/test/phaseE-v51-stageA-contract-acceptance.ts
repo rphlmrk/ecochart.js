@@ -7,12 +7,14 @@ import {
     isV51Manifest,
     summarizeV51ZoneLifecycleAccounting,
     V5_1_LIFECYCLE_SCHEMA_VERSION,
+    V5_1_DTFX_ZONE_SUMMARY_COLUMNS,
     V5_1_MITIGATION_THRESHOLD,
     V5_1_MODEL_INPUT_SCHEMA_VERSION,
     V5_1_REPRESENTATION_SCHEMA_VERSION,
     V5_1_TEACHER_VERSION,
     V5_1_ZONE_SUMMARY_SCHEMA_VERSION,
     validateV51ManifestCompatibility,
+    validateV51ManifestCompatibilityFromCsv,
     validateV5DtfxZoneSummaryRecord,
     validateV5ZoneLifecycleRecord,
     type V5DtfxZoneSummaryRecord,
@@ -86,6 +88,19 @@ export function runPhaseEV51StageAContractAcceptanceTests(): boolean {
             try { evaluateV5BodyMitigation(badArgs); } catch { threw = true; }
             assert(threw, 'evaluateV5BodyMitigation must reject invalid direction or non-midpoint/NaN fib05');
         }
+
+        // Scale-aware midpoint validation inside evaluateV5BodyMitigation
+        const highValid = evaluateV5BodyMitigation({
+            zoneDirection: 'bull', zoneTop: 90100, zoneBot: 90000, fib05: 90050 + 1e-9, open: 90050, close: 90060
+        });
+        assert(highValid.mitigated, 'Scale-aware midpoint within 1e-12*90050 must succeed');
+        let highRejectThrew = false;
+        try {
+            evaluateV5BodyMitigation({
+                zoneDirection: 'bull', zoneTop: 90100, zoneBot: 90000, fib05: 90050 + 1e-6, open: 90050, close: 90060
+            });
+        } catch { highRejectThrew = true; }
+        assert(highRejectThrew, 'Midpoint outside relative tolerance must reject');
     });
 
     runTest('3. Lifecycle CREATED -> RETESTED -> MITIGATED sequence, retestEpisodeId semantics & MITIGATED guards', () => {
@@ -142,6 +157,66 @@ export function runPhaseEV51StageAContractAcceptanceTests(): boolean {
         expectReject({ ...mitigatedRec, zoneActivity: 'ACTIVE' }, 'MITIGATED with zoneActivity=ACTIVE');
         expectReject({ ...mitigatedRec, confirmationBaseBarIndex: 5, confirmationTimestamp: t0 + 5 * dt, zoneAgeBaseBars: 0, zoneAgeNativeBars: 0, confirmationNativeBarIndex: 1 }, 'MITIGATED on creation bar');
         expectReject({ ...mitigatedRec, source: 'PHL', zoneSide: 'PHL_BUY_ZONE', phlLegId: null }, 'PHL MITIGATED');
+
+        // Sequence-level checks: every fixture must pass individual record validation FIRST so rejection proves sequence rules!
+        const postMitigationRetest: V5ZoneLifecycleRecord = {
+            ...retestedRec,
+            lifecycleId: buildV5ZoneLifecycleId(zId, 'RETESTED', 15, 2),
+            confirmationTimestamp: t0 + 15 * dt,
+            confirmationBaseBarIndex: 15,
+            confirmationNativeBarIndex: 3,
+            zoneAgeBaseBars: 10,
+            zoneAgeNativeBars: 2,
+            retestCount: 2,
+            retestEpisodeId: buildV5DtfxRetestEpisodeId(zId, 2, t0 + 15 * dt)
+        };
+        const postMitigationBroken: V5ZoneLifecycleRecord = {
+            ...createdRec,
+            lifecycleId: buildV5ZoneLifecycleId(zId, 'BROKEN', 16),
+            eventType: 'BROKEN',
+            eventDirection: 'bear',
+            zoneActivity: 'BROKEN',
+            retestCount: 1,
+            retestEpisodeId: null,
+            confirmationTimestamp: t0 + 16 * dt,
+            confirmationBaseBarIndex: 16,
+            confirmationNativeBarIndex: 3,
+            zoneAgeBaseBars: 11,
+            zoneAgeNativeBars: 2
+        };
+        const postMitigationLegEnded: V5ZoneLifecycleRecord = {
+            ...createdRec,
+            lifecycleId: buildV5ZoneLifecycleId(zId, 'LEG_ENDED', 17),
+            eventType: 'LEG_ENDED',
+            eventDirection: null,
+            zoneActivity: 'LEG_ENDED',
+            retestCount: 1,
+            retestEpisodeId: null,
+            confirmationTimestamp: t0 + 17 * dt,
+            confirmationBaseBarIndex: 17,
+            confirmationNativeBarIndex: 3,
+            zoneAgeBaseBars: 12,
+            zoneAgeNativeBars: 2
+        };
+
+        // Prove all fixtures are individually valid records
+        validateV5ZoneLifecycleRecord(postMitigationRetest);
+        validateV5ZoneLifecycleRecord(postMitigationBroken);
+        validateV5ZoneLifecycleRecord(postMitigationLegEnded);
+
+        for (const [badSeq, label] of [
+            [[createdRec, retestedRec, mitigatedRec, postMitigationRetest], 'RETESTED after MITIGATED'],
+            [[createdRec, retestedRec, mitigatedRec, postMitigationBroken], 'BROKEN after MITIGATED'],
+            [[createdRec, retestedRec, mitigatedRec, postMitigationLegEnded], 'LEG_ENDED after MITIGATED'],
+            [[retestedRec, createdRec], 'RETESTED before CREATED'],
+            [[postMitigationBroken], 'BROKEN before CREATED'],
+            [[mitigatedRec], 'MITIGATED before CREATED'],
+            [[createdRec, createdRec], 'duplicate CREATED']
+        ] as const) {
+            let threw = false;
+            try { summarizeV51ZoneLifecycleAccounting(badSeq); } catch { threw = true; }
+            assert(threw, `${label}: summarizeV51ZoneLifecycleAccounting must reject sequence`);
+        }
     });
 
     runTest('4. V5DtfxZoneSummaryRecord guards (scale-aware fib05, UNMITIGATED <0.5, NaN, enum, phlLegId) & quarantine', () => {
@@ -240,6 +315,49 @@ export function runPhaseEV51StageAContractAcceptanceTests(): boolean {
         expectCompatReject(m => { delete m.v5OutcomeAndCensoringAccounting.dtfxReducerSummary.zonesCompletedMitigated; }, 4, 'missing zonesCompletedMitigated');
         expectCompatReject(m => { m.zoneLifecycleAccounting.dtfxMitigatedCount = 1; }, 4, 'dtfxMitigatedCount mismatch');
         expectCompatReject(() => {}, 5, 'actual summary row count mismatch');
+
+        // Independent CSV row-count verification across all 7 CRLF & RFC-4180 quoting edge cases
+        const hdr = V5_1_DTFX_ZONE_SUMMARY_COLUMNS.join(',');
+        const dummyRow = V5_1_DTFX_ZONE_SUMMARY_COLUMNS.map(() => 'x').join(',');
+        const quotedCommaRow = V5_1_DTFX_ZONE_SUMMARY_COLUMNS.map((_c, idx) => idx === 0 ? '"ZONE,1"' : 'x').join(',');
+        const escapedQuoteRow = V5_1_DTFX_ZONE_SUMMARY_COLUMNS.map((_c, idx) => idx === 0 ? '"ZONE""1"""' : 'x').join(',');
+
+        const mZero = JSON.parse(JSON.stringify(validV51));
+        mZero.v51MitigationConfig.dtfxZoneSummaryFileRowCount = 0;
+        const mOne = JSON.parse(JSON.stringify(validV51));
+        mOne.v51MitigationConfig.dtfxZoneSummaryFileRowCount = 1;
+        const mTwo = JSON.parse(JSON.stringify(validV51));
+        mTwo.v51MitigationConfig.dtfxZoneSummaryFileRowCount = 2;
+
+        // 1. Header only (no trailing CRLF & with trailing CRLF) -> 0 data rows
+        validateV51ManifestCompatibilityFromCsv(mZero, hdr);
+        validateV51ManifestCompatibilityFromCsv(mZero, `${hdr}\r\n`);
+        // 2. One data row, no trailing CRLF -> 1
+        validateV51ManifestCompatibilityFromCsv(mOne, `${hdr}\r\n${dummyRow}`);
+        // 3. One data row, with trailing CRLF -> 1 (not 2!)
+        validateV51ManifestCompatibilityFromCsv(mOne, `${hdr}\r\n${dummyRow}\r\n`);
+        // 4. Multiple rows with trailing CRLF -> 4
+        validateV51ManifestCompatibilityFromCsv(validV51, `${[hdr, dummyRow, dummyRow, dummyRow, dummyRow].join('\r\n')}\r\n`);
+        // 5 & 6. Quoted comma & escaped quote with trailing CRLF -> 2
+        validateV51ManifestCompatibilityFromCsv(mTwo, `${hdr}\r\n${quotedCommaRow}\r\n${escapedQuoteRow}\r\n`);
+
+        // 7. Malformed / mismatched CSV rejections (incl. unterminated quote, trailing char after quote, bare LF, double CRLF)
+        const unclosedQuoteRow = V5_1_DTFX_ZONE_SUMMARY_COLUMNS.map((_c, idx) => idx === 0 ? '"UNCLOSED' : 'x').join(',');
+        const badAfterQuoteRow = V5_1_DTFX_ZONE_SUMMARY_COLUMNS.map((_c, idx) => idx === 0 ? '"BAD"extra' : 'x').join(',');
+        for (const badCsv of [
+            '',
+            'bad,header\r\nx,y',
+            `${hdr}\r\nbad_col_count`,
+            `${hdr}\n${dummyRow}`,
+            `${hdr}\r\n${unclosedQuoteRow}`,
+            `${hdr}\r\n${badAfterQuoteRow}`,
+            `${hdr}\r\n${dummyRow}\r\n\r\n`,
+            [hdr, dummyRow, dummyRow, dummyRow].join('\r\n')
+        ]) {
+            let threw = false;
+            try { validateV51ManifestCompatibilityFromCsv(validV51, badCsv); } catch { threw = true; }
+            assert(threw, 'validateV51ManifestCompatibilityFromCsv must reject malformed/mismatched summary CSV');
+        }
     });
 
     console.log(`\nStage A (V5.1 Mitigation Contracts) Acceptance: ${passed} passed, ${failed} failed.\n`);

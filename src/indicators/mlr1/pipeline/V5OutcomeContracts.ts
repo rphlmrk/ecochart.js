@@ -943,13 +943,159 @@ export function validateV51ManifestCompatibility(
     }
 }
 
+export const V5_1_DTFX_ZONE_SUMMARY_COLUMNS: readonly (keyof V5DtfxZoneSummaryRecord)[] = Object.freeze([
+    'zoneId',
+    'symbol',
+    'phlLegId',
+    'zoneTimeframe',
+    'zoneSide',
+    'zoneDirection',
+    'zoneTop',
+    'zoneBot',
+    'fib05',
+    'createdBaseBarIndex',
+    'createdConfirmationTimestamp',
+    'terminalBaseBarIndex',
+    'terminalTimestamp',
+    'retestCountWithinLeg',
+    'mitigation_status',
+    'is_mitigated',
+    'mitigated_base_bar_index',
+    'mitigated_timestamp',
+    'mitigation_depth_raw',
+    'mitigation_threshold',
+    'termination_reason'
+]);
+
+const TERMINAL_V51_LIFECYCLE_EVENTS = new Set<V5ZoneLifecycleEvent>([
+    'BROKEN',
+    'LEG_ENDED',
+    'MITIGATED',
+    'EVICTED',
+    'GAP_RESET',
+    'SUPERSEDED'
+]);
+
+function parseStrictCrlfCsv(csv: string): string[][] {
+    if (typeof csv !== 'string' || csv.length === 0) {
+        throw new Error('V5.1 CSV Error: empty CSV input.');
+    }
+    // Reject bare \n or bare \r outside CRLF pairs
+    for (let k = 0; k < csv.length; k++) {
+        const ch = csv.charCodeAt(k);
+        if (ch === 10 && (k === 0 || csv.charCodeAt(k - 1) !== 13)) {
+            throw new Error(`V5.1 CSV Error: bare LF without CR at offset ${k}.`);
+        }
+        if (ch === 13 && (k + 1 >= csv.length || csv.charCodeAt(k + 1) !== 10)) {
+            throw new Error(`V5.1 CSV Error: bare CR without LF at offset ${k}.`);
+        }
+    }
+    // Strip at most ONE trailing CRLF (double trailing CRLF remains an invalid blank row)
+    const content = csv.endsWith('\r\n') ? csv.slice(0, -2) : csv;
+    if (content.length === 0) {
+        throw new Error('V5.1 CSV Error: missing CSV header.');
+    }
+
+    const rows: string[][] = [];
+    let row: string[] = [];
+    let field = '';
+    let inQuotes = false;
+    let fieldStart = true;
+
+    for (let i = 0; i < content.length; i++) {
+        const ch = content[i];
+        if (inQuotes) {
+            if (ch === '"') {
+                if (i + 1 < content.length && content[i + 1] === '"') {
+                    field += '"';
+                    i++;
+                } else {
+                    inQuotes = false;
+                    // After closing quote, next char must be ',', '\r', or EOF
+                    if (i + 1 < content.length && content[i + 1] !== ',' && content[i + 1] !== '\r') {
+                        throw new Error(`V5.1 CSV Error: unexpected character '${content[i + 1]}' after closing quote.`);
+                    }
+                }
+            } else {
+                field += ch;
+            }
+        } else {
+            if (ch === '"') {
+                if (!fieldStart) {
+                    throw new Error('V5.1 CSV Error: unescaped quote inside unquoted field.');
+                }
+                inQuotes = true;
+                fieldStart = false;
+            } else if (ch === ',') {
+                row.push(field);
+                field = '';
+                fieldStart = true;
+            } else if (ch === '\r' && content[i + 1] === '\n') {
+                row.push(field);
+                rows.push(row);
+                row = [];
+                field = '';
+                fieldStart = true;
+                i++; // skip \n
+            } else {
+                field += ch;
+                fieldStart = false;
+            }
+        }
+    }
+
+    if (inQuotes) {
+        throw new Error('V5.1 CSV Error: unterminated quoted field.');
+    }
+    row.push(field);
+    rows.push(row);
+    return rows;
+}
+
 export function summarizeV51ZoneLifecycleAccounting(
     records: readonly V5ZoneLifecycleRecord[]
 ): V51ZoneLifecycleAccountingSummary {
     const nonMitigated: V5ZoneLifecycleRecord[] = [];
     let dtfxMitigatedCount = 0;
+
+    const seenCreated = new Set<string>();
+    const terminatedZones = new Map<string, V5ZoneLifecycleEvent>();
+    const lastBarByZone = new Map<string, number>();
+
     for (const r of records) {
         validateV5ZoneLifecycleRecord(r);
+
+        const priorTerminal = terminatedZones.get(r.zoneId);
+        if (priorTerminal !== undefined) {
+            throw new Error(
+                `V5.1 Lifecycle Sequence Error: '${r.eventType}' emitted for '${r.zoneId}' after terminal '${priorTerminal}'.`
+            );
+        }
+
+        if (r.eventType === 'CREATED') {
+            if (seenCreated.has(r.zoneId)) {
+                throw new Error(`V5.1 Lifecycle Sequence Error: duplicate CREATED for '${r.zoneId}'.`);
+            }
+            seenCreated.add(r.zoneId);
+            lastBarByZone.set(r.zoneId, r.confirmationBaseBarIndex);
+        } else {
+            if (!seenCreated.has(r.zoneId)) {
+                throw new Error(
+                    `V5.1 Lifecycle Sequence Error: '${r.eventType}' emitted before CREATED for '${r.zoneId}'.`
+                );
+            }
+            const prevBar = lastBarByZone.get(r.zoneId)!;
+            if (r.confirmationBaseBarIndex < prevBar) {
+                throw new Error(
+                    `V5.1 Lifecycle Sequence Error: '${r.eventType}' bar (${r.confirmationBaseBarIndex}) precedes prior bar (${prevBar}) on '${r.zoneId}'.`
+                );
+            }
+            lastBarByZone.set(r.zoneId, r.confirmationBaseBarIndex);
+            if (TERMINAL_V51_LIFECYCLE_EVENTS.has(r.eventType)) {
+                terminatedZones.set(r.zoneId, r.eventType);
+            }
+        }
+
         if (r.eventType === 'MITIGATED') {
             dtfxMitigatedCount++;
         } else {
@@ -961,6 +1107,32 @@ export function summarizeV51ZoneLifecycleAccounting(
         ...base,
         dtfxMitigatedCount
     });
+}
+
+export function countV51DtfxZoneSummaryCsvRows(summaryCsv: string): number {
+    if (typeof summaryCsv !== 'string' || summaryCsv.length === 0) {
+        throw new Error('V5.1 Summary CSV Error: missing or empty V5_DtfxZoneSummary.csv.');
+    }
+    const rows = parseStrictCrlfCsv(summaryCsv);
+    const hdr = rows[0] ?? [];
+    if (hdr.length !== V5_1_DTFX_ZONE_SUMMARY_COLUMNS.length ||
+        hdr.some((c, idx) => c !== V5_1_DTFX_ZONE_SUMMARY_COLUMNS[idx])) {
+        throw new Error('V5.1 Summary CSV Error: header does not match V5_1_DTFX_ZONE_SUMMARY_COLUMNS.');
+    }
+    for (let i = 1; i < rows.length; i++) {
+        if (rows[i].length !== V5_1_DTFX_ZONE_SUMMARY_COLUMNS.length) {
+            throw new Error(`V5.1 Summary CSV Error: malformed row ${i} column count.`);
+        }
+    }
+    return rows.length - 1;
+}
+
+export function validateV51ManifestCompatibilityFromCsv(
+    manifest: DatasetManifest,
+    summaryCsv: string
+): void {
+    const actualDataRowCount = countV51DtfxZoneSummaryCsvRows(summaryCsv);
+    validateV51ManifestCompatibility(manifest, actualDataRowCount);
 }
 
 const V5_1_PROHIBITED_REP_TERMS = new Set(TIER_C_V5_1_QUARANTINE_LIST.map(k => k.toLowerCase()));
