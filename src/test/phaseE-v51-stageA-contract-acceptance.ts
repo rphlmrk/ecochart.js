@@ -340,6 +340,11 @@ export function runPhaseEV51StageAContractAcceptanceTests(): boolean {
         validateV51ManifestCompatibilityFromCsv(validV51, `${[hdr, dummyRow, dummyRow, dummyRow, dummyRow].join('\r\n')}\r\n`);
         // 5 & 6. Quoted comma & escaped quote with trailing CRLF -> 2
         validateV51ManifestCompatibilityFromCsv(mTwo, `${hdr}\r\n${quotedCommaRow}\r\n${escapedQuoteRow}\r\n`);
+        // 6b. Quoted field containing an embedded CRLF must count as 1 data row, not 2
+        const embeddedCrlfRow = V5_1_DTFX_ZONE_SUMMARY_COLUMNS
+            .map((_c, idx) => idx === 0 ? '"ZONE\r\n1"' : 'x')
+            .join(',');
+        validateV51ManifestCompatibilityFromCsv(mOne, `${hdr}\r\n${embeddedCrlfRow}\r\n`);
 
         // 7. Malformed / mismatched CSV rejections (incl. unterminated quote, trailing char after quote, bare LF, double CRLF)
         const unclosedQuoteRow = V5_1_DTFX_ZONE_SUMMARY_COLUMNS.map((_c, idx) => idx === 0 ? '"UNCLOSED' : 'x').join(',');

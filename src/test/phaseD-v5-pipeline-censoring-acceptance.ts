@@ -116,7 +116,8 @@ export function runPhaseDV5Step3AAcceptanceTests(): boolean {
             touchDepthNormRaw: null, touchDepthNormClamped: null, closeDepthNormRaw: 0.2, closeDepthNormClamped: 0.2,
             atr14Valid: true, zoneWidthAtr: 2.5, supersededByZoneId: null, phlLegId,
             isChoch: false, fib03: 103.5, fib05: 102.5, fib07: 101.5, createdSourceBarIndex: 2,
-            touchExtremePrice: null, eventClosePrice: 104
+            touchExtremePrice: null, eventClosePrice: 104, eventOpenPrice: 104,
+            bodyMitigationPrice: null, bodyMitigationDepthRaw: null
         });
 
         // LEG_1: Z_A (1 retest -> LEG_ENDED = CENSORED_LEG_ENDED!), Z_B (0 retests -> LEG_ENDED = CENSORED_LEG_ENDED)

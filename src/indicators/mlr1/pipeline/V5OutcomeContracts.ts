@@ -662,6 +662,7 @@ export interface V5CandidateOutcomeRow extends V5RepresentationRow {
 export type V5DtfxReductionStatus =
     | 'ACTIVE'
     | 'COMPLETED_BROKEN'
+    | 'COMPLETED_MITIGATED'
     | 'CENSORED_LEG_ENDED'
     | 'CENSORED_GAP_RESET'
     | 'CENSORED_EVICTED'
@@ -1147,4 +1148,86 @@ export function assertV51RepresentationZeroTierCLeakage(columns: readonly string
         }
     }
 }
+
+export interface V51ZoneLifecycleRecord extends V5ZoneLifecycleRecord {
+    readonly mitigationStatus: V5MitigationStatus;
+    readonly isMitigated: boolean;
+    readonly mitigatedBaseBarIndex: number | null;
+    readonly mitigatedTimestamp: number | null;
+    readonly mitigationDepthRaw: number | null;
+    readonly bodyMitigationPrice: number | null;
+    readonly mitigationThreshold: typeof V5_1_MITIGATION_THRESHOLD;
+}
+
+/**
+ * Note on UNMITIGATED summary depth sentinel:
+ * When an UNMITIGATED zone terminates before any eligible post-creation surviving candle
+ * has been observed, V5.1 summary records emit 0.0 as the explicit sentinel for zero
+ * observed post-creation body penetration.
+ */
+export function toV51LifecycleRecord(
+    rec: V5ZoneLifecycleRecord & {
+        readonly bodyMitigationPrice?: number | null;
+        readonly bodyMitigationDepthRaw?: number | null;
+    }
+): V51ZoneLifecycleRecord {
+    // Strip teacher-only extra fields before validating core V5ZoneLifecycleRecord
+    const baseRecord: V5ZoneLifecycleRecord = Object.freeze({
+        lifecycleId: rec.lifecycleId,
+        zoneId: rec.zoneId,
+        symbol: rec.symbol,
+        source: rec.source,
+        zoneTimeframe: rec.zoneTimeframe,
+        zoneSide: rec.zoneSide,
+        zoneDirection: rec.zoneDirection,
+        eventType: rec.eventType,
+        eventDirection: rec.eventDirection,
+        zoneActivity: rec.zoneActivity,
+        eventRole: rec.eventRole,
+        outcomeEligible: rec.outcomeEligible,
+        retestCount: rec.retestCount,
+        retestEpisodeId: rec.retestEpisodeId,
+        zoneTop: rec.zoneTop,
+        zoneBot: rec.zoneBot,
+        createdSourceTimestamp: rec.createdSourceTimestamp,
+        createdConfirmationTimestamp: rec.createdConfirmationTimestamp,
+        confirmationTimestamp: rec.confirmationTimestamp,
+        createdBaseBarIndex: rec.createdBaseBarIndex,
+        confirmationBaseBarIndex: rec.confirmationBaseBarIndex,
+        createdNativeBarIndex: rec.createdNativeBarIndex,
+        confirmationNativeBarIndex: rec.confirmationNativeBarIndex,
+        zoneAgeBaseBars: rec.zoneAgeBaseBars,
+        zoneAgeNativeBars: rec.zoneAgeNativeBars,
+        touchDepthNormRaw: rec.touchDepthNormRaw,
+        touchDepthNormClamped: rec.touchDepthNormClamped,
+        closeDepthNormRaw: rec.closeDepthNormRaw,
+        closeDepthNormClamped: rec.closeDepthNormClamped,
+        atr14Valid: rec.atr14Valid,
+        zoneWidthAtr: rec.zoneWidthAtr,
+        supersededByZoneId: rec.supersededByZoneId,
+        phlLegId: rec.phlLegId
+    });
+    validateV5ZoneLifecycleRecord(baseRecord);
+
+    const isMit = baseRecord.eventType === 'MITIGATED';
+    if (isMit) {
+        if (rec.bodyMitigationPrice === null || rec.bodyMitigationPrice === undefined || !Number.isFinite(rec.bodyMitigationPrice) ||
+            rec.bodyMitigationDepthRaw === null || rec.bodyMitigationDepthRaw === undefined ||
+            !Number.isFinite(rec.bodyMitigationDepthRaw) || rec.bodyMitigationDepthRaw < V5_1_MITIGATION_THRESHOLD - 1e-12) {
+            throw new Error(`V5.1 Bridge Error: MITIGATED event '${baseRecord.lifecycleId}' missing finite body mitigation evidence.`);
+        }
+    }
+
+    return Object.freeze({
+        ...baseRecord,
+        mitigationStatus: isMit ? 'MITIGATED' : 'UNMITIGATED',
+        isMitigated: isMit,
+        mitigatedBaseBarIndex: isMit ? baseRecord.confirmationBaseBarIndex : null,
+        mitigatedTimestamp: isMit ? baseRecord.confirmationTimestamp : null,
+        mitigationDepthRaw: isMit ? rec.bodyMitigationDepthRaw! : null,
+        bodyMitigationPrice: isMit ? rec.bodyMitigationPrice! : null,
+        mitigationThreshold: V5_1_MITIGATION_THRESHOLD
+    });
+}
+
 

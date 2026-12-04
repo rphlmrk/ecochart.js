@@ -10,6 +10,7 @@ import {
     buildV5ZoneId,
     buildV5ZoneLifecycleId,
     computeV5DepthMetrics,
+    evaluateV5BodyMitigation,
     validateV5ZoneLifecycleRecord,
     type V5Direction,
     type V5DTFXLifecycleEventType,
@@ -1050,6 +1051,9 @@ export interface V5DTFXLifecycleEvent extends V5ZoneLifecycleRecord {
     readonly createdSourceBarIndex: number;
     readonly touchExtremePrice: number | null;
     readonly eventClosePrice: number;
+    readonly eventOpenPrice: number;
+    readonly bodyMitigationPrice: number | null;
+    readonly bodyMitigationDepthRaw: number | null;
 }
 
 export interface V5DTFXActiveZoneView {
@@ -1092,6 +1096,8 @@ export interface V5DTFXStrictCBCState {
     readonly historicalDemandBreakCount: number;
     readonly historicalSupplyBreakCount: number;
     readonly historicalLegEndedCount: number;
+    readonly historicalMitigatedDemandCount: number;
+    readonly historicalMitigatedSupplyCount: number;
     // Canonical compatibility mirror (for tests inspecting cbcState.activeZones)
     readonly cbcState: DTFXStrictCBCState;
 }
@@ -1156,6 +1162,8 @@ export function createInitialV5DTFXStrictCBCState(): V5DTFXStrictCBCState {
         historicalDemandBreakCount: 0,
         historicalSupplyBreakCount: 0,
         historicalLegEndedCount: 0,
+        historicalMitigatedDemandCount: 0,
+        historicalMitigatedSupplyCount: 0,
         cbcState: createInitialDTFXStrictCBCState()
     });
 }
@@ -1263,6 +1271,8 @@ function buildV5DTFXLifecycleEvent(params: {
     readonly candle: ML1Candle;
     readonly atr14: number | null;
     readonly touchExtremePrice: number | null;
+    readonly bodyMitigationPrice?: number | null;
+    readonly bodyMitigationDepthRaw?: number | null;
     readonly phlLegIdOverride?: string | null;
 }): V5DTFXLifecycleEvent {
     const {
@@ -1324,7 +1334,10 @@ function buildV5DTFXLifecycleEvent(params: {
         fib07: meta.fib07,
         createdSourceBarIndex: meta.createdSourceBarIndex,
         touchExtremePrice,
-        eventClosePrice: candle.close
+        eventClosePrice: candle.close,
+        eventOpenPrice: candle.open,
+        bodyMitigationPrice: params.bodyMitigationPrice ?? null,
+        bodyMitigationDepthRaw: params.bodyMitigationDepthRaw ?? null
     });
 
     validateV5ZoneLifecycleRecord(record);
@@ -1338,7 +1351,8 @@ export function stepDTFXStrictCBCV5(
     config: DTFXStrictCBCConfig,
     isDiscontinuity: boolean,
     atr14: number | null,
-    phlLegContext?: V5PHLLegContext
+    phlLegContext?: V5PHLLegContext,
+    options?: { readonly enableBodyFib05Mitigation?: boolean }
 ): {
     readonly nextState: V5DTFXStrictCBCState;
     readonly lifecycleEvents: readonly V5DTFXLifecycleEvent[];
@@ -1367,9 +1381,12 @@ export function stepDTFXStrictCBCV5(
     const canOperateInLeg = !isLegCoupled || targetLegId !== null;
 
     const lifecycleEvents: V5DTFXLifecycleEvent[] = [];
+    const enableMitigation = options?.enableBodyFib05Mitigation === true;
     let demandBreaks = state.historicalDemandBreakCount;
     let supplyBreaks = state.historicalSupplyBreakCount;
     let legEndedCount = state.historicalLegEndedCount;
+    let mitigatedDemandCount = state.historicalMitigatedDemandCount;
+    let mitigatedSupplyCount = state.historicalMitigatedSupplyCount;
 
     // 1. Discontinuity / gap reset: emit GAP_RESET before clearing continuous StrictCBC & leg state
     if (effectiveDiscontinuity || (isLegCoupled && phlLegContext!.boundaryEventType === 'GAP_RESET')) {
@@ -1420,6 +1437,8 @@ export function stepDTFXStrictCBCV5(
             historicalDemandBreakCount: demandBreaks,
             historicalSupplyBreakCount: supplyBreaks,
             historicalLegEndedCount: legEndedCount,
+            historicalMitigatedDemandCount: mitigatedDemandCount,
+            historicalMitigatedSupplyCount: mitigatedSupplyCount,
             cbcState: canonStep.nextState
         });
         assertV5DTFXStrictCBCStateConsistency(resetState, config);
@@ -1454,7 +1473,7 @@ export function stepDTFXStrictCBCV5(
         legPhaseLow = null;
     }
 
-    // 3. 1m Retests & Breaks on surviving active zones within the current PHL leg
+    // 3. 1m Breaks, Retests & Body-fib05 Mitigation on surviving active zones within current PHL leg
     const survivingZones: V5DTFXZoneMeta[] = [];
     for (const meta of activeForBar) {
         const brokeOnBar = meta.zoneDirection === 'bull'
@@ -1490,15 +1509,15 @@ export function stepDTFXStrictCBCV5(
             barIndex > meta.createdBaseBarIndex &&
             barIndex > meta.v5LastRetestBaseBarIndex;
 
+        let updatedMeta: V5DTFXZoneMeta;
         if (v5RetestTriggered) {
             const nextCount = meta.v5RetestCount + 1;
-            const updatedMeta: V5DTFXZoneMeta = Object.freeze({
+            updatedMeta = Object.freeze({
                 ...meta,
                 v5RetestCount: nextCount,
                 v5WasOutsideSinceLastEvent: false,
                 v5LastRetestBaseBarIndex: barIndex
             });
-            survivingZones.push(updatedMeta);
 
             const touchExtreme = meta.zoneDirection === 'bull' ? candle.low : candle.high;
             lifecycleEvents.push(buildV5DTFXLifecycleEvent({
@@ -1514,11 +1533,44 @@ export function stepDTFXStrictCBCV5(
                 touchExtremePrice: touchExtreme
             }));
         } else {
-            survivingZones.push(Object.freeze({
+            updatedMeta = Object.freeze({
                 ...meta,
                 v5WasOutsideSinceLastEvent: meta.v5WasOutsideSinceLastEvent || outsideNow
-            }));
+            });
         }
+
+        if (enableMitigation && barIndex > updatedMeta.createdBaseBarIndex) {
+            const mit = evaluateV5BodyMitigation({
+                zoneDirection: updatedMeta.zoneDirection,
+                zoneTop: updatedMeta.zoneTop,
+                zoneBot: updatedMeta.zoneBot,
+                fib05: updatedMeta.fib05,
+                open: candle.open,
+                close: candle.close
+            });
+            if (mit.mitigated) {
+                if (updatedMeta.zoneDirection === 'bull') mitigatedDemandCount++;
+                else mitigatedSupplyCount++;
+
+                lifecycleEvents.push(buildV5DTFXLifecycleEvent({
+                    meta: updatedMeta,
+                    eventType: 'MITIGATED',
+                    zoneActivity: 'MITIGATED',
+                    eventDirection: null,
+                    retestCount: updatedMeta.v5RetestCount,
+                    barIndex,
+                    completedNativeCount: canonStep.nextState.htfBarIndex,
+                    candle,
+                    atr14,
+                    touchExtremePrice: null,
+                    bodyMitigationPrice: mit.bodyExtreme,
+                    bodyMitigationDepthRaw: mit.bodyDepthRaw
+                }));
+                continue; // Stop active extension immediately on mitigation candle
+            }
+        }
+
+        survivingZones.push(updatedMeta);
     }
 
     // 4. Accumulate HTF bucket with exact per-extremum PHL leg IDs
@@ -1817,6 +1869,8 @@ export function stepDTFXStrictCBCV5(
         historicalDemandBreakCount: demandBreaks,
         historicalSupplyBreakCount: supplyBreaks,
         historicalLegEndedCount: legEndedCount,
+        historicalMitigatedDemandCount: mitigatedDemandCount,
+        historicalMitigatedSupplyCount: mitigatedSupplyCount,
         cbcState: nextCbcCompat
     });
     assertV5DTFXStrictCBCStateConsistency(nextState, config);
@@ -1834,7 +1888,8 @@ export function stepDTFXStrictCBCV5Multi(
     configs: readonly DTFXStrictCBCConfig[],
     isDiscontinuity: boolean,
     atr14: number | null,
-    phlLegContexts?: V5PHLMultiLegContext
+    phlLegContexts?: V5PHLMultiLegContext,
+    options?: { readonly enableBodyFib05Mitigation?: boolean }
 ): {
     readonly nextState: V5DTFXStrictCBCMultiState;
     readonly lifecycleEvents: readonly V5DTFXLifecycleEvent[];
@@ -1860,18 +1915,37 @@ export function stepDTFXStrictCBCV5Multi(
             cfg,
             isDiscontinuity,
             atr14,
-            phlLegContexts ? phlLegContexts[tf] : undefined
+            phlLegContexts ? phlLegContexts[tf] : undefined,
+            options
         );
         mutableState[tf] = res.nextState;
         allEvents.push(...res.lifecycleEvents);
     }
 
-    allEvents.sort((a, b) =>
-        a.confirmationBaseBarIndex - b.confirmationBaseBarIndex ||
-        a.zoneTimeframe.localeCompare(b.zoneTimeframe) ||
-        a.eventType.localeCompare(b.eventType) ||
-        a.lifecycleId.localeCompare(b.lifecycleId)
-    );
+    if (options?.enableBodyFib05Mitigation === true) {
+        const phaseRank: Readonly<Record<string, number>> = {
+            LEG_ENDED: 0,
+            BROKEN: 1,
+            GAP_RESET: 1,
+            CREATED: 2,
+            RETESTED: 3,
+            MITIGATED: 4,
+            EVICTED: 5
+        };
+        allEvents.sort((a, b) =>
+            a.confirmationBaseBarIndex - b.confirmationBaseBarIndex ||
+            a.zoneTimeframe.localeCompare(b.zoneTimeframe) ||
+            (phaseRank[a.eventType] ?? 9) - (phaseRank[b.eventType] ?? 9) ||
+            a.lifecycleId.localeCompare(b.lifecycleId)
+        );
+    } else {
+        allEvents.sort((a, b) =>
+            a.confirmationBaseBarIndex - b.confirmationBaseBarIndex ||
+            a.zoneTimeframe.localeCompare(b.zoneTimeframe) ||
+            a.eventType.localeCompare(b.eventType) ||
+            a.lifecycleId.localeCompare(b.lifecycleId)
+        );
+    }
 
     return {
         nextState: Object.freeze(mutableState),
