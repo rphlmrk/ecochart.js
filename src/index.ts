@@ -131,6 +131,7 @@ import { runPhaseCV5ChartAcceptanceTests } from './test/phaseC-v5-chart-acceptan
 import { runPhaseDV5Step3AAcceptanceTests } from './test/phaseD-v5-pipeline-censoring-acceptance';
 import { runPhaseEV5Part1AuditAcceptanceTests } from './test/phaseE-v5-part1-audit-acceptance';
 import { runPhaseEV5ExportAcceptanceTests } from './test/phaseE-v5-export-acceptance';
+import { runPhaseEV51StageAContractAcceptanceTests } from './test/phaseE-v51-stageA-contract-acceptance';
 export {
     runPhase1V6AcceptanceTests,
     runPhase2V4MTFAcceptanceTests,
@@ -141,7 +142,8 @@ export {
     runPhaseCV5ChartAcceptanceTests,
     runPhaseDV5Step3AAcceptanceTests,
     runPhaseEV5Part1AuditAcceptanceTests,
-    runPhaseEV5ExportAcceptanceTests
+    runPhaseEV5ExportAcceptanceTests,
+    runPhaseEV51StageAContractAcceptanceTests
 };
 
 const auditBoundButtons = new WeakSet<HTMLElement>();
@@ -6241,5 +6243,6 @@ export class WorkspaceManager {
         (window as any).runPhaseDV5Step3AAcceptanceTests = runPhaseDV5Step3AAcceptanceTests;
         (window as any).runPhaseEV5Part1AuditAcceptanceTests = runPhaseEV5Part1AuditAcceptanceTests;
         (window as any).runPhaseEV5ExportAcceptanceTests = runPhaseEV5ExportAcceptanceTests;
+        (window as any).runPhaseEV51StageAContractAcceptanceTests = runPhaseEV51StageAContractAcceptanceTests;
     }
 }

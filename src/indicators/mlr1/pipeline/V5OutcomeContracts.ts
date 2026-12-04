@@ -1,8 +1,14 @@
 import {
+    MLR1_V5_1_LIFECYCLE_SCHEMA_VERSION,
+    MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION,
+    MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION,
+    MLR1_V5_1_ZONE_SUMMARY_SCHEMA_VERSION,
     MLR1_V5_MODEL_INPUT_SCHEMA_VERSION,
     MLR1_V5_REPRESENTATION_SCHEMA_VERSION,
+    TIER_C_V5_1_QUARANTINE_LIST,
     TIER_C_V5_QUARANTINE_LIST
 } from '../dataset/DatasetSchema';
+import type { DatasetManifest } from '../dataset/DatasetManifest';
 import type { V3HorizonOutcomeClass } from './MultiHorizonOutcomeEngine';
 import {
     V4_HORIZONS,
@@ -47,14 +53,15 @@ export type V5ZoneSide = 'DEMAND' | 'SUPPLY' | 'PHL_BUY_ZONE' | 'PHL_SELL_ZONE';
 export type V5Direction = 'bull' | 'bear';
 export type V5EventRole = 'TRADE_CANDIDATE' | 'ZONE_LIFECYCLE';
 
-// DTFX cannot emit SUPERSEDED; PHL cannot emit LEG_ENDED
+// DTFX cannot emit SUPERSEDED; PHL cannot emit LEG_ENDED or MITIGATED
 export type V5DTFXLifecycleEventType =
     | 'CREATED'
     | 'RETESTED'
     | 'BROKEN'
     | 'EVICTED'
     | 'GAP_RESET'
-    | 'LEG_ENDED';
+    | 'LEG_ENDED'
+    | 'MITIGATED';
 
 export type V5ZoneLifecycleEvent = V5DTFXLifecycleEventType | 'SUPERSEDED';
 
@@ -64,7 +71,8 @@ export type V5ZoneActivityState =
     | 'EVICTED'
     | 'SUPERSEDED'
     | 'GAP_RESET'
-    | 'LEG_ENDED';
+    | 'LEG_ENDED'
+    | 'MITIGATED';
 
 // Re-export V4 Tier A confirmation type without altering its fields
 export type V5TierAConfirmationBaseline = V4TierAAtConfirmation;
@@ -249,7 +257,7 @@ export function isV5PhlDsAligned(
 
 const VALID_V5_SOURCES = new Set<string>(['DTFX_STRICTCBC', 'PHL']);
 const VALID_V5_TIMEFRAMES = new Set<string>(['1m', '3m', '5m']);
-const VALID_V5_LIFECYCLE_EVENTS = new Set<string>(['CREATED', 'RETESTED', 'BROKEN', 'EVICTED', 'SUPERSEDED', 'GAP_RESET', 'LEG_ENDED']);
+const VALID_V5_LIFECYCLE_EVENTS = new Set<string>(['CREATED', 'RETESTED', 'BROKEN', 'EVICTED', 'SUPERSEDED', 'GAP_RESET', 'LEG_ENDED', 'MITIGATED']);
 
 export function validateV5ZoneLifecycleRecord(r: V5ZoneLifecycleRecord): void {
     if (!r || typeof r !== 'object') {
@@ -284,8 +292,9 @@ export function validateV5ZoneLifecycleRecord(r: V5ZoneLifecycleRecord): void {
             throw new Error('V5 Lifecycle Error: DTFX LEG_ENDED requires a non-empty phlLegId.');
         }
     } else {
-        if (r.eventType === 'LEG_ENDED' || r.zoneActivity === 'LEG_ENDED') {
-            throw new Error('V5 Lifecycle Error: PHL cannot emit LEG_ENDED.');
+        if (r.eventType === 'LEG_ENDED' || r.zoneActivity === 'LEG_ENDED' ||
+            r.eventType === 'MITIGATED' || r.zoneActivity === 'MITIGATED') {
+            throw new Error(`V5 Lifecycle Error: PHL cannot emit '${r.eventType}'.`);
         }
         if (r.phlLegId !== null) {
             throw new Error('V5 Lifecycle Error: PHL records must have phlLegId=null.');
@@ -308,7 +317,8 @@ export function validateV5ZoneLifecycleRecord(r: V5ZoneLifecycleRecord): void {
         EVICTED: 'EVICTED',
         SUPERSEDED: 'SUPERSEDED',
         GAP_RESET: 'GAP_RESET',
-        LEG_ENDED: 'LEG_ENDED'
+        LEG_ENDED: 'LEG_ENDED',
+        MITIGATED: 'MITIGATED'
     };
     if (r.zoneActivity !== expectedActivity[r.eventType]) {
         throw new Error(`V5 Lifecycle Error: eventType '${r.eventType}' requires zoneActivity '${expectedActivity[r.eventType]}', got '${String(r.zoneActivity)}'.`);
@@ -335,6 +345,20 @@ export function validateV5ZoneLifecycleRecord(r: V5ZoneLifecycleRecord): void {
         }
     } else if (r.supersededByZoneId !== null) {
         throw new Error('V5 Lifecycle Error: supersededByZoneId must be null unless eventType is SUPERSEDED.');
+    }
+
+    if (r.eventType === 'MITIGATED') {
+        if (r.source !== 'DTFX_STRICTCBC' ||
+            r.zoneActivity !== 'MITIGATED' ||
+            r.eventDirection !== null ||
+            r.outcomeEligible !== false ||
+            r.eventRole !== 'ZONE_LIFECYCLE' ||
+            r.supersededByZoneId !== null ||
+            r.retestEpisodeId !== null ||
+            r.confirmationBaseBarIndex <= r.createdBaseBarIndex ||
+            r.confirmationTimestamp <= r.createdConfirmationTimestamp) {
+            throw new Error(`V5 Lifecycle Error: invalid MITIGATED lifecycle contract on '${r.lifecycleId}'.`);
+        }
     }
 
     if (!Number.isFinite(r.zoneTop) || !Number.isFinite(r.zoneBot) || r.zoneTop <= r.zoneBot) {
@@ -698,3 +722,257 @@ export function assertV5RepresentationZeroTierCLeakage(columns: readonly string[
         }
     }
 }
+
+// =========================================================================
+// Stage A: V5.1 Body-fib05 Mitigation Contract & Zero-Lookahead Summary
+// =========================================================================
+
+export const V5_1_REPRESENTATION_SCHEMA_VERSION = MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION;
+export const V5_1_MODEL_INPUT_SCHEMA_VERSION = MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION;
+export const V5_1_LIFECYCLE_SCHEMA_VERSION = MLR1_V5_1_LIFECYCLE_SCHEMA_VERSION;
+export const V5_1_ZONE_SUMMARY_SCHEMA_VERSION = MLR1_V5_1_ZONE_SUMMARY_SCHEMA_VERSION;
+export const V5_1_TEACHER_VERSION = 'CHRONOS_V5_1_PHL_ENTRY_ZONES_AND_DTFX_MITIGATION_v1';
+export const V5_1_MITIGATION_THRESHOLD = 0.5 as const;
+export const V5_1_MITIGATION_TRIGGER_RULE = 'BODY_FIB05' as const;
+
+export type V5MitigationStatus = 'MITIGATED' | 'UNMITIGATED';
+
+export type V5DtfxTerminationReason =
+    | 'MITIGATED'
+    | 'BROKEN'
+    | 'LEG_ENDED'
+    | 'GAP_RESET'
+    | 'EVICTED'
+    | 'END_OF_STREAM';
+
+const VALID_V51_TERMINATION_REASONS = new Set<string>([
+    'MITIGATED',
+    'BROKEN',
+    'LEG_ENDED',
+    'GAP_RESET',
+    'EVICTED',
+    'END_OF_STREAM'
+]);
+
+export interface V5DtfxZoneSummaryRecord {
+    readonly zoneId: string;
+    readonly symbol: string;
+    readonly phlLegId: string | null;
+    readonly zoneTimeframe: V5ZoneTimeframe;
+    readonly zoneSide: 'DEMAND' | 'SUPPLY';
+    readonly zoneDirection: V5Direction;
+    readonly zoneTop: number;
+    readonly zoneBot: number;
+    readonly fib05: number;
+    readonly createdBaseBarIndex: number;
+    readonly createdConfirmationTimestamp: number;
+    readonly terminalBaseBarIndex: number;
+    readonly terminalTimestamp: number;
+    readonly retestCountWithinLeg: number;
+    readonly mitigation_status: V5MitigationStatus;
+    readonly is_mitigated: boolean;
+    readonly mitigated_base_bar_index: number | null;
+    readonly mitigated_timestamp: number | null;
+    readonly mitigation_depth_raw: number;
+    readonly mitigation_threshold: typeof V5_1_MITIGATION_THRESHOLD;
+    readonly termination_reason: V5DtfxTerminationReason;
+}
+
+export interface V51CausalRepresentationMitigationFields {
+    readonly v5_historical_mitigated_demand_count: number;
+    readonly v5_historical_mitigated_supply_count: number;
+}
+
+export interface V51ZoneLifecycleAccountingSummary extends V5ZoneLifecycleAccountingSummary {
+    readonly dtfxMitigatedCount: number;
+}
+
+export interface V51DtfxReducerSummary extends V5DtfxReducerSummary {
+    readonly zonesCompletedMitigated: number;
+}
+
+/**
+ * Pure body-penetration rule for 50% (fib05) mitigation:
+ * - Demand: min(open, close) <= fib05
+ * - Supply: max(open, close) >= fib05
+ * Wick crossings without body penetration do NOT mitigate.
+ */
+export function evaluateV5BodyMitigation(params: {
+    readonly zoneDirection: V5Direction;
+    readonly zoneTop: number;
+    readonly zoneBot: number;
+    readonly fib05: number;
+    readonly open: number;
+    readonly close: number;
+}): { readonly mitigated: boolean; readonly bodyExtreme: number; readonly bodyDepthRaw: number } {
+    const { zoneDirection, zoneTop, zoneBot, fib05, open, close } = params;
+    if (zoneDirection !== 'bull' && zoneDirection !== 'bear') {
+        throw new Error(`V5.1 Mitigation Error: invalid zoneDirection '${String(zoneDirection)}'.`);
+    }
+    if (!Number.isFinite(zoneTop) || !Number.isFinite(zoneBot) || zoneTop <= zoneBot) {
+        throw new Error(`V5.1 Mitigation Error: invalid bounds [${zoneBot}, ${zoneTop}].`);
+    }
+    const expectedMid = (zoneTop + zoneBot) * 0.5;
+    const midTol = 1e-12 * Math.max(1, Math.abs(expectedMid));
+    if (!Number.isFinite(fib05) || Math.abs(fib05 - expectedMid) > midTol) {
+        throw new Error(`V5.1 Mitigation Error: fib05 (${fib05}) must equal zone midpoint (${expectedMid}).`);
+    }
+    if (!Number.isFinite(open) || open <= 0 || !Number.isFinite(close) || close <= 0) {
+        throw new Error(`V5.1 Mitigation Error: invalid candle open/close (${open}, ${close}).`);
+    }
+    const bodyExtreme = zoneDirection === 'bull' ? Math.min(open, close) : Math.max(open, close);
+    const mitigated = zoneDirection === 'bull' ? bodyExtreme <= fib05 : bodyExtreme >= fib05;
+    const bodyDepthRaw = computeV5DepthMetrics(zoneTop, zoneBot, bodyExtreme, zoneDirection).raw;
+    return Object.freeze({ mitigated, bodyExtreme, bodyDepthRaw });
+}
+
+export function validateV5DtfxZoneSummaryRecord(r: V5DtfxZoneSummaryRecord): void {
+    if (!r || typeof r !== 'object') throw new Error('V5.1 Summary Error: record must be an object.');
+    if (typeof r.zoneId !== 'string' || r.zoneId.trim().length === 0 ||
+        typeof r.symbol !== 'string' || r.symbol.trim().length === 0) {
+        throw new Error('V5.1 Summary Error: empty zoneId or symbol.');
+    }
+    if (r.phlLegId !== null && (typeof r.phlLegId !== 'string' || r.phlLegId.trim().length === 0)) {
+        throw new Error(`V5.1 Summary Error: phlLegId must be null or a non-empty string, got '${String(r.phlLegId)}'.`);
+    }
+    if (r.zoneTimeframe !== '1m' && r.zoneTimeframe !== '3m' && r.zoneTimeframe !== '5m') {
+        throw new Error(`V5.1 Summary Error: invalid timeframe '${String(r.zoneTimeframe)}'.`);
+    }
+    const expDir: V5Direction = r.zoneSide === 'DEMAND' ? 'bull' : r.zoneSide === 'SUPPLY' ? 'bear' : ('' as never);
+    if ((r.zoneSide !== 'DEMAND' && r.zoneSide !== 'SUPPLY') || r.zoneDirection !== expDir) {
+        throw new Error(`V5.1 Summary Error: invalid zoneSide/zoneDirection (${String(r.zoneSide)}/${String(r.zoneDirection)}).`);
+    }
+    if (!Number.isFinite(r.zoneTop) || !Number.isFinite(r.zoneBot) || r.zoneTop <= r.zoneBot) {
+        throw new Error(`V5.1 Summary Error: invalid bounds [${r.zoneBot}, ${r.zoneTop}].`);
+    }
+    const expectedMid = (r.zoneTop + r.zoneBot) * 0.5;
+    const midTol = 1e-12 * Math.max(1, Math.abs(expectedMid));
+    if (!Number.isFinite(r.fib05) || Math.abs(r.fib05 - expectedMid) > midTol) {
+        throw new Error(`V5.1 Summary Error: fib05 (${r.fib05}) !== midpoint (${expectedMid}).`);
+    }
+    if (!Number.isSafeInteger(r.createdBaseBarIndex) || r.createdBaseBarIndex < 0 ||
+        !Number.isSafeInteger(r.terminalBaseBarIndex) || r.terminalBaseBarIndex < r.createdBaseBarIndex ||
+        !Number.isSafeInteger(r.createdConfirmationTimestamp) || r.createdConfirmationTimestamp <= 0 ||
+        !Number.isSafeInteger(r.terminalTimestamp) || r.terminalTimestamp < r.createdConfirmationTimestamp ||
+        !Number.isSafeInteger(r.retestCountWithinLeg) || r.retestCountWithinLeg < 0) {
+        throw new Error('V5.1 Summary Error: invalid indices, timestamps, or retestCountWithinLeg.');
+    }
+    if (typeof r.termination_reason !== 'string' || !VALID_V51_TERMINATION_REASONS.has(r.termination_reason)) {
+        throw new Error(`V5.1 Summary Error: invalid termination_reason '${String(r.termination_reason)}'.`);
+    }
+    if (r.mitigation_threshold !== V5_1_MITIGATION_THRESHOLD || !Number.isFinite(r.mitigation_depth_raw)) {
+        throw new Error('V5.1 Summary Error: invalid mitigation_threshold or mitigation_depth_raw.');
+    }
+
+    if (r.mitigation_status === 'MITIGATED') {
+        if (!r.is_mitigated || r.termination_reason !== 'MITIGATED' ||
+            typeof r.mitigated_base_bar_index !== 'number' ||
+            !Number.isSafeInteger(r.mitigated_base_bar_index) ||
+            r.mitigated_base_bar_index !== r.terminalBaseBarIndex ||
+            r.mitigated_base_bar_index <= r.createdBaseBarIndex ||
+            typeof r.mitigated_timestamp !== 'number' ||
+            !Number.isSafeInteger(r.mitigated_timestamp) ||
+            r.mitigated_timestamp !== r.terminalTimestamp ||
+            r.mitigated_timestamp <= r.createdConfirmationTimestamp ||
+            r.mitigation_depth_raw < 0.5 - 1e-12) {
+            throw new Error(`V5.1 Summary Error: invalid MITIGATED summary state on '${r.zoneId}'.`);
+        }
+    } else if (r.mitigation_status === 'UNMITIGATED') {
+        if (r.is_mitigated || r.termination_reason === 'MITIGATED' ||
+            r.mitigated_base_bar_index !== null || r.mitigated_timestamp !== null) {
+            throw new Error(`V5.1 Summary Error: invalid UNMITIGATED summary state on '${r.zoneId}'.`);
+        }
+        if (r.mitigation_depth_raw >= V5_1_MITIGATION_THRESHOLD) {
+            throw new Error(`V5.1 Summary Error: UNMITIGATED zone '${r.zoneId}' reached the mitigation threshold.`);
+        }
+    } else {
+        throw new Error(`V5.1 Summary Error: unknown mitigation_status '${String(r.mitigation_status)}'.`);
+    }
+}
+
+export function isV51Manifest(manifest: DatasetManifest): boolean {
+    return manifest.representationSchemaVersion === V5_1_REPRESENTATION_SCHEMA_VERSION ||
+        manifest.modelInputSchemaVersion === V5_1_MODEL_INPUT_SCHEMA_VERSION ||
+        manifest.lifecycleSchemaVersion === V5_1_LIFECYCLE_SCHEMA_VERSION ||
+        manifest.zoneSummarySchemaVersion === V5_1_ZONE_SUMMARY_SCHEMA_VERSION ||
+        manifest.teacherVersion === V5_1_TEACHER_VERSION ||
+        manifest.v51MitigationConfig !== undefined;
+}
+
+export function validateV51ManifestCompatibility(
+    manifest: DatasetManifest,
+    actualDtfxZoneSummaryRowCount: number
+): void {
+    if (!isV51Manifest(manifest)) {
+        throw new Error('V5.1 Manifest Error: manifest is not a V5.1 artifact.');
+    }
+    if (manifest.datasetVersion !== V5_DATASET_VERSION ||
+        manifest.representationSchemaVersion !== V5_1_REPRESENTATION_SCHEMA_VERSION ||
+        manifest.modelInputSchemaVersion !== V5_1_MODEL_INPUT_SCHEMA_VERSION ||
+        manifest.lifecycleSchemaVersion !== V5_1_LIFECYCLE_SCHEMA_VERSION ||
+        manifest.zoneSummarySchemaVersion !== V5_1_ZONE_SUMMARY_SCHEMA_VERSION ||
+        manifest.teacherVersion !== V5_1_TEACHER_VERSION) {
+        throw new Error('V5.1 Manifest Error: incomplete or mixed V5.0/V5.1 schema or teacher versions.');
+    }
+
+    const mc = manifest.v51MitigationConfig;
+    if (!mc || typeof mc !== 'object' ||
+        Object.keys(mc).length !== 4 ||
+        mc.mitigationThreshold !== V5_1_MITIGATION_THRESHOLD ||
+        mc.triggerRule !== V5_1_MITIGATION_TRIGGER_RULE ||
+        mc.rollingLegWindow !== 2 ||
+        !Number.isSafeInteger(mc.dtfxZoneSummaryFileRowCount) ||
+        mc.dtfxZoneSummaryFileRowCount < 0) {
+        throw new Error('V5.1 Manifest Error: missing or invalid v51MitigationConfig.');
+    }
+
+    const lifeMit = manifest.zoneLifecycleAccounting?.dtfxMitigatedCount;
+    const redMit = manifest.v5OutcomeAndCensoringAccounting?.dtfxReducerSummary.zonesCompletedMitigated;
+    if (typeof lifeMit !== 'number' || !Number.isSafeInteger(lifeMit) || lifeMit < 0 ||
+        typeof redMit !== 'number' || !Number.isSafeInteger(redMit) || redMit < 0 ||
+        lifeMit !== redMit) {
+        throw new Error('V5.1 Manifest Error: dtfxMitigatedCount must exist and equal zonesCompletedMitigated.');
+    }
+
+    if (!Number.isSafeInteger(actualDtfxZoneSummaryRowCount) ||
+        actualDtfxZoneSummaryRowCount < 0 ||
+        mc.dtfxZoneSummaryFileRowCount !== actualDtfxZoneSummaryRowCount) {
+        throw new Error(
+            `V5.1 Manifest Error: dtfxZoneSummaryFileRowCount (${mc.dtfxZoneSummaryFileRowCount}) !== actual (${actualDtfxZoneSummaryRowCount}).`
+        );
+    }
+}
+
+export function summarizeV51ZoneLifecycleAccounting(
+    records: readonly V5ZoneLifecycleRecord[]
+): V51ZoneLifecycleAccountingSummary {
+    const nonMitigated: V5ZoneLifecycleRecord[] = [];
+    let dtfxMitigatedCount = 0;
+    for (const r of records) {
+        validateV5ZoneLifecycleRecord(r);
+        if (r.eventType === 'MITIGATED') {
+            dtfxMitigatedCount++;
+        } else {
+            nonMitigated.push(r);
+        }
+    }
+    const base = summarizeV5ZoneLifecycleAccounting(nonMitigated);
+    return Object.freeze({
+        ...base,
+        dtfxMitigatedCount
+    });
+}
+
+const V5_1_PROHIBITED_REP_TERMS = new Set(TIER_C_V5_1_QUARANTINE_LIST.map(k => k.toLowerCase()));
+
+export function assertV51RepresentationZeroTierCLeakage(columns: readonly string[]): void {
+    assertV5RepresentationZeroTierCLeakage(columns);
+    for (const col of columns) {
+        const lower = col.toLowerCase();
+        const stripped = lower.replace(/^tiera_|^v5_/, '');
+        if (V5_1_PROHIBITED_REP_TERMS.has(lower) || V5_1_PROHIBITED_REP_TERMS.has(stripped)) {
+            throw new Error(`V5.1 Leakage Error: post-lifecycle field '${col}' is prohibited in representation layer.`);
+        }
+    }
+}
+

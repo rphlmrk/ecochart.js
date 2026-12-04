@@ -134,3 +134,23 @@ export const MLR1_V5_MODEL_INPUT_SCHEMA_VERSION = 'MLR1_MODEL_INPUT_V5';
 
 export const TIER_A_V5_CONTINUOUS_MTF_COLUMNS = TIER_A_V4_CONTINUOUS_MTF_COLUMNS;
 export const TIER_C_V5_QUARANTINE_LIST = TIER_C_V4_QUARANTINE_LIST;
+
+// =========================================================================
+// V5.1 Artifact-Contract Revision (Body-fib05 Mitigation Tracking)
+// =========================================================================
+
+export const MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION = 'MLR1_REPRESENTATION_V5_1';
+export const MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION = 'MLR1_MODEL_INPUT_V5_1';
+export const MLR1_V5_1_LIFECYCLE_SCHEMA_VERSION = 'MLR1_LIFECYCLE_V5_1';
+export const MLR1_V5_1_ZONE_SUMMARY_SCHEMA_VERSION = 'MLR1_DTFX_ZONE_SUMMARY_V5_1';
+
+export const TIER_C_V5_1_QUARANTINE_LIST = [
+    ...TIER_C_V5_QUARANTINE_LIST,
+    'mitigation_status',
+    'is_mitigated',
+    'mitigated_base_bar_index',
+    'mitigated_timestamp',
+    'mitigation_depth_raw',
+    'termination_reason'
+] as const;
+

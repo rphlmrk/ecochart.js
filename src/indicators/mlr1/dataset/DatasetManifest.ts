@@ -103,6 +103,7 @@ export interface DatasetManifest {
         readonly dtfxEvictedCount: number;
         readonly dtfxGapResetCount: number;
         readonly dtfxLegEndedCount: number;
+        readonly dtfxMitigatedCount?: number;
         readonly dtfxLegEndedByTimeframe?: {
             readonly '1m': number;
             readonly '3m': number;
@@ -119,6 +120,14 @@ export interface DatasetManifest {
         readonly requireContiguous: boolean;
         readonly include3m5mMtf: boolean;
     };
+    readonly v51MitigationConfig?: {
+        readonly mitigationThreshold: 0.5;
+        readonly triggerRule: 'BODY_FIB05';
+        readonly rollingLegWindow: 2;
+        readonly dtfxZoneSummaryFileRowCount: number;
+    };
+    readonly lifecycleSchemaVersion?: string;
+    readonly zoneSummarySchemaVersion?: string;
     readonly v5OutcomeAndCensoringAccounting?: {
         readonly candidateAccounting: {
             readonly totalCandidateEvents: number;
@@ -134,6 +143,7 @@ export interface DatasetManifest {
         readonly dtfxReducerSummary: {
             readonly totalZonesCreated: number;
             readonly zonesCompletedBrokenBeforeBoundary: number;
+            readonly zonesCompletedMitigated?: number;
             readonly zonesCensoredByLegEnded: number;
             readonly zonesCensoredByGapReset: number;
             readonly zonesCensoredByEviction: number;
