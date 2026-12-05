@@ -1404,12 +1404,31 @@ function assertNoEarlierDtfxBreakOrMitigation(
     },
     endBarInclusive: number
 ): number | null {
+    if (!Number.isSafeInteger(zone.createdBaseBarIndex) ||
+        zone.createdBaseBarIndex < 0 ||
+        zone.createdBaseBarIndex >= rawCandles.length ||
+        !Number.isSafeInteger(endBarInclusive) ||
+        endBarInclusive < zone.createdBaseBarIndex ||
+        endBarInclusive >= rawCandles.length ||
+        !Number.isFinite(zone.zoneTop) ||
+        !Number.isFinite(zone.zoneBot) ||
+        !Number.isFinite(zone.fib05) ||
+        zone.zoneTop <= zone.zoneBot ||
+        (zone.zoneDirection !== 'bull' && zone.zoneDirection !== 'bear')) {
+        throw new Error(`V5.1 Audit Error: invalid scan bounds or zone geometry for '${zone.zoneId}'.`);
+    }
     let lastSurvDepth: number | null = null;
     for (let kb = zone.createdBaseBarIndex + 1; kb <= endBarInclusive; kb++) {
         const rc = rawCandles[kb];
+        if (!rc || !Number.isFinite(rc.open) || rc.open <= 0 ||
+            !Number.isFinite(rc.high) || rc.high <= 0 ||
+            !Number.isFinite(rc.low) || rc.low <= 0 ||
+            !Number.isFinite(rc.close) || rc.close <= 0) {
+            throw new Error(`V5.1 Audit Error: invalid OHLC at raw candle ${kb}.`);
+        }
         const broke = zone.zoneDirection === 'bull' ? rc.close < zone.zoneBot : rc.close > zone.zoneTop;
         if (broke) {
-            throw new Error(`V5.1 Audit Error: zone '${zone.zoneId}' broke at earlier bar ${kb} (missed BROKEN).`);
+            throw new Error(`V5.1 Audit Error: zone '${zone.zoneId}' broke at bar ${kb} (missed BROKEN).`);
         }
         const evM = evaluateV5BodyMitigation({
             zoneDirection: zone.zoneDirection,
@@ -1420,7 +1439,7 @@ function assertNoEarlierDtfxBreakOrMitigation(
             close: rc.close
         });
         if (evM.mitigated) {
-            throw new Error(`V5.1 Audit Error: zone '${zone.zoneId}' mitigated at earlier bar ${kb} (missed MITIGATED).`);
+            throw new Error(`V5.1 Audit Error: zone '${zone.zoneId}' mitigated at bar ${kb} (missed MITIGATED).`);
         }
         lastSurvDepth = evM.bodyDepthRaw;
     }
@@ -1812,6 +1831,14 @@ export class V51ArtifactAuditor {
                 }
                 expectedOutcomeRowsById.set(outRow.v5_event_id, outRow);
             }
+            if (independentObsByBar.length !== rawCandles.length ||
+                independentObsIdByBar.length !== rawCandles.length ||
+                independentCtx3mByBar.length !== rawCandles.length ||
+                independentCtx5mByBar.length !== rawCandles.length ||
+                isDiscontinuityByBar.length !== rawCandles.length ||
+                independentAtrValidByBar.length !== rawCandles.length) {
+                return fail('other', 'V5.1 Audit Error: independent observation/discontinuity arrays misaligned with rawCandles.');
+            }
 
             // 5. V5.1 ZoneLifecycle CSV audit + timeline + native indices + transactional sequence accumulator
             const continuousBaseTimestamps = rawCandles.map(c => c.time);
@@ -2178,8 +2205,11 @@ export class V51ArtifactAuditor {
                     const sameBarTerminatedIds = new Set<string>();
                     for (const ev of tfPhl) {
                         if (ev.eventType === 'RETESTED') {
-                            if (!ev.retestEpisodeId || seenPhlRetestEpsStep6.has(ev.retestEpisodeId)) {
-                                return fail('id', `V5.1 Duplicate or missing PHL retestEpisodeId '${String(ev.retestEpisodeId)}'.`);
+                            if (typeof ev.retestEpisodeId !== 'string' || ev.retestEpisodeId.trim().length === 0) {
+                                return fail('id', `V5.1 PHL RETESTED record '${ev.lifecycleId}' has invalid/empty retestEpisodeId.`);
+                            }
+                            if (seenPhlRetestEpsStep6.has(ev.retestEpisodeId)) {
+                                return fail('id', `V5.1 Duplicate PHL retestEpisodeId '${ev.retestEpisodeId}'.`);
                             }
                             seenPhlRetestEpsStep6.add(ev.retestEpisodeId);
                             if (phlEvictedByZoneId.has(ev.zoneId) || phlZoneTerminals.has(ev.zoneId)) {
@@ -2294,8 +2324,9 @@ export class V51ArtifactAuditor {
                         indDtfxActiveOrderByTf[ev.zoneTimeframe].push(ev.zoneId);
                     } else if (ev.eventType === 'RETESTED') {
                         const existing = activeDtfxZones.get(ev.zoneId);
-                        if (ev.retestEpisodeId === null || seenDtfxRetestEps.has(ev.retestEpisodeId)) {
-                            return fail('id', `V5.1 Duplicate or null DTFX retestEpisodeId '${String(ev.retestEpisodeId)}'.`);
+                        if (typeof ev.retestEpisodeId !== 'string' || ev.retestEpisodeId.trim().length === 0 ||
+                            seenDtfxRetestEps.has(ev.retestEpisodeId)) {
+                            return fail('id', `V5.1 Invalid or duplicate DTFX retestEpisodeId '${String(ev.retestEpisodeId)}'.`);
                         }
                         if (!existing || !existing.wasOutside || b <= existing.createdBaseBarIndex || b <= existing.lastRetestBar) {
                             return fail('chrono', `V5.1 DTFX RETESTED '${ev.zoneId}' at bar ${b} violated outside-to-inside transition.`);
@@ -2396,7 +2427,21 @@ export class V51ArtifactAuditor {
                         if (!existing) {
                             return fail('other', `DTFX EVICTED '${ev.lifecycleId}' on unknown/inactive zone.`);
                         }
-                        const lastSurvDepth = assertNoEarlierDtfxBreakOrMitigation(
+                        const prevSurvDepth = b > existing.createdBaseBarIndex
+                            ? assertNoEarlierDtfxBreakOrMitigation(
+                                rawCandles,
+                                {
+                                    zoneId: ev.zoneId,
+                                    zoneDirection: existing.zoneDirection,
+                                    zoneTop: existing.zoneTop,
+                                    zoneBot: existing.zoneBot,
+                                    fib05: existing.fib05,
+                                    createdBaseBarIndex: existing.createdBaseBarIndex
+                                },
+                                b - 1
+                            )
+                            : null;
+                        assertNoEarlierDtfxBreakOrMitigation(
                             rawCandles,
                             {
                                 zoneId: ev.zoneId,
@@ -2406,9 +2451,9 @@ export class V51ArtifactAuditor {
                                 fib05: existing.fib05,
                                 createdBaseBarIndex: existing.createdBaseBarIndex
                             },
-                            b - 1
+                            b
                         );
-                        expectedUnmitDepthByZoneId.set(ev.zoneId, lastSurvDepth ?? 0);
+                        expectedUnmitDepthByZoneId.set(ev.zoneId, prevSurvDepth ?? 0);
                         evictedOnBarByTf[ev.zoneTimeframe].push(ev.zoneId);
                         activeDtfxZones.delete(ev.zoneId);
                     }
@@ -3103,11 +3148,9 @@ export class V51ArtifactAuditor {
                 const entryBar = info.bar + 1;
                 const phlTerm = phlZoneTerminals.get(info.cand.phlZoneId);
                 const maxBar = phlTerm ? (phlTerm.reason === 'GAP_RESET' ? phlTerm.bar - 1 : phlTerm.bar) : lastBarIndex;
-                if (entryBar >= rawCandles.length) {
-                    indExclMissing++;
-                } else if (!independentAtrValidByBar[info.bar]) {
+                if (!independentAtrValidByBar[info.bar]) {
                     indExclAtr++;
-                } else if (entryBar > maxBar) {
+                } else if (entryBar > maxBar || entryBar >= rawCandles.length || isDiscontinuityByBar[entryBar]) {
                     indExclMissing++;
                 } else {
                     indEligibleCandidateIds.add(cId);

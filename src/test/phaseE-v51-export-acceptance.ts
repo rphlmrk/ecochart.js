@@ -22,8 +22,17 @@ import { parseCsvDocumentCRLF, serializeCsvRecord } from '../indicators/mlr1/pip
 import { V51ArtifactAuditor, V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
 import {
     assertUniqueColumns,
+    buildV51StreamingDatasetManifest,
+    buildV5ContinuousHeader,
     formatV51RepresentationRow,
+    formatV5ContinuousRow,
     getV51FileNames,
+    getV5Canonical1mFeatureKeys,
+    MTFV5SerializerCache,
+    serializeV51DtfxZoneSummaryCsv,
+    serializeV51RepresentationCsv,
+    serializeV51StrategyEventsCsv,
+    serializeV51ZoneLifecycleCsv,
     V5_1_REPRESENTATION_COLUMNS,
     V5_1_STRATEGY_EVENT_COLUMNS
 } from '../indicators/mlr1/pipeline/V5CsvSerializer';
@@ -34,14 +43,18 @@ import {
     evaluateV5BodyMitigation,
     toV51LifecycleRecord,
     V51IncrementalLifecycleAccumulator,
+    validateV51ManifestCompatibilityFromCsv,
     type V51CandidateOutcomeRow,
     type V51RepresentationRow,
+    type V51ZoneLifecycleRecord,
+    type V5DtfxZoneSummaryRecord,
     type V5ZoneLifecycleRecord
 } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
 import {
     createV51PipelineConfig,
     V5DtfxZoneLifecycleReducer,
-    V5PipelineRunner
+    V5PipelineRunner,
+    type V5PipelineConfig
 } from '../indicators/mlr1/pipeline/V5PipelineEngine';
 
 function assert(condition: boolean, msg: string): asserts condition {
@@ -154,6 +167,91 @@ function toFloat64Buffer(candles: readonly ML1Candle[]): Float64Array {
 async function sha256HexUtf8(text: string): Promise<string> {
     const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
     return Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function buildCustomV51Artifacts(candles: readonly ML1Candle[], config: V5PipelineConfig) {
+    const include3m5mMtf = config.mtfConfig !== null;
+    const runner = new V5PipelineRunner(config);
+    const mtfCache = new MTFV5SerializerCache();
+    const featureKeys = getV5Canonical1mFeatureKeys();
+    const contLines: string[] = [buildV5ContinuousHeader(featureKeys, include3m5mMtf)];
+    const lifecycleRecords: V51ZoneLifecycleRecord[] = [];
+    const lifeAccum = new V51IncrementalLifecycleAccumulator();
+    const dtfxZoneSummaries: V5DtfxZoneSummaryRecord[] = [];
+    const candidateRows: V51CandidateOutcomeRow[] = [];
+
+    for (const c of candles) {
+        const step = runner.stepCandle(c);
+        contLines.push(formatV5ContinuousRow(step, featureKeys, mtfCache, include3m5mMtf));
+        for (const le of (step.v51LifecycleEvents ?? [])) {
+            lifeAccum.push(le);
+            lifecycleRecords.push(le);
+        }
+        if (step.terminatedZoneSummaries.length > 0) {
+            dtfxZoneSummaries.push(...step.terminatedZoneSummaries);
+        }
+        const rows = step.v51CompletedOutcomeRows ?? step.completedOutcomeRows;
+        if (rows.length > 0) candidateRows.push(...rows);
+    }
+    const fin = runner.finalize();
+    const trailing = fin.v51TrailingOutcomeRows ?? fin.trailingOutcomeRows;
+    if (trailing.length > 0) candidateRows.push(...trailing);
+    if (fin.trailingZoneSummaries.length > 0) dtfxZoneSummaries.push(...fin.trailingZoneSummaries);
+
+    const continuousCsv = contLines.join('\r\n');
+    const lifecycleCsv = serializeV51ZoneLifecycleCsv(lifecycleRecords);
+    const dtfxZoneSummaryCsv = serializeV51DtfxZoneSummaryCsv(dtfxZoneSummaries);
+    const representationCsv = serializeV51RepresentationCsv(candidateRows);
+    const strategyEventsCsv = serializeV51StrategyEventsCsv(candidateRows);
+    const fileNames = getV51FileNames(config.symbol, config.interval);
+
+    const [cSha, lSha, sSha, rSha, eSha] = await Promise.all([
+        sha256HexUtf8(continuousCsv),
+        sha256HexUtf8(lifecycleCsv),
+        sha256HexUtf8(dtfxZoneSummaryCsv),
+        sha256HexUtf8(representationCsv),
+        sha256HexUtf8(strategyEventsCsv)
+    ]);
+    const manifest = buildV51StreamingDatasetManifest({
+        symbol: config.symbol,
+        timeframe: config.interval,
+        intervalMs: config.intervalMs,
+        include3m5mMtf,
+        requireContiguous: config.requireContiguous,
+        startTimestamp: candles[0].time,
+        endTimestamp: candles[candles.length - 1].time,
+        stats: runner.getStats(),
+        integrityPolicy: config.integrityPolicy,
+        continuousRowCount: runner.getAcceptedCount(),
+        lifecycleCount: lifecycleRecords.length,
+        zoneLifecycleAccounting: lifeAccum.getSummary(),
+        dtfxZoneSummaryCount: dtfxZoneSummaries.length,
+        candidateRowCount: candidateRows.length,
+        candidateAccounting: fin.candidateAccounting,
+        dtfxReducerSummary: fin.dtfxV51Summary!,
+        fileChecksums: {
+            [fileNames.continuousFileName]: cSha,
+            [fileNames.lifecycleFileName]: lSha,
+            [fileNames.dtfxZoneSummaryFileName]: sSha,
+            [fileNames.representationFileName]: rSha,
+            [fileNames.strategyEventsFileName]: eSha
+        },
+        sourceTimestampBounds: config.sourceTimestampBounds,
+        buildTimestamp: 1_700_000_000_000
+    });
+    validateV51ManifestCompatibilityFromCsv(manifest, dtfxZoneSummaryCsv);
+    return {
+        manifest,
+        manifestJson: JSON.stringify(manifest, null, 2),
+        fileNames,
+        continuousCsv,
+        lifecycleCsv,
+        dtfxZoneSummaryCsv,
+        representationCsv,
+        strategyEventsCsv,
+        lifecycleRecords,
+        dtfxZoneSummaries
+    };
 }
 
 function makeSyntheticDtfxCreated(params: {
@@ -1478,6 +1576,533 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
             buildTimestamp: 1_700_000_000_000
         });
         assert(v4Batch.manifest.datasetVersion === 4 && v4Batch.auditResult.passed, 'V4 batch regression failed');
+    });
+
+    await runTest('15. Post-retest wasOutside contract (creation breakout + R1, wick penetration rejection, subsequent full-outside R2 pass)', async () => {
+        // Positive: wave[0..490] has DTFX 5m bull zone created@439 (close > zoneTop), immediate R1@440 (created + 1),
+        // post-R1 wick candle@441 (close > zoneTop && low <= zoneTop), full-outside candle@442 (low > zoneTop), and R2@479.
+        const subWave = wave.slice(0, 490);
+        const posArt = await buildV51ExportArtifacts({
+            rawCandleBuffer: toFloat64Buffer(subWave),
+            symbol: 'SOLUSDT',
+            interval: '1m',
+            intervalMs: dt,
+            requireContiguous: true,
+            buildTimestamp: 1_700_000_000_000
+        });
+        assert(posArt.auditResult.passed, 'Baseline slice with creation breakout + R1 + full-outside R2 must pass audit');
+
+        const lifeRowsPos = parseCsvDocumentCRLF(posArt.lifecycleCsv);
+        const lH = lifeRowsPos[0];
+        const lC = (n: string) => lH.indexOf(n);
+        const cr439 = lifeRowsPos.find((r, i) => i > 0 && r[lC('source')] === 'DTFX_STRICTCBC' && r[lC('eventType')] === 'CREATED' &&
+            r[lC('zoneDirection')] === 'bull' && r[lC('confirmationBaseBarIndex')] === '439');
+        assert(cr439 !== undefined, 'Expected 5m DEMAND zone created at bar 439');
+        const zId = cr439![lC('zoneId')];
+        const zTop = Number(cr439![lC('zoneTop')]);
+        const zBot = Number(cr439![lC('zoneBot')]);
+        const zFib = (zTop + zBot) * 0.5;
+        assert(subWave[439].close > zTop, 'Bar 439 must close above zoneTop');
+        assert(subWave[441].close > zTop && subWave[441].low <= zTop, 'Bar 441 must have close > zoneTop & low <= zoneTop');
+        assert(subWave[442].low > zTop, 'Bar 442 must be strictly outside (low > zoneTop)');
+
+        const zRetests = lifeRowsPos
+            .filter((r, i) => i > 0 && r[lC('zoneId')] === zId && r[lC('eventType')] === 'RETESTED')
+            .map(r => Number(r[lC('confirmationBaseBarIndex')]));
+        assert(zRetests[0] === 440 && zRetests[1] === 479, `Expected R1@440 and R2@479, got [${zRetests.join(',')}]`);
+
+        // Negative: mutate bar 442 to re-enter zone without breaking/mitigating after bar 441's wick-touch (close > zoneTop && low <= zoneTop).
+        // Verify teacher emits only R1@440 (no R2@442), then inject forged R2@442 and prove auditor rejects.
+        const wickWave = subWave.map((c, idx) => idx === 442
+            ? { ...c, open: zTop + 0.4, high: zTop + 0.5, low: zTop - 0.15, close: zTop + 0.1 }
+            : c
+        );
+        assert(wickWave[442].close > zBot && wickWave[442].open > zFib && wickWave[442].close > zFib, 'Modified bar 442 stays above fib05 & zoneBot');
+        const wickArt = await buildV51ExportArtifacts({
+            rawCandleBuffer: toFloat64Buffer(wickWave),
+            symbol: 'SOLUSDT',
+            interval: '1m',
+            intervalMs: dt,
+            requireContiguous: true,
+            buildTimestamp: 1_700_000_000_000
+        });
+        assert(wickArt.auditResult.passed, 'Unforged wickWave artifact must pass');
+
+        const wLife = parseCsvDocumentCRLF(wickArt.lifecycleCsv);
+        const wlH = wLife[0];
+        const wlC = (n: string) => wlH.indexOf(n);
+        const r1Row = wLife.find((r, i) => i > 0 && r[wlC('zoneId')] === zId && r[wlC('eventType')] === 'RETESTED' && r[wlC('confirmationBaseBarIndex')] === '440');
+        assert(r1Row !== undefined, 'Expected R1@440 on wickWave');
+        const forgedR2 = [...r1Row!];
+        forgedR2[wlC('lifecycleId')] = buildV5ZoneLifecycleId(zId, 'RETESTED', 442, 2);
+        forgedR2[wlC('retestCount')] = '2';
+        forgedR2[wlC('retestEpisodeId')] = `${zId}:R2:442`;
+        forgedR2[wlC('confirmationBaseBarIndex')] = '442';
+        forgedR2[wlC('confirmationTimestamp')] = String(wickWave[442].time);
+        forgedR2[wlC('confirmationNativeBarIndex')] = String(Math.floor(442 / 5));
+        forgedR2[wlC('zoneAgeBaseBars')] = String(442 - 439);
+        forgedR2[wlC('zoneAgeNativeBars')] = String(Math.floor(442 / 5) - Number(forgedR2[wlC('createdNativeBarIndex')]));
+
+        const forgedLifeCsv = [...wLife, forgedR2].map(r => serializeCsvRecord(r)).join('\r\n');
+        const wSum = parseCsvDocumentCRLF(wickArt.dtfxZoneSummaryCsv);
+        const wsIdx = wSum.findIndex((r, i) => i > 0 && r[wSum[0].indexOf('zoneId')] === zId);
+        assert(wsIdx > 0, 'Expected summary row for zone');
+        const forgedSum = wSum.map((r, i) => i === wsIdx ? [...r] : r);
+        forgedSum[wsIdx][wSum[0].indexOf('retestCountWithinLeg')] = '2';
+        const forgedSumCsv = forgedSum.map(r => serializeCsvRecord(r)).join('\r\n');
+
+        const manWick = JSON.parse(wickArt.manifestJson) as any;
+        manWick.zoneLifecycleAccounting.dtfxRetestedCount += 1;
+        manWick.exportAccounting.tierBConfirmedTeacherEventCount += 1;
+        manWick.exportAccounting.actualFileRowCounts[wickArt.fileNames.lifecycleFileName] += 1;
+        manWick.fileChecksums[wickArt.fileNames.lifecycleFileName] = await sha256HexUtf8(forgedLifeCsv);
+        manWick.fileChecksums[wickArt.fileNames.dtfxZoneSummaryFileName] = await sha256HexUtf8(forgedSumCsv);
+
+        const resWick = await V51ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(manWick, null, 2),
+            continuousCsv: wickArt.continuousCsv,
+            lifecycleCsv: forgedLifeCsv,
+            dtfxZoneSummaryCsv: forgedSumCsv,
+            representationCsv: wickArt.representationCsv,
+            strategyEventsCsv: wickArt.strategyEventsCsv,
+            rawCandles: wickWave
+        });
+        assert(!resWick.passed, 'Auditor MUST reject post-retest wick-penetration RETESTED when low <= zoneTop did not re-arm wasOutside');
+    });
+
+    await runTest('16. Negative audit matrix: invalid geometry/bounds, earlier break/mitigation, empty/dup retestEpisodeId, missing GAP_RESET/LEG_ENDED, mixed per-TF maxActiveZones, omitted candidate, EVICTED conflict', async () => {
+        const subWave = wave.slice(0, 720);
+        const batch = await buildV51ExportArtifacts({
+            rawCandleBuffer: toFloat64Buffer(subWave),
+            symbol: 'SOLUSDT',
+            interval: '1m',
+            intervalMs: dt,
+            requireContiguous: true,
+            buildTimestamp: 1_700_000_000_000
+        });
+        const lifeRows = parseCsvDocumentCRLF(batch.lifecycleCsv);
+        const sumRows = parseCsvDocumentCRLF(batch.dtfxZoneSummaryCsv);
+        const repRows = parseCsvDocumentCRLF(batch.representationCsv);
+        const evRows = parseCsvDocumentCRLF(batch.strategyEventsCsv);
+        const lH = lifeRows[0];
+        const lC = (n: string) => lH.indexOf(n);
+        const sH = sumRows[0];
+        const sC = (n: string) => sH.indexOf(n);
+
+        // 16a-1: Invalid zone geometry (zoneTop <= zoneBot)
+        const dtfxSumIdx = 1;
+        const geomBot = Number(sumRows[dtfxSumIdx][sC('zoneBot')]);
+        const badGeomSum = sumRows.map((r, i) => i === dtfxSumIdx ? [...r] : r);
+        badGeomSum[dtfxSumIdx][sC('zoneTop')] = String(geomBot - 0.5);
+        badGeomSum[dtfxSumIdx][sC('fib05')] = String(geomBot - 0.25);
+        const badGeomSumCsv = badGeomSum.map(r => serializeCsvRecord(r)).join('\r\n');
+        const manGeom = JSON.parse(batch.manifestJson) as any;
+        manGeom.fileChecksums[batch.fileNames.dtfxZoneSummaryFileName] = await sha256HexUtf8(badGeomSumCsv);
+        const resGeom = await V51ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(manGeom, null, 2),
+            continuousCsv: batch.continuousCsv,
+            lifecycleCsv: batch.lifecycleCsv,
+            dtfxZoneSummaryCsv: badGeomSumCsv,
+            representationCsv: batch.representationCsv,
+            strategyEventsCsv: batch.strategyEventsCsv,
+            rawCandles: subWave
+        });
+        assert(!resGeom.passed, 'Auditor MUST fail closed on zoneTop <= zoneBot');
+
+        // 16a-2: Out-of-range createdBaseBarIndex >= rawCandles.length
+        const badBoundSum = sumRows.map((r, i) => i === dtfxSumIdx ? [...r] : r);
+        badBoundSum[dtfxSumIdx][sC('createdBaseBarIndex')] = String(subWave.length);
+        const badBoundSumCsv = badBoundSum.map(r => serializeCsvRecord(r)).join('\r\n');
+        const manBound = JSON.parse(batch.manifestJson) as any;
+        manBound.fileChecksums[batch.fileNames.dtfxZoneSummaryFileName] = await sha256HexUtf8(badBoundSumCsv);
+        const resBound = await V51ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(manBound, null, 2),
+            continuousCsv: batch.continuousCsv,
+            lifecycleCsv: batch.lifecycleCsv,
+            dtfxZoneSummaryCsv: badBoundSumCsv,
+            representationCsv: batch.representationCsv,
+            strategyEventsCsv: batch.strategyEventsCsv,
+            rawCandles: subWave
+        });
+        assert(!resBound.passed, 'Auditor MUST fail closed on createdBaseBarIndex >= rawCandles.length');
+
+        // 16b: Earlier unrecorded break before LEG_ENDED
+        const breakWave = subWave.slice(0, 470).map((c, idx) => {
+            if (idx === 450) return { ...c, open: 107.0, high: 107.2, low: 105.5, close: 106.0 };
+            if (idx > 450) return { ...c, open: 106.0, high: 106.5, low: 105.8, close: 106.2 };
+            return c;
+        });
+        const breakArt = await buildV51ExportArtifacts({
+            rawCandleBuffer: toFloat64Buffer(breakWave),
+            symbol: 'SOLUSDT',
+            interval: '1m',
+            intervalMs: dt,
+            requireContiguous: true,
+            buildTimestamp: 1_700_000_000_000
+        });
+        assert(breakArt.auditResult.passed, 'Baseline breakWave artifact must pass');
+        const brLifeRows = parseCsvDocumentCRLF(breakArt.lifecycleCsv);
+        const brSumRows = parseCsvDocumentCRLF(breakArt.dtfxZoneSummaryCsv);
+        const brLH = brLifeRows[0];
+        const brLC = (n: string) => brLH.indexOf(n);
+        const brSH = brSumRows[0];
+        const brSC = (n: string) => brSH.indexOf(n);
+        const brokenLifeIdx = brLifeRows.findIndex((r, i) =>
+            i > 0 && r[brLC('source')] === 'DTFX_STRICTCBC' && r[brLC('eventType')] === 'BROKEN' &&
+            Number(r[brLC('confirmationBaseBarIndex')]) + 1 < breakWave.length
+        );
+        assert(brokenLifeIdx > 0, 'Expected a DTFX BROKEN row before end of breakWave');
+        const brRow = brLifeRows[brokenLifeIdx];
+        const brZId = brRow[brLC('zoneId')];
+        const brBar = Number(brRow[brLC('confirmationBaseBarIndex')]);
+        const nextBar = brBar + 1;
+        const brTf = brRow[brLC('zoneTimeframe')];
+        const brTfBars = brTf === '1m' ? 1 : brTf === '3m' ? 3 : 5;
+        const forgedLateLeLife = brLifeRows.map((r, i) => i === brokenLifeIdx ? [...r] : r);
+        const mutBr = forgedLateLeLife[brokenLifeIdx];
+        mutBr[brLC('lifecycleId')] = buildV5ZoneLifecycleId(brZId, 'LEG_ENDED', nextBar);
+        mutBr[brLC('eventType')] = 'LEG_ENDED';
+        mutBr[brLC('eventDirection')] = '';
+        mutBr[brLC('zoneActivity')] = 'LEG_ENDED';
+        mutBr[brLC('confirmationBaseBarIndex')] = String(nextBar);
+        mutBr[brLC('confirmationTimestamp')] = String(breakWave[nextBar].time);
+        mutBr[brLC('confirmationNativeBarIndex')] = String(Math.floor(nextBar / brTfBars));
+        mutBr[brLC('zoneAgeBaseBars')] = String(nextBar - Number(mutBr[brLC('createdBaseBarIndex')]));
+        mutBr[brLC('zoneAgeNativeBars')] = String(Math.floor(nextBar / brTfBars) - Number(mutBr[brLC('createdNativeBarIndex')]));
+        const forgedLateLeSum = brSumRows.map(r => r[brSC('zoneId')] === brZId ? [...r] : r);
+        const brSumIdx = forgedLateLeSum.findIndex((r, i) => i > 0 && r[brSC('zoneId')] === brZId);
+        forgedLateLeSum[brSumIdx][brSC('termination_reason')] = 'LEG_ENDED';
+        forgedLateLeSum[brSumIdx][brSC('terminalBaseBarIndex')] = String(nextBar);
+        forgedLateLeSum[brSumIdx][brSC('terminalTimestamp')] = String(breakWave[nextBar].time);
+        const fLateLeLifeCsv = forgedLateLeLife.map(r => serializeCsvRecord(r)).join('\r\n');
+        const fLateLeSumCsv = forgedLateLeSum.map(r => serializeCsvRecord(r)).join('\r\n');
+        const manLateLe = JSON.parse(breakArt.manifestJson) as any;
+        manLateLe.zoneLifecycleAccounting.dtfxBrokenCount -= 1;
+        manLateLe.zoneLifecycleAccounting.dtfxLegEndedCount += 1;
+        manLateLe.zoneLifecycleAccounting.dtfxLegEndedByTimeframe[brTf] += 1;
+        manLateLe.v5OutcomeAndCensoringAccounting.dtfxReducerSummary.zonesCompletedBrokenBeforeBoundary -= 1;
+        manLateLe.v5OutcomeAndCensoringAccounting.dtfxReducerSummary.zonesCensoredByLegEnded += 1;
+        manLateLe.fileChecksums[breakArt.fileNames.lifecycleFileName] = await sha256HexUtf8(fLateLeLifeCsv);
+        manLateLe.fileChecksums[breakArt.fileNames.dtfxZoneSummaryFileName] = await sha256HexUtf8(fLateLeSumCsv);
+        const resEarlierBr = await V51ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(manLateLe, null, 2),
+            continuousCsv: breakArt.continuousCsv,
+            lifecycleCsv: fLateLeLifeCsv,
+            dtfxZoneSummaryCsv: fLateLeSumCsv,
+            representationCsv: breakArt.representationCsv,
+            strategyEventsCsv: breakArt.strategyEventsCsv,
+            rawCandles: breakWave
+        });
+        assert(!resEarlierBr.passed, 'Auditor MUST reject LEG_ENDED preceded by unrecorded close-break');
+
+        // 16c: Earlier unrecorded mitigation before LEG_ENDED
+        const mitLifeIdx = lifeRows.findIndex((r, i) =>
+            i > 0 && r[lC('source')] === 'DTFX_STRICTCBC' && r[lC('eventType')] === 'MITIGATED' &&
+            Number(r[lC('confirmationBaseBarIndex')]) + 1 < subWave.length
+        );
+        assert(mitLifeIdx > 0, 'Expected a DTFX MITIGATED row before end of slice');
+        const mitRow = lifeRows[mitLifeIdx];
+        const mitZId = mitRow[lC('zoneId')];
+        const mitBar = Number(mitRow[lC('confirmationBaseBarIndex')]);
+        const postMitBar = mitBar + 1;
+        const mitTf = mitRow[lC('zoneTimeframe')];
+        const mitTfBars = mitTf === '1m' ? 1 : mitTf === '3m' ? 3 : 5;
+        const forgedMitAsLeLife = lifeRows.map((r, i) => i === mitLifeIdx ? [...r] : r);
+        const mutMit = forgedMitAsLeLife[mitLifeIdx];
+        mutMit[lC('lifecycleId')] = buildV5ZoneLifecycleId(mitZId, 'LEG_ENDED', postMitBar);
+        mutMit[lC('eventType')] = 'LEG_ENDED';
+        mutMit[lC('eventDirection')] = '';
+        mutMit[lC('zoneActivity')] = 'LEG_ENDED';
+        mutMit[lC('confirmationBaseBarIndex')] = String(postMitBar);
+        mutMit[lC('confirmationTimestamp')] = String(subWave[postMitBar].time);
+        mutMit[lC('confirmationNativeBarIndex')] = String(Math.floor(postMitBar / mitTfBars));
+        mutMit[lC('zoneAgeBaseBars')] = String(postMitBar - Number(mutMit[lC('createdBaseBarIndex')]));
+        mutMit[lC('zoneAgeNativeBars')] = String(Math.floor(postMitBar / mitTfBars) - Number(mutMit[lC('createdNativeBarIndex')]));
+        mutMit[lC('mitigationStatus')] = 'UNMITIGATED';
+        mutMit[lC('isMitigated')] = 'false';
+        mutMit[lC('mitigatedBaseBarIndex')] = '';
+        mutMit[lC('mitigatedTimestamp')] = '';
+        mutMit[lC('mitigationDepthRaw')] = '';
+        mutMit[lC('bodyMitigationPrice')] = '';
+        const forgedMitAsLeSum = sumRows.map(r => r[sC('zoneId')] === mitZId ? [...r] : r);
+        const mitSumIdx = forgedMitAsLeSum.findIndex((r, i) => i > 0 && r[sC('zoneId')] === mitZId);
+        forgedMitAsLeSum[mitSumIdx][sC('termination_reason')] = 'LEG_ENDED';
+        forgedMitAsLeSum[mitSumIdx][sC('terminalBaseBarIndex')] = String(postMitBar);
+        forgedMitAsLeSum[mitSumIdx][sC('terminalTimestamp')] = String(subWave[postMitBar].time);
+        forgedMitAsLeSum[mitSumIdx][sC('mitigation_status')] = 'UNMITIGATED';
+        forgedMitAsLeSum[mitSumIdx][sC('is_mitigated')] = 'false';
+        forgedMitAsLeSum[mitSumIdx][sC('mitigated_base_bar_index')] = '';
+        forgedMitAsLeSum[mitSumIdx][sC('mitigated_timestamp')] = '';
+        forgedMitAsLeSum[mitSumIdx][sC('mitigation_depth_raw')] = '0';
+        const fMitLeLifeCsv = forgedMitAsLeLife.map(r => serializeCsvRecord(r)).join('\r\n');
+        const fMitLeSumCsv = forgedMitAsLeSum.map(r => serializeCsvRecord(r)).join('\r\n');
+        const manMitLe = JSON.parse(batch.manifestJson) as any;
+        manMitLe.zoneLifecycleAccounting.dtfxMitigatedCount -= 1;
+        manMitLe.zoneLifecycleAccounting.dtfxLegEndedCount += 1;
+        manMitLe.zoneLifecycleAccounting.dtfxLegEndedByTimeframe[mitTf] += 1;
+        manMitLe.v5OutcomeAndCensoringAccounting.dtfxReducerSummary.zonesCompletedMitigated -= 1;
+        manMitLe.v5OutcomeAndCensoringAccounting.dtfxReducerSummary.zonesCensoredByLegEnded += 1;
+        manMitLe.fileChecksums[batch.fileNames.lifecycleFileName] = await sha256HexUtf8(fMitLeLifeCsv);
+        manMitLe.fileChecksums[batch.fileNames.dtfxZoneSummaryFileName] = await sha256HexUtf8(fMitLeSumCsv);
+        const resEarlierMit = await V51ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(manMitLe, null, 2),
+            continuousCsv: batch.continuousCsv,
+            lifecycleCsv: fMitLeLifeCsv,
+            dtfxZoneSummaryCsv: fMitLeSumCsv,
+            representationCsv: batch.representationCsv,
+            strategyEventsCsv: batch.strategyEventsCsv,
+            rawCandles: subWave
+        });
+        assert(!resEarlierMit.passed, 'Auditor MUST reject LEG_ENDED preceded by unrecorded body-fib05 mitigation');
+
+        // 16d: Empty PHL retestEpisodeId
+        const phlRetIdx = lifeRows.findIndex((r, i) => i > 0 && r[lC('source')] === 'PHL' && r[lC('eventType')] === 'RETESTED');
+        assert(phlRetIdx > 0, 'Expected a PHL RETESTED row');
+        const emptyPhlEpRows = lifeRows.map((r, i) => i === phlRetIdx ? [...r] : r);
+        emptyPhlEpRows[phlRetIdx][lC('retestEpisodeId')] = '';
+        const emptyPhlEpCsv = emptyPhlEpRows.map(r => serializeCsvRecord(r)).join('\r\n');
+        const manEmptyPhl = JSON.parse(batch.manifestJson) as any;
+        manEmptyPhl.fileChecksums[batch.fileNames.lifecycleFileName] = await sha256HexUtf8(emptyPhlEpCsv);
+        const resEmptyPhl = await V51ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(manEmptyPhl, null, 2),
+            continuousCsv: batch.continuousCsv,
+            lifecycleCsv: emptyPhlEpCsv,
+            dtfxZoneSummaryCsv: batch.dtfxZoneSummaryCsv,
+            representationCsv: batch.representationCsv,
+            strategyEventsCsv: batch.strategyEventsCsv,
+            rawCandles: subWave
+        });
+        assert(!resEmptyPhl.passed, 'Auditor MUST reject empty PHL retestEpisodeId');
+
+        // 16e: Duplicate DTFX retestEpisodeId
+        const dtfxRetIdxs = lifeRows
+            .map((r, i) => ({ r, i }))
+            .filter(({ r, i }) => i > 0 && r[lC('source')] === 'DTFX_STRICTCBC' && r[lC('eventType')] === 'RETESTED')
+            .map(x => x.i);
+        assert(dtfxRetIdxs.length >= 2, 'Expected >= 2 DTFX RETESTED rows');
+        const dupDtfxRows = lifeRows.map((r, i) => i === dtfxRetIdxs[1] ? [...r] : r);
+        dupDtfxRows[dtfxRetIdxs[1]][lC('retestEpisodeId')] = dupDtfxRows[dtfxRetIdxs[0]][lC('retestEpisodeId')];
+        const dupDtfxCsv = dupDtfxRows.map(r => serializeCsvRecord(r)).join('\r\n');
+        const manDupDtfx = JSON.parse(batch.manifestJson) as any;
+        manDupDtfx.fileChecksums[batch.fileNames.lifecycleFileName] = await sha256HexUtf8(dupDtfxCsv);
+        const resDupDtfx = await V51ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(manDupDtfx, null, 2),
+            continuousCsv: batch.continuousCsv,
+            lifecycleCsv: dupDtfxCsv,
+            dtfxZoneSummaryCsv: batch.dtfxZoneSummaryCsv,
+            representationCsv: batch.representationCsv,
+            strategyEventsCsv: batch.strategyEventsCsv,
+            rawCandles: subWave
+        });
+        assert(!resDupDtfx.passed, 'Auditor MUST reject duplicate DTFX retestEpisodeId');
+
+        // 16f: Missing GAP_RESET
+        const gapped = [...wave.slice(0, 700), ...wave.slice(702, 900)];
+        const gapArt = await buildV51ExportArtifacts({
+            rawCandleBuffer: toFloat64Buffer(gapped),
+            symbol: 'SOLUSDT',
+            interval: '1m',
+            intervalMs: dt,
+            requireContiguous: false,
+            buildTimestamp: 1_700_000_000_000
+        });
+        const gapLife = parseCsvDocumentCRLF(gapArt.lifecycleCsv);
+        const glC = (n: string) => gapLife[0].indexOf(n);
+        const gapDropIdx = gapLife.findIndex((r, i) => i > 0 && r[glC('source')] === 'DTFX_STRICTCBC' && r[glC('eventType')] === 'GAP_RESET');
+        assert(gapDropIdx > 0, 'Expected DTFX GAP_RESET row in gapped artifact');
+        const noGapLifeCsv = gapLife.filter((_, i) => i !== gapDropIdx).map(r => serializeCsvRecord(r)).join('\r\n');
+        const manNoGap = JSON.parse(gapArt.manifestJson) as any;
+        manNoGap.zoneLifecycleAccounting.dtfxGapResetCount -= 1;
+        manNoGap.exportAccounting.tierBConfirmedTeacherEventCount -= 1;
+        manNoGap.exportAccounting.actualFileRowCounts[gapArt.fileNames.lifecycleFileName] -= 1;
+        manNoGap.fileChecksums[gapArt.fileNames.lifecycleFileName] = await sha256HexUtf8(noGapLifeCsv);
+        const resNoGap = await V51ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(manNoGap, null, 2),
+            continuousCsv: gapArt.continuousCsv,
+            lifecycleCsv: noGapLifeCsv,
+            dtfxZoneSummaryCsv: gapArt.dtfxZoneSummaryCsv,
+            representationCsv: gapArt.representationCsv,
+            strategyEventsCsv: gapArt.strategyEventsCsv,
+            rawCandles: gapped
+        });
+        assert(!resNoGap.passed, 'Auditor MUST reject missing DTFX GAP_RESET event');
+
+        // 16g: Missing LEG_ENDED
+        const leDropIdx = lifeRows.findIndex((r, i) => i > 0 && r[lC('source')] === 'DTFX_STRICTCBC' && r[lC('eventType')] === 'LEG_ENDED');
+        assert(leDropIdx > 0, 'Expected DTFX LEG_ENDED row');
+        const leTf = lifeRows[leDropIdx][lC('zoneTimeframe')];
+        const noLeLifeCsv = lifeRows.filter((_, i) => i !== leDropIdx).map(r => serializeCsvRecord(r)).join('\r\n');
+        const manNoLe = JSON.parse(batch.manifestJson) as any;
+        manNoLe.zoneLifecycleAccounting.dtfxLegEndedCount -= 1;
+        manNoLe.zoneLifecycleAccounting.dtfxLegEndedByTimeframe[leTf] -= 1;
+        manNoLe.exportAccounting.tierBConfirmedTeacherEventCount -= 1;
+        manNoLe.exportAccounting.actualFileRowCounts[batch.fileNames.lifecycleFileName] -= 1;
+        manNoLe.fileChecksums[batch.fileNames.lifecycleFileName] = await sha256HexUtf8(noLeLifeCsv);
+        const resNoLe = await V51ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(manNoLe, null, 2),
+            continuousCsv: batch.continuousCsv,
+            lifecycleCsv: noLeLifeCsv,
+            dtfxZoneSummaryCsv: batch.dtfxZoneSummaryCsv,
+            representationCsv: batch.representationCsv,
+            strategyEventsCsv: batch.strategyEventsCsv,
+            rawCandles: subWave
+        });
+        assert(!resNoLe.passed, 'Auditor MUST reject missing DTFX LEG_ENDED event');
+
+        // 16h: Mixed per-TF maxActiveZones (1m=1 / 5m=2) passing & invalid 1m eviction when 1m=2 rejecting
+        const stairWave: ML1Candle[] = [];
+        let sp = 100;
+        for (let i = 0; i < 300; i++) {
+            let st = 0;
+            if (i < 12) st = 1.0;
+            else if (i < 26) st = -1.2;
+            else if (i < 44) st = 1.4;
+            else st = ((i - 44) % 10) < 5 ? 0.9 : -0.45;
+            const open = sp;
+            const close = Math.max(20, open + st);
+            stairWave.push({ time: t0 + i * dt, open, high: Math.max(open, close) + 0.2, low: Math.min(open, close) - 0.2, close, volume: 120, isSynthetic: false });
+            sp = close;
+        }
+        const baseCfg = createV51PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, requireContiguous: true });
+        const mixed1m1_5m2 = Object.freeze({
+            ...baseCfg,
+            dtfxConfigs: baseCfg.dtfxConfigs.map(c => Object.freeze({ ...c, maxActiveZones: c.zoneTimeframe === '1m' ? 1 : 2 }))
+        });
+        const mixedArt1m = await buildCustomV51Artifacts(stairWave, mixed1m1_5m2);
+        const mixedAudit1m = await V51ArtifactAuditor.audit({
+            manifestJson: mixedArt1m.manifestJson,
+            continuousCsv: mixedArt1m.continuousCsv,
+            lifecycleCsv: mixedArt1m.lifecycleCsv,
+            dtfxZoneSummaryCsv: mixedArt1m.dtfxZoneSummaryCsv,
+            representationCsv: mixedArt1m.representationCsv,
+            strategyEventsCsv: mixedArt1m.strategyEventsCsv,
+            rawCandles: stairWave,
+            pipelineConfig: mixed1m1_5m2
+        });
+        assert(mixedAudit1m.passed && (mixedArt1m.manifest.zoneLifecycleAccounting?.dtfxEvictedCount ?? 0) > 0,
+            'Mixed per-TF config (1m=1, 5m=2) must pass audit with 1m EVICTED zones');
+
+        const mixedArt5m = await buildCustomV51Artifacts(subWave, mixed1m1_5m2);
+        const mixedAudit5m = await V51ArtifactAuditor.audit({
+            manifestJson: mixedArt5m.manifestJson,
+            continuousCsv: mixedArt5m.continuousCsv,
+            lifecycleCsv: mixedArt5m.lifecycleCsv,
+            dtfxZoneSummaryCsv: mixedArt5m.dtfxZoneSummaryCsv,
+            representationCsv: mixedArt5m.representationCsv,
+            strategyEventsCsv: mixedArt5m.strategyEventsCsv,
+            rawCandles: subWave,
+            pipelineConfig: mixed1m1_5m2
+        });
+        assert(mixedAudit5m.passed && (mixedArt5m.manifest.zoneLifecycleAccounting?.dtfxEvictedCount ?? 0) > 0,
+            'Mixed per-TF config (1m=1, 5m=2) must also pass audit with 3m/5m EVICTED zones');
+
+        // Pass 1m=1 exported artifacts (which contain 1m EVICTED rows) to auditor configured with 1m=2 -> must reject invalid 1m eviction
+        const cfg1mIs2 = Object.freeze({
+            ...baseCfg,
+            dtfxConfigs: baseCfg.dtfxConfigs.map(c => Object.freeze({ ...c, maxActiveZones: 2 }))
+        });
+        const resInvalid1mEvict = await V51ArtifactAuditor.audit({
+            manifestJson: mixedArt1m.manifestJson,
+            continuousCsv: mixedArt1m.continuousCsv,
+            lifecycleCsv: mixedArt1m.lifecycleCsv,
+            dtfxZoneSummaryCsv: mixedArt1m.dtfxZoneSummaryCsv,
+            representationCsv: mixedArt1m.representationCsv,
+            strategyEventsCsv: mixedArt1m.strategyEventsCsv,
+            rawCandles: stairWave,
+            pipelineConfig: cfg1mIs2
+        });
+        assert(!resInvalid1mEvict.passed, 'Auditor MUST reject invalid 1m EVICTED events when 1m maxActiveZones=2');
+
+        // 16i: Omitted eligible candidate
+        assert(repRows.length > 2 && evRows.length > 2, 'Expected >= 2 candidate rows to drop one');
+        const droppedTf = evRows[1][evRows[0].indexOf('v5_phl_timeframe')];
+        const c60 = evRows[1][evRows[0].indexOf('censored_60')] === '1' ? 1 : 0;
+        const c120 = evRows[1][evRows[0].indexOf('censored_120')] === '1' ? 1 : 0;
+        const c180 = evRows[1][evRows[0].indexOf('censored_180')] === '1' ? 1 : 0;
+        const cTot = c60 + c120 + c180;
+        const omitRepCsv = repRows.filter((_, i) => i !== 1).map(r => serializeCsvRecord(r)).join('\r\n');
+        const omitEvCsv = evRows.filter((_, i) => i !== 1).map(r => serializeCsvRecord(r)).join('\r\n');
+        const manOmitCand = JSON.parse(batch.manifestJson) as any;
+        manOmitCand.v5OutcomeAndCensoringAccounting.candidateAccounting.eligibleCandidateRows -= 1;
+        manOmitCand.v5OutcomeAndCensoringAccounting.candidateAccounting.totalCandidateEvents -= 1;
+        manOmitCand.v5OutcomeAndCensoringAccounting.candidateAccounting.countsByTimeframe[droppedTf] -= 1;
+        if (cTot === 0) manOmitCand.v5OutcomeAndCensoringAccounting.candidateAccounting.candidatesCompletedAllHorizons -= 1;
+        else if (cTot === 3) manOmitCand.v5OutcomeAndCensoringAccounting.candidateAccounting.candidatesFullyCensored -= 1;
+        else manOmitCand.v5OutcomeAndCensoringAccounting.candidateAccounting.candidatesPartiallyCensored -= 1;
+        manOmitCand.exportAccounting.tierAEventRepresentationRowCount -= 1;
+        manOmitCand.exportAccounting.tierCOutcomeRowCount -= 1;
+        manOmitCand.exportAccounting.actualFileRowCounts[batch.fileNames.representationFileName] -= 1;
+        manOmitCand.exportAccounting.actualFileRowCounts[batch.fileNames.strategyEventsFileName] -= 1;
+        manOmitCand.fileChecksums[batch.fileNames.representationFileName] = await sha256HexUtf8(omitRepCsv);
+        manOmitCand.fileChecksums[batch.fileNames.strategyEventsFileName] = await sha256HexUtf8(omitEvCsv);
+        const resOmitCand = await V51ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(manOmitCand, null, 2),
+            continuousCsv: batch.continuousCsv,
+            lifecycleCsv: batch.lifecycleCsv,
+            dtfxZoneSummaryCsv: batch.dtfxZoneSummaryCsv,
+            representationCsv: omitRepCsv,
+            strategyEventsCsv: omitEvCsv,
+            rawCandles: subWave
+        });
+        assert(!resOmitCand.passed, 'Auditor MUST reject omitted eligible PHL candidate');
+
+        // 16j: Same-bar BROKEN/MITIGATED conflicting with EVICTED
+        const mLifeRows = parseCsvDocumentCRLF(mixedArt5m.lifecycleCsv);
+        const mSumRows = parseCsvDocumentCRLF(mixedArt5m.dtfxZoneSummaryCsv);
+        const mlC = (n: string) => mLifeRows[0].indexOf(n);
+        const msC = (n: string) => mSumRows[0].indexOf(n);
+        const conflictTargetIdx = mLifeRows.findIndex((r, i) =>
+            i > 0 && r[mlC('source')] === 'DTFX_STRICTCBC' && (r[mlC('eventType')] === 'BROKEN' || r[mlC('eventType')] === 'MITIGATED')
+        );
+        assert(conflictTargetIdx > 0, 'Expected DTFX BROKEN/MITIGATED row in mixedArt5m');
+        const cRow = mLifeRows[conflictTargetIdx];
+        const origEvent = cRow[mlC('eventType')];
+        const cZId = cRow[mlC('zoneId')];
+        const cBar = Number(cRow[mlC('confirmationBaseBarIndex')]);
+        const forgedConflictLife = mLifeRows.map((r, i) => i === conflictTargetIdx ? [...r] : r);
+        forgedConflictLife[conflictTargetIdx][mlC('lifecycleId')] = buildV5ZoneLifecycleId(cZId, 'EVICTED', cBar);
+        forgedConflictLife[conflictTargetIdx][mlC('eventType')] = 'EVICTED';
+        forgedConflictLife[conflictTargetIdx][mlC('eventDirection')] = '';
+        forgedConflictLife[conflictTargetIdx][mlC('zoneActivity')] = 'EVICTED';
+        forgedConflictLife[conflictTargetIdx][mlC('mitigationStatus')] = 'UNMITIGATED';
+        forgedConflictLife[conflictTargetIdx][mlC('isMitigated')] = 'false';
+        forgedConflictLife[conflictTargetIdx][mlC('mitigatedBaseBarIndex')] = '';
+        forgedConflictLife[conflictTargetIdx][mlC('mitigatedTimestamp')] = '';
+        forgedConflictLife[conflictTargetIdx][mlC('mitigationDepthRaw')] = '';
+        forgedConflictLife[conflictTargetIdx][mlC('bodyMitigationPrice')] = '';
+        const forgedConflictSum = mSumRows.map(r => r[msC('zoneId')] === cZId ? [...r] : r);
+        const csIdx = forgedConflictSum.findIndex((r, i) => i > 0 && r[msC('zoneId')] === cZId);
+        forgedConflictSum[csIdx][msC('termination_reason')] = 'EVICTED';
+        forgedConflictSum[csIdx][msC('mitigation_status')] = 'UNMITIGATED';
+        forgedConflictSum[csIdx][msC('is_mitigated')] = 'false';
+        forgedConflictSum[csIdx][msC('mitigated_base_bar_index')] = '';
+        forgedConflictSum[csIdx][msC('mitigated_timestamp')] = '';
+        forgedConflictSum[csIdx][msC('mitigation_depth_raw')] = '0';
+        const fConfLifeCsv = forgedConflictLife.map(r => serializeCsvRecord(r)).join('\r\n');
+        const fConfSumCsv = forgedConflictSum.map(r => serializeCsvRecord(r)).join('\r\n');
+        const manConf = JSON.parse(mixedArt5m.manifestJson) as any;
+        if (origEvent === 'BROKEN') {
+            manConf.zoneLifecycleAccounting.dtfxBrokenCount -= 1;
+            manConf.v5OutcomeAndCensoringAccounting.dtfxReducerSummary.zonesCompletedBrokenBeforeBoundary -= 1;
+        } else {
+            manConf.zoneLifecycleAccounting.dtfxMitigatedCount -= 1;
+            manConf.v5OutcomeAndCensoringAccounting.dtfxReducerSummary.zonesCompletedMitigated -= 1;
+        }
+        manConf.zoneLifecycleAccounting.dtfxEvictedCount += 1;
+        manConf.v5OutcomeAndCensoringAccounting.dtfxReducerSummary.zonesCensoredByEviction += 1;
+        manConf.fileChecksums[mixedArt5m.fileNames.lifecycleFileName] = await sha256HexUtf8(fConfLifeCsv);
+        manConf.fileChecksums[mixedArt5m.fileNames.dtfxZoneSummaryFileName] = await sha256HexUtf8(fConfSumCsv);
+        const resConflict = await V51ArtifactAuditor.audit({
+            manifestJson: JSON.stringify(manConf, null, 2),
+            continuousCsv: mixedArt5m.continuousCsv,
+            lifecycleCsv: fConfLifeCsv,
+            dtfxZoneSummaryCsv: fConfSumCsv,
+            representationCsv: mixedArt5m.representationCsv,
+            strategyEventsCsv: mixedArt5m.strategyEventsCsv,
+            rawCandles: subWave,
+            pipelineConfig: mixed1m1_5m2
+        });
+        assert(!resConflict.passed, 'Auditor MUST reject EVICTED when candle bar broke or mitigated the zone');
     });
 
     console.log(`\nStage B Part 2 (V5.1 Export & Audit) Acceptance: ${passed} passed, ${failed} failed.\n`);
