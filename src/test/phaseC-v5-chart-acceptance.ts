@@ -128,29 +128,34 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         const dtfx = new DTFXStrictCBCIndicator();
         assert(dtfx.getParam('v5ExtendUntilBroken') === true && dtfx.getParam('v5ShowBreakMarkers') === true &&
             dtfx.getParam('v5ShowRetestDots') === false &&
+            dtfx.getParam('v5EnableBodyMitigation') === true &&
+            dtfx.getParam('v5ShowMitigationMarkers') === true &&
             dtfx.getParam('v5PhlBoundingTf') === 'Matched' &&
-            dtfx.getParam('v5PhlLegHistoryMode') === 'All Legs' &&
+            dtfx.getParam('v5PhlLegHistoryMode') === 'Current + Prev Leg' &&
             dtfx.getParam('v5PhlPivotStrength') === 8, 'Unexpected DTFX default toggles');
         dtfx.updateParams({
             v5ExtendUntilBroken: false, v5ShowBreakMarkers: false, v5ShowRetestDots: true,
-            v5PhlBoundingTf: '5m', v5PhlLegHistoryMode: 'Current + Prev Leg', v5PhlPivotStrength: 5
+            v5EnableBodyMitigation: false, v5ShowMitigationMarkers: false,
+            v5PhlBoundingTf: '5m', v5PhlLegHistoryMode: 'All Legs', v5PhlPivotStrength: 5
         });
         const dtfxRestored = IndicatorRegistry.deserialize(IndicatorRegistry.serialize(dtfx)) as DTFXStrictCBCIndicator;
         assert(dtfxRestored.getParam('v5ExtendUntilBroken') === false && dtfxRestored.getParam('v5ShowBreakMarkers') === false &&
             dtfxRestored.getParam('v5ShowRetestDots') === true &&
+            dtfxRestored.getParam('v5EnableBodyMitigation') === false &&
+            dtfxRestored.getParam('v5ShowMitigationMarkers') === false &&
             dtfxRestored.getParam('v5PhlBoundingTf') === '5m' &&
-            dtfxRestored.getParam('v5PhlLegHistoryMode') === 'Current + Prev Leg' &&
+            dtfxRestored.getParam('v5PhlLegHistoryMode') === 'All Legs' &&
             dtfxRestored.getParam('v5PhlPivotStrength') === 5, 'DTFX toggle round-trip mismatch');
 
         // C2: zoneDispNum=0 with dispAll=false must return []
         const zeroInd = new DTFXStrictCBCIndicator();
-        zeroInd.updateParams({ timeframe: 'Current', dispAll: false, zoneDispNum: 0, v5ExtendUntilBroken: true, v5PhlBoundingTf: 'Off' });
+        zeroInd.updateParams({ timeframe: 'Current', dispAll: false, zoneDispNum: 0, v5ExtendUntilBroken: true, v5PhlBoundingTf: 'Off', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: false });
         zeroInd.calculate(ds);
         assert(zeroInd.cachedZones.length === 0, `zoneDispNum=0 must return 0 zones, got ${zeroInd.cachedZones.length}`);
 
         // zoneDispNum=2, zoneFilter='Bullish Only', Custom HTF fallback
         const twoBull = new DTFXStrictCBCIndicator();
-        twoBull.updateParams({ timeframe: 'Current', dispAll: false, zoneDispNum: 2, zoneFilter: 'Bullish Only', v5ExtendUntilBroken: true, v5PhlBoundingTf: 'Off' });
+        twoBull.updateParams({ timeframe: 'Current', dispAll: false, zoneDispNum: 2, zoneFilter: 'Bullish Only', v5ExtendUntilBroken: true, v5PhlBoundingTf: 'Off', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: false });
         twoBull.calculate(ds);
         assert(twoBull.cachedZones.length === 2 && twoBull.cachedZones.every(z => z.direction === 1), 'Bullish Only + zoneDispNum=2 failed');
 
@@ -174,7 +179,11 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         const mockR = makeMockRenderer(ds);
         const layout = { chartWidth: 30_000, mainChartHeight: 1200 } as any;
         const dtfxRender = new DTFXStrictCBCIndicator();
-        dtfxRender.updateParams({ timeframe: 'Current', dispAll: true, zoneAlpha: 0.2, v5ExtendUntilBroken: true, v5ShowBreakMarkers: false, v5ShowRetestDots: false, v5PhlBoundingTf: 'Off' });
+        dtfxRender.updateParams({
+            timeframe: 'Current', dispAll: true, zoneAlpha: 0.2,
+            v5ExtendUntilBroken: true, v5ShowBreakMarkers: false, v5ShowRetestDots: false,
+            v5PhlBoundingTf: 'Off', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: false, v5ShowMitigationMarkers: false
+        });
         dtfxRender.calculate(ds);
 
         const gBase = new GraphicsSpy();
@@ -197,7 +206,8 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         dtfxRender.render(mockR, layout, gV4 as any);
         assert(gV4.fills.every(f => f.alpha === 0.2 || f.alpha === 1.0), 'V4 mode must not render dimmed broken boxes');
 
-        // Verify v5ShowBreakMarkers: true draws 0 break X strokes on LEG_ENDED-only zones (while still dimming fills)
+        // Verify v5ShowBreakMarkers: true draws 0 break X strokes on LEG_ENDED & MITIGATED zones (while dimming fills),
+        // and v5ShowMitigationMarkers toggles ◆ fill calls independently
         const legWave = makeLegWaveCandles(2400, t0, dt);
         const legDs = new DataStore(legWave.length);
         legDs.setAll(legWave.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
@@ -208,11 +218,13 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         dtfxLegOff.updateParams({
             timeframe: '5m', dispAll: true, zoneAlpha: 0.2,
             v5ExtendUntilBroken: true, v5ShowBreakMarkers: false, v5ShowRetestDots: false,
+            v5EnableBodyMitigation: true, v5ShowMitigationMarkers: false,
             v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5PhlPivotStrength: 8
         });
         dtfxLegOff.calculate(legDs);
-        dtfxLegOff.cachedZones = dtfxLegOff.cachedZones.filter(z => z.isLegEnded === true && !z.isBroken);
-        assert(dtfxLegOff.cachedZones.length > 0, 'Expected LEG_ENDED non-broken zones for break-marker check');
+        dtfxLegOff.cachedZones = dtfxLegOff.cachedZones.filter(z => (z.isLegEnded === true || z.isMitigated === true) && !z.isBroken);
+        assert(dtfxLegOff.cachedZones.some(z => z.isLegEnded === true) && dtfxLegOff.cachedZones.some(z => z.isMitigated === true),
+            'Expected LEG_ENDED and MITIGATED non-broken zones for break-marker check');
         const gLegOff = new GraphicsSpy();
         dtfxLegOff.render(mockLegR, legLayout, gLegOff as any);
 
@@ -220,15 +232,23 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         dtfxLegOn.updateParams({
             timeframe: '5m', dispAll: true, zoneAlpha: 0.2,
             v5ExtendUntilBroken: true, v5ShowBreakMarkers: true, v5ShowRetestDots: false,
+            v5EnableBodyMitigation: true, v5ShowMitigationMarkers: false,
             v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5PhlPivotStrength: 8
         });
         dtfxLegOn.calculate(legDs);
-        dtfxLegOn.cachedZones = dtfxLegOn.cachedZones.filter(z => z.isLegEnded === true && !z.isBroken);
+        dtfxLegOn.cachedZones = dtfxLegOn.cachedZones.filter(z => (z.isLegEnded === true || z.isMitigated === true) && !z.isBroken);
         const gLegOn = new GraphicsSpy();
         dtfxLegOn.render(mockLegR, legLayout, gLegOn as any);
         assert(gLegOn.segments.length === gLegOff.segments.length &&
             gLegOn.fills.some(f => Math.abs(f.alpha - 0.2 * 0.45) < 1e-6),
-            'v5ShowBreakMarkers: true must draw 0 break X strokes on LEG_ENDED-only zones while dimming fill');
+            'v5ShowBreakMarkers: true must draw 0 break X strokes on LEG_ENDED/MITIGATED zones while dimming fill');
+
+        dtfxLegOn.updateParams({ v5ShowMitigationMarkers: true });
+        const gMitOn = new GraphicsSpy();
+        dtfxLegOn.render(mockLegR, legLayout, gMitOn as any);
+        assert(gMitOn.fills.filter(f => Math.abs(f.alpha - 0.95) < 1e-6).length >
+            gLegOn.fills.filter(f => Math.abs(f.alpha - 0.95) < 1e-6).length,
+            'v5ShowMitigationMarkers toggle must draw ◆ fill calls independently');
 
         // PHL render toggles & opacity clamp
         const phlRender = new ProtectedHighsLowsIndicator();
@@ -324,7 +344,7 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
 
         for (const tf of ['1m', '3m', '5m'] as const) {
             const ind = new DTFXStrictCBCIndicator();
-            ind.updateParams({ timeframe: tf === '1m' ? 'Current' : tf, dispAll: true, v5ExtendUntilBroken: true, v5PhlBoundingTf: 'Off' });
+            ind.updateParams({ timeframe: tf === '1m' ? 'Current' : tf, dispAll: true, v5ExtendUntilBroken: true, v5PhlBoundingTf: 'Off', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: false });
             ind.calculate(mixedDs);
 
             const cfg = createDefaultV5DTFXStrictCBCMultiConfigs('CHART', '1m', dt, [tf])[0];
@@ -497,7 +517,7 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         }
     });
 
-    runTest('4. Step 4: PHL-leg-bounded DTFX chart parity (Matched 1m/3m/5m, 5m->1m override, i-1 clip, LEG_ENDED != BROKEN & Current+Prev filter)', () => {
+    runTest('4. Step 4 + V5.1: PHL-leg-bounded & body-mitigated chart parity + exact rolling 2-leg IDs (incl. currentLeg=null)', () => {
         const legCandles = makeLegWaveCandles(2400, t0, dt);
         const legDs = new DataStore(legCandles.length);
         legDs.setAll(legCandles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
@@ -513,6 +533,7 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
                 timeframe: dtfxTf === '1m' ? 'Current' : dtfxTf,
                 dispAll: true,
                 v5ExtendUntilBroken: true,
+                v5EnableBodyMitigation: true,
                 v5PhlBoundingTf: chartOpt,
                 v5PhlLegHistoryMode: 'All Legs',
                 v5PhlPivotStrength: 8
@@ -527,6 +548,8 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
             let prevC: number | null = null;
             const active = new Map<string, any>();
             const expected: any[] = [];
+            const legHistory: string[] = [];
+            let latestLeg: string | null = null;
 
             for (let i = 0; i < legCandles.length; i++) {
                 const c = legCandles[i];
@@ -537,7 +560,10 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
 
                 const pRes = stepPHLV5(c, i, pSt, phlCfg, false, atrVal);
                 pSt = pRes.nextState;
-                const dRes = stepDTFXStrictCBCV5(c, i, dSt, dtfxCfg, false, atrVal, pRes.legContext);
+                latestLeg = pRes.legContext.currentPhlLegId;
+                if (latestLeg !== null && legHistory[legHistory.length - 1] !== latestLeg) legHistory.push(latestLeg);
+
+                const dRes = stepDTFXStrictCBCV5(c, i, dSt, dtfxCfg, false, atrVal, pRes.legContext, { enableBodyFib05Mitigation: true });
                 dSt = dRes.nextState;
 
                 for (const ev of dRes.lifecycleEvents) {
@@ -546,7 +572,9 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
                             dir: ev.zoneDirection === 'bull' ? 1 : -1,
                             top: ev.zoneTop, bot: ev.zoneBot,
                             leftBar: ev.createdSourceBarIndex, createdBar: i, endBar: i,
-                            isBroken: false, isLegEnded: false, legEndedBar: undefined as number | undefined,
+                            isBroken: false, brokenBar: undefined as number | undefined,
+                            isLegEnded: false, legEndedBar: undefined as number | undefined,
+                            isMitigated: false, mitigatedBar: undefined as number | undefined,
                             phlLegId: ev.phlLegId, retests: [] as number[]
                         };
                         active.set(ev.zoneId, tz);
@@ -555,13 +583,15 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
                         active.get(ev.zoneId)!.retests.push(i);
                     } else if (ev.eventType === 'BROKEN') {
                         const tz = active.get(ev.zoneId)!;
-                        tz.isBroken = true;
-                        tz.endBar = i;
+                        tz.isBroken = true; tz.brokenBar = i; tz.endBar = i;
+                        active.delete(ev.zoneId);
+                    } else if (ev.eventType === 'MITIGATED') {
+                        const tz = active.get(ev.zoneId)!;
+                        tz.isMitigated = true; tz.mitigatedBar = i; tz.endBar = i;
                         active.delete(ev.zoneId);
                     } else if (ev.eventType === 'LEG_ENDED') {
                         const tz = active.get(ev.zoneId)!;
-                        tz.isLegEnded = true;
-                        tz.legEndedBar = i;
+                        tz.isLegEnded = true; tz.legEndedBar = i;
                         tz.endBar = Math.max(tz.leftBar, i - 1);
                         active.delete(ev.zoneId);
                     }
@@ -569,38 +599,136 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
             }
             for (const tz of active.values()) tz.endBar = legCandles.length - 1;
 
-            assert(expected.some(z => z.isLegEnded) && expected.length === ind.cachedZones.length,
-                `[${chartOpt}/${dtfxTf}] Leg-bounded zone count mismatch (${ind.cachedZones.length} vs ${expected.length})`);
+            assert(expected.some(z => z.isLegEnded) && expected.some(z => z.isMitigated) && expected.length === ind.cachedZones.length,
+                `[${chartOpt}/${dtfxTf}] Expected LEG_ENDED & MITIGATED zones and matching count`);
             for (let k = 0; k < expected.length; k++) {
                 const cz = ind.cachedZones[k], tz = expected[k];
                 assert(cz.direction === tz.dir && cz.top === tz.top && cz.bottom === tz.bot &&
                     cz.leftBar === tz.leftBar && cz.createdBar === tz.createdBar &&
                     cz.rightBar === tz.endBar && cz.phlLegId === tz.phlLegId &&
-                    Boolean(cz.isBroken) === tz.isBroken && Boolean(cz.isLegEnded) === tz.isLegEnded &&
-                    cz.legEndedBar === tz.legEndedBar &&
+                    Boolean(cz.isBroken) === tz.isBroken && cz.brokenBar === tz.brokenBar &&
+                    Boolean(cz.isLegEnded) === tz.isLegEnded && cz.legEndedBar === tz.legEndedBar &&
+                    Boolean(cz.isMitigated) === tz.isMitigated && cz.mitigatedBar === tz.mitigatedBar &&
                     JSON.stringify(cz.retestBars ?? []) === JSON.stringify(tz.retests),
-                    `[${chartOpt}/${dtfxTf}] Chart vs 3C teacher mismatch at zone ${k}`);
+                    `[${chartOpt}/${dtfxTf}] Chart vs teacher mismatch at zone ${k}`);
+                if (cz.isLegEnded) {
+                    assert(cz.rightBar === Math.max(cz.leftBar, cz.legEndedBar! - 1) && !cz.isBroken && cz.brokenBar === undefined,
+                        'LEG_ENDED zone must stop visually at legEndedBar-1 and never be marked broken');
+                }
+                if (cz.isMitigated) {
+                    assert(cz.rightBar === cz.mitigatedBar && !cz.isBroken && !cz.isLegEnded,
+                        'MITIGATED zone must stop visually at mitigatedBar');
+                }
+            }
+
+            // Exact leg-ID subset checks for 'Current + Prev Leg' and 'Current Leg Only'
+            if (chartOpt === 'Matched' && dtfxTf === '5m') {
+                const indTwo = new DTFXStrictCBCIndicator();
+                indTwo.updateParams({ timeframe: '5m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'Current + Prev Leg' });
+                indTwo.calculate(legDs);
+
+                const indOne = new DTFXStrictCBCIndicator();
+                indOne.updateParams({ timeframe: '5m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'Current Leg Only' });
+                indOne.calculate(legDs);
+
+                const expOneIds = new Set(latestLeg ? [latestLeg] : []);
+                const expTwoIds = new Set<string>();
+                if (latestLeg !== null) {
+                    expTwoIds.add(latestLeg);
+                    if (legHistory.length >= 2) expTwoIds.add(legHistory[legHistory.length - 2]);
+                } else if (legHistory.length >= 1) {
+                    expTwoIds.add(legHistory[legHistory.length - 1]);
+                }
+
+                assert(indOne.cachedZones.every(z => expOneIds.has(z.phlLegId!)) &&
+                    indTwo.cachedZones.every(z => expTwoIds.has(z.phlLegId!)),
+                    'Rolling leg-history mode admitted wrong PHL leg ID');
+                assert(indTwo.cachedZones.length === expected.filter(z => expTwoIds.has(z.phlLegId)).length,
+                    'Current + Prev Leg must equal exact subset of All Legs');
             }
         }
 
-        // Verify 'Current + Prev Leg' and 'Current Leg Only' filtering on 5m
-        const indAll = new DTFXStrictCBCIndicator();
-        indAll.updateParams({ timeframe: '5m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs' });
-        indAll.calculate(legDs);
-
-        const indTwo = new DTFXStrictCBCIndicator();
-        indTwo.updateParams({ timeframe: '5m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'Current + Prev Leg' });
-        indTwo.calculate(legDs);
-
-        const indOne = new DTFXStrictCBCIndicator();
-        indOne.updateParams({ timeframe: '5m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'Current Leg Only' });
-        indOne.calculate(legDs);
-
-        const uniqueLegsOne = new Set(indOne.cachedZones.map(z => z.phlLegId));
-        const uniqueLegsTwo = new Set(indTwo.cachedZones.map(z => z.phlLegId));
-        assert(uniqueLegsOne.size <= 1 && uniqueLegsTwo.size <= 2 && indTwo.cachedZones.length <= indAll.cachedZones.length,
-            'Leg history mode filtering failed');
+        // Verify currentLeg === null behavior on Current Leg Only
+        const shortBars: Array<[number, number, number, number]> = [
+            [100, 101, 99, 100.5], [100.5, 105, 100, 104], [104, 104.5, 102, 102.5],
+            [102.5, 103, 98, 99], [99, 101, 98.5, 100.5], [100.5, 106.5, 100, 106],
+            [106, 106.2, 96.5, 97.0] // Bar 6: PHL BROKEN without replacement -> currentLeg = null!
+        ];
+        const nullDs = new DataStore(shortBars.length);
+        nullDs.setAll(shortBars.map(([o, h, l, c], idx) => [t0 + idx * dt, o, h, l, c, 100]));
+        const indNull = new DTFXStrictCBCIndicator();
+        indNull.updateParams({ timeframe: 'Current', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'Current Leg Only', v5PhlPivotStrength: 1 });
+        indNull.calculate(nullDs);
+        assert(indNull.cachedZones.length === 0, 'Current Leg Only with currentLeg=null must return 0 zones');
     });
+
+    runTest('5. Step 4 incremental cache parity: +1 append, live tick, historical H/L edit, gap & param changes', () => {
+        const sub = candles.slice(0, 900);
+        const incInd = new DTFXStrictCBCIndicator();
+        incInd.updateParams({ timeframe: '3m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true });
+
+        // 5a. Base load -> live tick close update -> +1 bar append
+        const ds900 = new DataStore(sub.length);
+        ds900.setAll(sub.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        incInd.calculate(ds900);
+
+        const modLive = sub.map((c, idx) => idx === 899 ? { ...c, close: c.close + 0.2, high: Math.max(c.high, c.close + 0.2) } : c);
+        const dsLive = new DataStore(modLive.length);
+        dsLive.setAll(modLive.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        incInd.calculate(dsLive);
+
+        const plusOne = [...modLive, candles[900]];
+        const ds901 = new DataStore(plusOne.length);
+        ds901.setAll(plusOne.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        incInd.calculate(ds901);
+
+        const fresh901 = new DTFXStrictCBCIndicator();
+        fresh901.updateParams({ timeframe: '3m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true });
+        fresh901.calculate(ds901);
+        assert(JSON.stringify(incInd.cachedZones) === JSON.stringify(fresh901.cachedZones), 'Incremental live + append parity mismatch');
+
+        // 5b. Historical high/low edit at bar 200 WITHOUT changing last closed bar 899 -> must invalidate prefix cache!
+        const histEdited = plusOne.map((c, idx) => idx === 200 ? { ...c, high: c.high + 12, low: c.low - 12 } : c);
+        const dsHist = new DataStore(histEdited.length);
+        dsHist.setAll(histEdited.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        incInd.calculate(dsHist);
+
+        const freshHist = new DTFXStrictCBCIndicator();
+        freshHist.updateParams({ timeframe: '3m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true });
+        freshHist.calculate(dsHist);
+        assert(JSON.stringify(incInd.cachedZones) === JSON.stringify(freshHist.cachedZones),
+            'Historical H/L edit must invalidate prefix cache and match fresh replay');
+
+        // 5c. Timestamp gap discontinuity + post-gap resume
+        const gapped = candles.slice(0, 1400).filter((_, idx) => idx !== 905);
+        const dsGapPre = new DataStore(910);
+        dsGapPre.setAll(gapped.slice(0, 910).map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        incInd.calculate(dsGapPre);
+
+        const dsGapFull = new DataStore(gapped.length);
+        dsGapFull.setAll(gapped.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        incInd.calculate(dsGapFull);
+
+        const freshGapFull = new DTFXStrictCBCIndicator();
+        freshGapFull.updateParams({ timeframe: '3m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true });
+        freshGapFull.calculate(dsGapFull);
+        assert(JSON.stringify(incInd.cachedZones) === JSON.stringify(freshGapFull.cachedZones),
+            'Gap discontinuity + post-gap resume incremental parity mismatch');
+
+        // 5d. Param switches (Matched -> 5m -> Off, pivotStrength 8 -> 4, mitigation true -> false) match fresh instances
+        for (const params of [
+            { v5PhlBoundingTf: '5m', v5PhlPivotStrength: 4, v5EnableBodyMitigation: true },
+            { v5PhlBoundingTf: 'Off', v5PhlPivotStrength: 8, v5EnableBodyMitigation: false }
+        ]) {
+            incInd.updateParams(params);
+            incInd.calculate(ds901);
+            const f = new DTFXStrictCBCIndicator();
+            f.updateParams({ timeframe: '3m', dispAll: true, v5PhlLegHistoryMode: 'All Legs', ...params });
+            f.calculate(ds901);
+            assert(JSON.stringify(incInd.cachedZones) === JSON.stringify(f.cachedZones), 'Param change parity mismatch');
+        }
+    });
+
 
     console.log(`\nPhase C (V5 Chart Toggles & Parity) Acceptance: ${passed} passed, ${failed} failed.\n`);
     return failed === 0;
