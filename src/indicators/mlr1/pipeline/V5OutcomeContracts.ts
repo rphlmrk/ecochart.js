@@ -1283,6 +1283,7 @@ export class V51IncrementalLifecycleAccumulator {
     private readonly terminatedZones = new Map<string, V5ZoneLifecycleEvent>();
     private readonly lastBarByZone = new Map<string, number>();
     private readonly lastTimestampByZone = new Map<string, number>();
+    private readonly seenRetestEpisodeIds = new Set<string>();
     private totalCount = 0;
 
     private dtfxCreatedCount = 0;
@@ -1311,6 +1312,14 @@ export class V51IncrementalLifecycleAccumulator {
 
     public push(r: V51ZoneLifecycleRecord): void {
         validateV51LifecycleRecord(r);
+        if (r.eventType === 'RETESTED' &&
+            (typeof r.retestEpisodeId !== 'string' || r.retestEpisodeId.trim().length === 0)) {
+            throw new Error(`V5.1 Lifecycle Sequence Error: RETESTED '${r.lifecycleId}' requires non-empty retestEpisodeId.`);
+        }
+
+        if (r.retestEpisodeId !== null && this.seenRetestEpisodeIds.has(r.retestEpisodeId)) {
+            throw new Error(`V5.1 Lifecycle Sequence Error: duplicate retestEpisodeId '${r.retestEpisodeId}'.`);
+        }
 
         const priorTerminal = this.terminatedZones.get(r.zoneId);
         if (priorTerminal !== undefined) {
@@ -1421,6 +1430,9 @@ export class V51IncrementalLifecycleAccumulator {
             this.seenCreated.add(r.zoneId);
         } else if (TERMINAL_V51_LIFECYCLE_EVENTS.has(r.eventType)) {
             this.terminatedZones.set(r.zoneId, r.eventType);
+        }
+        if (r.retestEpisodeId !== null) {
+            this.seenRetestEpisodeIds.add(r.retestEpisodeId);
         }
         this.lastBarByZone.set(r.zoneId, r.confirmationBaseBarIndex);
         this.lastTimestampByZone.set(r.zoneId, r.confirmationTimestamp);

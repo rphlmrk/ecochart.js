@@ -1700,19 +1700,19 @@ export function buildV51StreamingDatasetManifest(params: {
         ],
         'v51.zoneLifecycleAccounting'
     );
-    const dtfxCreated = assertNonNegativeSafeInt(la.dtfxCreatedCount, 'dtfxCreatedCount');
-    const dtfxRetested = assertNonNegativeSafeInt(la.dtfxRetestedCount, 'dtfxRetestedCount');
-    const dtfxBroken = assertNonNegativeSafeInt(la.dtfxBrokenCount, 'dtfxBrokenCount');
-    const dtfxMitigated = assertNonNegativeSafeInt(la.dtfxMitigatedCount, 'dtfxMitigatedCount');
-    const dtfxEvicted = assertNonNegativeSafeInt(la.dtfxEvictedCount, 'dtfxEvictedCount');
-    const dtfxGapReset = assertNonNegativeSafeInt(la.dtfxGapResetCount, 'dtfxGapResetCount');
-    const dtfxLegEnded = assertNonNegativeSafeInt(la.dtfxLegEndedCount, 'dtfxLegEndedCount');
-    assertNonNegativeSafeInt(la.phlCreatedCount, 'phlCreatedCount');
-    const phlRetested = assertNonNegativeSafeInt(la.phlRetestedCount, 'phlRetestedCount');
-    assertNonNegativeSafeInt(la.phlBrokenCount, 'phlBrokenCount');
-    assertNonNegativeSafeInt(la.phlEvictedCount, 'phlEvictedCount');
-    assertNonNegativeSafeInt(la.phlSupersededCount, 'phlSupersededCount');
-    assertNonNegativeSafeInt(la.phlGapResetCount, 'phlGapResetCount');
+    const laDtfxCreated = assertNonNegativeSafeInt(la.dtfxCreatedCount, 'dtfxCreatedCount');
+    const laDtfxRetested = assertNonNegativeSafeInt(la.dtfxRetestedCount, 'dtfxRetestedCount');
+    const laDtfxBroken = assertNonNegativeSafeInt(la.dtfxBrokenCount, 'dtfxBrokenCount');
+    const laDtfxMit = assertNonNegativeSafeInt(la.dtfxMitigatedCount, 'dtfxMitigatedCount');
+    const laDtfxEvicted = assertNonNegativeSafeInt(la.dtfxEvictedCount, 'dtfxEvictedCount');
+    const laDtfxGap = assertNonNegativeSafeInt(la.dtfxGapResetCount, 'dtfxGapResetCount');
+    const laLegEnded = assertNonNegativeSafeInt(la.dtfxLegEndedCount, 'dtfxLegEndedCount');
+    const laPhlCreated = assertNonNegativeSafeInt(la.phlCreatedCount, 'phlCreatedCount');
+    const laPhlRetested = assertNonNegativeSafeInt(la.phlRetestedCount, 'phlRetestedCount');
+    const laPhlBroken = assertNonNegativeSafeInt(la.phlBrokenCount, 'phlBrokenCount');
+    const laPhlEvicted = assertNonNegativeSafeInt(la.phlEvictedCount, 'phlEvictedCount');
+    const laPhlSuperseded = assertNonNegativeSafeInt(la.phlSupersededCount, 'phlSupersededCount');
+    const laPhlGap = assertNonNegativeSafeInt(la.phlGapResetCount, 'phlGapResetCount');
 
     const legByTfRaw = assertStrictPlainObjectDescriptorValues(
         la.dtfxLegEndedByTimeframe,
@@ -1720,31 +1720,65 @@ export function buildV51StreamingDatasetManifest(params: {
         ['1m', '3m', '5m']
     );
     const legByTf = assertNonNegSafeIntMap(legByTfRaw, ['1m', '3m', '5m'], 'zoneLifecycleAccounting.dtfxLegEndedByTimeframe');
-    if (safeAdd(safeAdd(legByTf['1m'], legByTf['3m'], 'v51.le1+le3'), legByTf['5m'], 'v51.dtfxLegEndedByTimeframe') !== dtfxLegEnded) {
+    if (safeAdd(safeAdd(legByTf['1m'], legByTf['3m'], 'v51.le1+le3'), legByTf['5m'], 'v51.dtfxLegEndedByTimeframe') !== laLegEnded) {
         throw new Error('V5.1 Manifest Error: dtfxLegEndedByTimeframe sum !== dtfxLegEndedCount.');
     }
 
+    const dtfxSum = safeAdd(
+        safeAdd(
+            safeAdd(
+                safeAdd(
+                    safeAdd(safeAdd(laDtfxCreated, laDtfxRetested, 'v51.dc+dr'), laDtfxBroken, '+db'),
+                    laDtfxMit,
+                    '+dm'
+                ),
+                laDtfxEvicted,
+                '+de'
+            ),
+            laDtfxGap,
+            '+dg'
+        ),
+        laLegEnded,
+        '+dle'
+    );
+    const phlSum = safeAdd(
+        safeAdd(
+            safeAdd(
+                safeAdd(safeAdd(laPhlCreated, laPhlRetested, 'v51.pc+pr'), laPhlBroken, '+pb'),
+                laPhlEvicted,
+                '+pe'
+            ),
+            laPhlSuperseded,
+            '+ps'
+        ),
+        laPhlGap,
+        '+pg'
+    );
+    if (safeAdd(dtfxSum, phlSum, 'v51.totalLifecycleEvents') !== params.lifecycleCount) {
+        throw new Error('V5.1 Manifest Error: sum of zoneLifecycleAccounting counters !== lifecycleCount.');
+    }
+
     const red = params.dtfxReducerSummary;
-    if (dtfxRetested === 0 && red.zonesWithRetestInteractionCount !== 0) {
+    if (laDtfxRetested === 0 && red.zonesWithRetestInteractionCount !== 0) {
         throw new Error('V5.1 Manifest Error: zonesWithRetestInteractionCount > 0 when dtfxRetestedCount === 0.');
     }
-    if (dtfxRetested > 0 && (red.zonesWithRetestInteractionCount < 1 || red.zonesWithRetestInteractionCount > dtfxRetested)) {
+    if (laDtfxRetested > 0 && (red.zonesWithRetestInteractionCount < 1 || red.zonesWithRetestInteractionCount > laDtfxRetested)) {
         throw new Error('V5.1 Manifest Error: zonesWithRetestInteractionCount inconsistent with dtfxRetestedCount.');
     }
 
     const terminalSum = safeAdd(
-        safeAdd(safeAdd(safeAdd(dtfxBroken, dtfxMitigated, 'dtfxBroken+dtfxMitigated'), dtfxLegEnded, '+dtfxLegEnded'), dtfxGapReset, '+dtfxGapReset'),
-        dtfxEvicted,
+        safeAdd(safeAdd(safeAdd(laDtfxBroken, laDtfxMit, 'dtfxBroken+dtfxMitigated'), laLegEnded, '+dtfxLegEnded'), laDtfxGap, '+dtfxGapReset'),
+        laDtfxEvicted,
         '+dtfxEvicted'
     );
-    if (dtfxCreated !== red.totalZonesCreated ||
-        dtfxBroken !== red.zonesCompletedBrokenBeforeBoundary ||
-        dtfxMitigated !== red.zonesCompletedMitigated ||
-        dtfxLegEnded !== red.zonesCensoredByLegEnded ||
-        dtfxGapReset !== red.zonesCensoredByGapReset ||
-        dtfxEvicted !== red.zonesCensoredByEviction ||
-        safeAdd(terminalSum, red.zonesCensoredByEndOfStream, 'v51.terminalSum+eos') !== dtfxCreated ||
-        phlRetested !== params.candidateAccounting.totalCandidateEvents) {
+    if (laDtfxCreated !== red.totalZonesCreated ||
+        laDtfxBroken !== red.zonesCompletedBrokenBeforeBoundary ||
+        laDtfxMit !== red.zonesCompletedMitigated ||
+        laLegEnded !== red.zonesCensoredByLegEnded ||
+        laDtfxGap !== red.zonesCensoredByGapReset ||
+        laDtfxEvicted !== red.zonesCensoredByEviction ||
+        safeAdd(terminalSum, red.zonesCensoredByEndOfStream, 'v51.terminalSum+eos') !== laDtfxCreated ||
+        laPhlRetested !== params.candidateAccounting.totalCandidateEvents) {
         throw new Error('V5.1 Manifest Error: lifecycle accounting disagrees with reducer or candidate accounting.');
     }
 

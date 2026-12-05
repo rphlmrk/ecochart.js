@@ -1343,7 +1343,8 @@ export class V5PipelineRunner {
     private readonly dtfxReducer = new V5DtfxZoneLifecycleReducer();
     private readonly outcomeTracker = new V5PhlBoundaryOutcomeTracker();
     private readonly v51LifeAccum = new V51IncrementalLifecycleAccumulator();
-    private eosFinalized = false;
+    private finalizationStarted = false;
+    private finalized = false;
 
     private acceptedCount = 0;
     private gridAnchor: number | null;
@@ -1412,8 +1413,8 @@ export class V5PipelineRunner {
     }
 
     public stepCandle(rawCandle: ML1Candle): V5PipelineBarStepOutput {
-        if (this.eosFinalized) {
-            throw new Error('V5 Pipeline Error: cannot call stepCandle after finalize.');
+        if (this.finalizationStarted || this.finalized) {
+            throw new Error('V5 Pipeline Error: cannot call stepCandle() after finalize() has started.');
         }
         const barIndex = this.acceptedCount;
         const { symbol, interval, intervalMs } = this.config;
@@ -1688,7 +1689,10 @@ export class V5PipelineRunner {
         readonly dtfxZoneSummaries?: readonly V5DtfxZoneSummaryRecord[];
         readonly v51LifeAccounting?: V51ZoneLifecycleAccountingSummary;
     } {
-        this.eosFinalized = true;
+        if (this.finalizationStarted || this.finalized) {
+            throw new Error('V5 Pipeline Error: finalize() has already started or completed.');
+        }
+        this.finalizationStarted = true;
         const enableMitigation = this.config.enableBodyFib05Mitigation === true;
         if (this.acceptedCount === 0) {
             if (enableMitigation) {
@@ -1702,6 +1706,7 @@ export class V5PipelineRunner {
                     this.getHistoricalMitigatedCounts().total !== lifeAcct.dtfxMitigatedCount) {
                     throw new Error('V5.1 Finalize Reconciliation Error: empty stream mitigation accounting mismatch.');
                 }
+                this.finalized = true;
                 return Object.freeze({
                     trailingOutcomeRows: Object.freeze([]),
                     v51TrailingOutcomeRows: Object.freeze([]),
@@ -1714,6 +1719,7 @@ export class V5PipelineRunner {
                     v51LifeAccounting: lifeAcct
                 });
             }
+            this.finalized = true;
             return Object.freeze({
                 trailingOutcomeRows: Object.freeze([]),
                 trailingZoneSummaries: Object.freeze([]),
@@ -1740,6 +1746,7 @@ export class V5PipelineRunner {
                 );
             }
             const v51TrailingOutcomeRows = outFin.remainingRows;
+            this.finalized = true;
             return Object.freeze({
                 trailingOutcomeRows: outFin.remainingRows,
                 v51TrailingOutcomeRows,
@@ -1753,6 +1760,7 @@ export class V5PipelineRunner {
             });
         }
 
+        this.finalized = true;
         return Object.freeze({
             trailingOutcomeRows: outFin.remainingRows,
             trailingZoneSummaries: Object.freeze([]),
