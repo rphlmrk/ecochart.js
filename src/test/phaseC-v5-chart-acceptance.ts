@@ -194,6 +194,10 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         dtfxRender.render(mockR, layout, gBreaksOnly as any);
         assert(gBreaksOnly.segments.length > gBase.segments.length && gBreaksOnly.circles.length === gBase.circles.length,
             'v5ShowBreakMarkers toggle failed independently');
+        assert(gBreaksOnly.strokes.some(s => Math.abs(s.alpha - 0.95) < 1e-6) &&
+            gBase.strokes.filter(s => Math.abs(s.alpha - 0.95) < 1e-6).length === 0 &&
+            gBase.fills.some(f => Math.abs(f.alpha - 0.2 * 0.45) < 1e-6),
+            'v5ShowBreakMarkers: false must remove ✕ break strokes while keeping dimmed historical box fill alpha (0.45 * zoneAlpha)');
 
         dtfxRender.updateParams({ v5ShowBreakMarkers: false, v5ShowRetestDots: true });
         const gRetestsOnly = new GraphicsSpy();
@@ -249,6 +253,43 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         assert(gMitOn.fills.filter(f => Math.abs(f.alpha - 0.95) < 1e-6).length >
             gLegOn.fills.filter(f => Math.abs(f.alpha - 0.95) < 1e-6).length,
             'v5ShowMitigationMarkers toggle must draw ◆ fill calls independently');
+
+        // Independent v5ShowMitigationMarkers & v5ShowBreakMarkers checks directly on dtfxRender (V5.1 Matched mode)
+        dtfxRender.updateParams({
+            timeframe: '5m', dispAll: true, zoneAlpha: 0.2,
+            v5ExtendUntilBroken: true, v5EnableBodyMitigation: true,
+            v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5PhlPivotStrength: 8,
+            v5ShowBreakMarkers: true, v5ShowRetestDots: false, v5ShowMitigationMarkers: true
+        });
+        dtfxRender.calculate(legDs);
+        assert(dtfxRender.cachedZones.some(z => z.isMitigated === true),
+            'Expected mitigated zones on dtfxRender');
+        const snapZonesBeforeMitToggle = dtfxRender.cachedZones.map(z => ({ id: z.id, isMitigated: z.isMitigated, rightBar: z.rightBar }));
+        const zonesBeforeMarkerToggles = JSON.stringify(dtfxRender.cachedZones);
+
+        const gRenderMitOn = new GraphicsSpy();
+        dtfxRender.render(mockLegR, legLayout, gRenderMitOn as any);
+        const mitDiamondFillsOn = gRenderMitOn.fills.filter(f => Math.abs(f.alpha - 0.95) < 1e-6).length;
+        assert(mitDiamondFillsOn > 0, 'Expected ◆ diamond fills when v5ShowMitigationMarkers: true');
+
+        dtfxRender.updateParams({ v5ShowMitigationMarkers: false });
+        const gRenderMitOff = new GraphicsSpy();
+        dtfxRender.render(mockLegR, legLayout, gRenderMitOff as any);
+        assert(gRenderMitOff.fills.filter(f => Math.abs(f.alpha - 0.95) < 1e-6).length === 0,
+            'v5ShowMitigationMarkers: false must remove ◆ diamond fills');
+        assert(JSON.stringify(dtfxRender.cachedZones.map(z => ({ id: z.id, isMitigated: z.isMitigated, rightBar: z.rightBar }))) ===
+            JSON.stringify(snapZonesBeforeMitToggle),
+            'v5ShowMitigationMarkers toggle must not mutate cachedZones isMitigated/rightBar');
+
+        dtfxRender.updateParams({ v5ShowBreakMarkers: false });
+        const gRenderBreaksOff = new GraphicsSpy();
+        dtfxRender.render(mockLegR, legLayout, gRenderBreaksOff as any);
+        assert(gRenderBreaksOff.strokes.filter(s => Math.abs(s.alpha - 0.95) < 1e-6).length === 0,
+            'v5ShowBreakMarkers: false must remove ✕ break strokes');
+        assert(gRenderBreaksOff.fills.some(f => Math.abs(f.alpha - 0.2 * 0.45) < 1e-6),
+            'v5ShowBreakMarkers: false must keep dimmed historical box fill alpha (0.45 * zoneAlpha)');
+        assert(JSON.stringify(dtfxRender.cachedZones) === zonesBeforeMarkerToggles,
+            'Toggling marker visibility must never alter zone lifecycle state or rightBar');
 
         // PHL render toggles & opacity clamp
         const phlRender = new ProtectedHighsLowsIndicator();
@@ -569,6 +610,7 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
                 for (const ev of dRes.lifecycleEvents) {
                     if (ev.eventType === 'CREATED') {
                         const tz = {
+                            v5ZoneId: ev.zoneId,
                             dir: ev.zoneDirection === 'bull' ? 1 : -1,
                             top: ev.zoneTop, bot: ev.zoneBot,
                             leftBar: ev.createdSourceBarIndex, createdBar: i, endBar: i,
@@ -580,18 +622,28 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
                         active.set(ev.zoneId, tz);
                         expected.push(tz);
                     } else if (ev.eventType === 'RETESTED') {
-                        active.get(ev.zoneId)!.retests.push(i);
+                        const tz = active.get(ev.zoneId);
+                        assert(tz !== undefined, `RETESTED references inactive zone ${ev.zoneId}`);
+                        tz.retests.push(i);
                     } else if (ev.eventType === 'BROKEN') {
-                        const tz = active.get(ev.zoneId)!;
+                        const tz = active.get(ev.zoneId);
+                        assert(tz !== undefined, `BROKEN references inactive zone ${ev.zoneId}`);
                         tz.isBroken = true; tz.brokenBar = i; tz.endBar = i;
                         active.delete(ev.zoneId);
                     } else if (ev.eventType === 'MITIGATED') {
-                        const tz = active.get(ev.zoneId)!;
+                        const tz = active.get(ev.zoneId);
+                        assert(tz !== undefined, `MITIGATED references inactive zone ${ev.zoneId}`);
                         tz.isMitigated = true; tz.mitigatedBar = i; tz.endBar = i;
                         active.delete(ev.zoneId);
                     } else if (ev.eventType === 'LEG_ENDED') {
-                        const tz = active.get(ev.zoneId)!;
+                        const tz = active.get(ev.zoneId);
+                        assert(tz !== undefined, `LEG_ENDED references inactive zone ${ev.zoneId}`);
                         tz.isLegEnded = true; tz.legEndedBar = i;
+                        tz.endBar = Math.max(tz.leftBar, i - 1);
+                        active.delete(ev.zoneId);
+                    } else if (ev.eventType === 'GAP_RESET' || ev.eventType === 'EVICTED') {
+                        const tz = active.get(ev.zoneId);
+                        assert(tz !== undefined, `${ev.eventType} references inactive zone ${ev.zoneId}`);
                         tz.endBar = Math.max(tz.leftBar, i - 1);
                         active.delete(ev.zoneId);
                     }
@@ -603,7 +655,7 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
                 `[${chartOpt}/${dtfxTf}] Expected LEG_ENDED & MITIGATED zones and matching count`);
             for (let k = 0; k < expected.length; k++) {
                 const cz = ind.cachedZones[k], tz = expected[k];
-                assert(cz.direction === tz.dir && cz.top === tz.top && cz.bottom === tz.bot &&
+                assert(cz.v5ZoneId === tz.v5ZoneId && cz.direction === tz.dir && cz.top === tz.top && cz.bottom === tz.bot &&
                     cz.leftBar === tz.leftBar && cz.createdBar === tz.createdBar &&
                     cz.rightBar === tz.endBar && cz.phlLegId === tz.phlLegId &&
                     Boolean(cz.isBroken) === tz.isBroken && cz.brokenBar === tz.brokenBar &&
@@ -640,12 +692,178 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
                     expTwoIds.add(legHistory[legHistory.length - 1]);
                 }
 
-                assert(indOne.cachedZones.every(z => expOneIds.has(z.phlLegId!)) &&
-                    indTwo.cachedZones.every(z => expTwoIds.has(z.phlLegId!)),
-                    'Rolling leg-history mode admitted wrong PHL leg ID');
-                assert(indTwo.cachedZones.length === expected.filter(z => expTwoIds.has(z.phlLegId)).length,
-                    'Current + Prev Leg must equal exact subset of All Legs');
+                const expectedOne = expected.filter(z => expOneIds.has(z.phlLegId));
+                const expectedOneSet = new Set(expectedOne.map(z => z.v5ZoneId));
+                const actualOneSet = new Set(indOne.cachedZones.map(z => z.v5ZoneId));
+                assert(indOne.cachedZones.length === actualOneSet.size && expectedOne.length === expectedOneSet.size &&
+                    actualOneSet.size === expectedOneSet.size && [...expectedOneSet].every(id => actualOneSet.has(id)),
+                    'Current Leg Only zone ID set mismatch or duplicate');
+
+                const expectedTwo = expected.filter(z => expTwoIds.has(z.phlLegId));
+                const expectedTwoSet = new Set(expectedTwo.map(z => z.v5ZoneId));
+                const actualTwoSet = new Set(indTwo.cachedZones.map(z => z.v5ZoneId));
+                assert(indTwo.cachedZones.length === actualTwoSet.size && expectedTwo.length === expectedTwoSet.size &&
+                    actualTwoSet.size === expectedTwoSet.size && [...expectedTwoSet].every(id => actualTwoSet.has(id)),
+                    'Current + Prev Leg zone ID set mismatch or duplicate');
             }
+        }
+
+        // Test 4b: Gapped Matched 3m stream (candles with 2-bar gap at bar 450) verifying GAP_RESET terminates active zones cleanly at i - 1
+        const gappedMatchedCandles = [...candles.slice(0, 450), ...candles.slice(452, 950)];
+        const gappedMatchedDs = new DataStore(gappedMatchedCandles.length);
+        gappedMatchedDs.setAll(gappedMatchedCandles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+
+        const indGap = new DTFXStrictCBCIndicator();
+        indGap.updateParams({
+            timeframe: '3m',
+            dispAll: true,
+            v5ExtendUntilBroken: true,
+            v5EnableBodyMitigation: true,
+            v5PhlBoundingTf: 'Matched',
+            v5PhlLegHistoryMode: 'All Legs',
+            v5PhlPivotStrength: 8
+        });
+        indGap.calculate(gappedMatchedDs);
+
+        const gapPhlCfg = createDefaultV5PHLMultiConfigs('CHART', '1m', dt, ['3m'])[0];
+        const gapDtfxCfg = createDefaultV5DTFXStrictCBCMultiConfigs('CHART', '1m', dt, ['3m'])[0];
+        let gPSt = createInitialV5PHLState();
+        let gDSt = createInitialV5DTFXStrictCBCState();
+        let gAtrSt: ATRPeriodState | undefined;
+        let gPrevC: number | null = null;
+        let gPrevT = -1;
+        const gActive = new Map<string, any>();
+        const gExpected: any[] = [];
+        let sawGapResetMatched = false;
+
+        for (let i = 0; i < gappedMatchedCandles.length; i++) {
+            const c = gappedMatchedCandles[i];
+            const isDisc = gPrevT !== -1 && c.time !== gPrevT + 60_000;
+            const atrRes = updateWilderATR(c.high, c.low, gPrevC, 14, gAtrSt, isDisc || i === 0);
+            gAtrSt = atrRes.nextState;
+            gPrevC = c.close;
+            gPrevT = c.time;
+            const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
+
+            const pRes = stepPHLV5(c, i, gPSt, gapPhlCfg, isDisc, atrVal);
+            gPSt = pRes.nextState;
+
+            const dRes = stepDTFXStrictCBCV5(c, i, gDSt, gapDtfxCfg, isDisc, atrVal, pRes.legContext, { enableBodyFib05Mitigation: true });
+            gDSt = dRes.nextState;
+
+            for (const ev of dRes.lifecycleEvents) {
+                if (ev.eventType === 'CREATED') {
+                    const tz = {
+                        v5ZoneId: ev.zoneId,
+                        dir: ev.zoneDirection === 'bull' ? 1 : -1,
+                        top: ev.zoneTop, bot: ev.zoneBot,
+                        leftBar: ev.createdSourceBarIndex, createdBar: i, endBar: i,
+                        isBroken: false, brokenBar: undefined as number | undefined,
+                        isLegEnded: false, legEndedBar: undefined as number | undefined,
+                        isMitigated: false, mitigatedBar: undefined as number | undefined,
+                        gapResetBar: undefined as number | undefined,
+                        phlLegId: ev.phlLegId, retests: [] as number[]
+                    };
+                    gActive.set(ev.zoneId, tz);
+                    gExpected.push(tz);
+                } else if (ev.eventType === 'RETESTED') {
+                    const tz = gActive.get(ev.zoneId);
+                    assert(tz !== undefined, `Gapped 3m RETESTED references inactive zone ${ev.zoneId}`);
+                    tz.retests.push(i);
+                } else if (ev.eventType === 'BROKEN') {
+                    const tz = gActive.get(ev.zoneId);
+                    assert(tz !== undefined, `Gapped 3m BROKEN references inactive zone ${ev.zoneId}`);
+                    tz.isBroken = true; tz.brokenBar = i; tz.endBar = i;
+                    gActive.delete(ev.zoneId);
+                } else if (ev.eventType === 'MITIGATED') {
+                    const tz = gActive.get(ev.zoneId);
+                    assert(tz !== undefined, `Gapped 3m MITIGATED references inactive zone ${ev.zoneId}`);
+                    tz.isMitigated = true; tz.mitigatedBar = i; tz.endBar = i;
+                    gActive.delete(ev.zoneId);
+                } else if (ev.eventType === 'LEG_ENDED') {
+                    const tz = gActive.get(ev.zoneId);
+                    assert(tz !== undefined, `Gapped 3m LEG_ENDED references inactive zone ${ev.zoneId}`);
+                    tz.isLegEnded = true; tz.legEndedBar = i;
+                    tz.endBar = Math.max(tz.leftBar, i - 1);
+                    gActive.delete(ev.zoneId);
+                } else if (ev.eventType === 'GAP_RESET' || ev.eventType === 'EVICTED') {
+                    const tz = gActive.get(ev.zoneId);
+                    assert(tz !== undefined, `Gapped 3m ${ev.eventType} references inactive zone ${ev.zoneId}`);
+                    if (ev.eventType === 'GAP_RESET') sawGapResetMatched = true;
+                    tz.gapResetBar = i;
+                    tz.endBar = Math.max(tz.leftBar, i - 1);
+                    gActive.delete(ev.zoneId);
+                }
+            }
+            if (i === 450) assert(gActive.size === 0, 'GAP_RESET must clear active zones at bar 450');
+        }
+        for (const tz of gActive.values()) tz.endBar = gappedMatchedCandles.length - 1;
+
+        assert(sawGapResetMatched && gExpected.some(z => z.gapResetBar === 450),
+            'Gapped Matched 3m stream must trigger GAP_RESET on active zones at bar 450');
+        assert(indGap.cachedZones.length === gExpected.length, 'Gapped Matched 3m zone count mismatch');
+        for (let k = 0; k < gExpected.length; k++) {
+            const cz = indGap.cachedZones[k], tz = gExpected[k];
+            assert(cz.v5ZoneId === tz.v5ZoneId && cz.direction === tz.dir && cz.top === tz.top && cz.bottom === tz.bot &&
+                cz.leftBar === tz.leftBar && cz.createdBar === tz.createdBar &&
+                cz.rightBar === tz.endBar && cz.phlLegId === tz.phlLegId &&
+                Boolean(cz.isBroken) === tz.isBroken && cz.brokenBar === tz.brokenBar &&
+                Boolean(cz.isLegEnded) === tz.isLegEnded && cz.legEndedBar === tz.legEndedBar &&
+                Boolean(cz.isMitigated) === tz.isMitigated && cz.mitigatedBar === tz.mitigatedBar &&
+                JSON.stringify(cz.retestBars ?? []) === JSON.stringify(tz.retests),
+                `Gapped Matched 3m chart vs teacher mismatch at zone ${k}`);
+            if (tz.gapResetBar !== undefined) {
+                assert(cz.rightBar === Math.max(cz.leftBar, tz.gapResetBar - 1) && !cz.isBroken && !cz.isMitigated && !cz.isLegEnded,
+                    'GAP_RESET zone must terminate cleanly at i - 1 and not be marked broken/mitigated/legEnded');
+            }
+        }
+
+        // Gapped Matched 1m stream (legCandles with 2-bar gap at bar 600): verify GAP_RESET terminates all pre-gap active zones at i-1
+        const gappedMatched1m = [...legCandles.slice(0, 600), ...legCandles.slice(602, 1100)];
+        const gapMatched1mDs = new DataStore(gappedMatched1m.length);
+        gapMatched1mDs.setAll(gappedMatched1m.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        const indGapM1 = new DTFXStrictCBCIndicator();
+        indGapM1.updateParams({ timeframe: 'Current', dispAll: true, v5ExtendUntilBroken: true, v5EnableBodyMitigation: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs' });
+        indGapM1.calculate(gapMatched1mDs);
+
+        const pCfg1 = createDefaultV5PHLMultiConfigs('CHART', '1m', dt, ['1m'])[0];
+        const dCfg1 = createDefaultV5DTFXStrictCBCMultiConfigs('CHART', '1m', dt, ['1m'])[0];
+        let gpSt = createInitialV5PHLState(), gdSt = createInitialV5DTFXStrictCBCState();
+        let gAtr: ATRPeriodState | undefined, gPrevC1: number | null = null;
+        const gActive1 = new Map<string, any>(), gExp1: any[] = [];
+        let sawGap600 = false;
+        for (let i = 0; i < gappedMatched1m.length; i++) {
+            const c = gappedMatched1m[i];
+            const isDisc = i > 0 && c.time !== gappedMatched1m[i - 1].time + dt;
+            const atrR = updateWilderATR(c.high, c.low, gPrevC1, 14, gAtr, isDisc || i === 0);
+            gAtr = atrR.nextState; gPrevC1 = c.close;
+            const atrV = atrR.isValid && atrR.atrValue > 0 ? atrR.atrValue : null;
+            const pR = stepPHLV5(c, i, gpSt, pCfg1, isDisc, atrV); gpSt = pR.nextState;
+            const dR = stepDTFXStrictCBCV5(c, i, gdSt, dCfg1, isDisc, atrV, pR.legContext, { enableBodyFib05Mitigation: true }); gdSt = dR.nextState;
+            for (const ev of dR.lifecycleEvents) {
+                if (ev.eventType === 'CREATED') {
+                    const z = { v5ZoneId: ev.zoneId, leftBar: ev.createdSourceBarIndex, endBar: i, isGap: false };
+                    gActive1.set(ev.zoneId, z); gExp1.push(z);
+                } else if (ev.eventType === 'BROKEN' || ev.eventType === 'MITIGATED') {
+                    const z = gActive1.get(ev.zoneId);
+                    assert(z !== undefined, `Gapped 1m ${ev.eventType} references inactive zone ${ev.zoneId}`);
+                    z.endBar = i; gActive1.delete(ev.zoneId);
+                } else if (ev.eventType === 'LEG_ENDED' || ev.eventType === 'GAP_RESET' || ev.eventType === 'EVICTED') {
+                    const z = gActive1.get(ev.zoneId);
+                    assert(z !== undefined, `Gapped 1m ${ev.eventType} references inactive zone ${ev.zoneId}`);
+                    z.endBar = Math.max(z.leftBar, i - 1);
+                    if (ev.eventType === 'GAP_RESET' && i === 600) { z.isGap = true; sawGap600 = true; }
+                    gActive1.delete(ev.zoneId);
+                }
+            }
+            if (i === 600) assert(gActive1.size === 0, 'GAP_RESET must clear active zones at bar 600');
+        }
+        for (const z of gActive1.values()) z.endBar = gappedMatched1m.length - 1;
+        assert(sawGap600 && indGapM1.cachedZones.length === gExp1.length, 'Expected GAP_RESET at bar 600 and matching count');
+        for (let k = 0; k < gExp1.length; k++) {
+            assert(indGapM1.cachedZones[k].v5ZoneId === gExp1[k].v5ZoneId && indGapM1.cachedZones[k].rightBar === gExp1[k].endBar,
+                `Gapped Matched 1m parity mismatch at ${k}`);
+            if (gExp1[k].isGap) assert(!indGapM1.cachedZones[k].isBroken && !indGapM1.cachedZones[k].isMitigated && !indGapM1.cachedZones[k].isLegEnded, 'GAP_RESET zone must not be marked broken/mitigated/legEnded');
         }
 
         // Verify currentLeg === null behavior on Current Leg Only
@@ -662,71 +880,82 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         assert(indNull.cachedZones.length === 0, 'Current Leg Only with currentLeg=null must return 0 zones');
     });
 
-    runTest('5. Step 4 incremental cache parity: +1 append, live tick, historical H/L edit, gap & param changes', () => {
-        const sub = candles.slice(0, 900);
-        const incInd = new DTFXStrictCBCIndicator();
-        incInd.updateParams({ timeframe: '3m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true });
+    runTest('5. Step 4 incremental cache parity across 10 scenario groups (11 checks incl. exact prefix edit, gap, leg-mode, reset() & onParamsUpdated())', () => {
+        const assertMatchesFresh = (ind: DTFXStrictCBCIndicator, targetDs: DataStore, params: Record<string, unknown>, label: string) => {
+            const fresh = new DTFXStrictCBCIndicator();
+            fresh.updateParams({ timeframe: '3m', dispAll: true, ...params });
+            fresh.calculate(targetDs);
+            assert(JSON.stringify(ind.cachedZones) === JSON.stringify(fresh.cachedZones), `${label}: incremental vs fresh mismatch`);
+        };
 
-        // 5a. Base load -> live tick close update -> +1 bar append
+        const baseParams = { v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true, v5PhlPivotStrength: 8 };
+        const incInd = new DTFXStrictCBCIndicator();
+        incInd.updateParams({ timeframe: '3m', dispAll: true, ...baseParams });
+
+        // 1. Initial 900-bar calculation
+        const sub = candles.slice(0, 900);
         const ds900 = new DataStore(sub.length);
         ds900.setAll(sub.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
         incInd.calculate(ds900);
+        assertMatchesFresh(incInd, ds900, baseParams, '1. initial 900-bar');
 
-        const modLive = sub.map((c, idx) => idx === 899 ? { ...c, close: c.close + 0.2, high: Math.max(c.high, c.close + 0.2) } : c);
+        // 2. Live candle close update (len unchanged)
+        const modLive = sub.map((c, idx) => idx === 899 ? { ...c, close: c.close + 0.25, high: Math.max(c.high, c.close + 0.25) } : c);
         const dsLive = new DataStore(modLive.length);
         dsLive.setAll(modLive.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
         incInd.calculate(dsLive);
+        assertMatchesFresh(incInd, dsLive, baseParams, '2. live candle update');
 
+        // 3. Append 1 new candle
         const plusOne = [...modLive, candles[900]];
         const ds901 = new DataStore(plusOne.length);
         ds901.setAll(plusOne.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
         incInd.calculate(ds901);
+        assertMatchesFresh(incInd, ds901, baseParams, '3. append +1 candle');
 
-        const fresh901 = new DTFXStrictCBCIndicator();
-        fresh901.updateParams({ timeframe: '3m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true });
-        fresh901.calculate(ds901);
-        assert(JSON.stringify(incInd.cachedZones) === JSON.stringify(fresh901.cachedZones), 'Incremental live + append parity mismatch');
-
-        // 5b. Historical high/low edit at bar 200 WITHOUT changing last closed bar 899 -> must invalidate prefix cache!
+        // 4. Historical H/L edit at bar 200 without changing final closed candle 899
         const histEdited = plusOne.map((c, idx) => idx === 200 ? { ...c, high: c.high + 12, low: c.low - 12 } : c);
         const dsHist = new DataStore(histEdited.length);
         dsHist.setAll(histEdited.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
         incInd.calculate(dsHist);
+        assertMatchesFresh(incInd, dsHist, baseParams, '4. historical H/L edit');
 
-        const freshHist = new DTFXStrictCBCIndicator();
-        freshHist.updateParams({ timeframe: '3m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true });
-        freshHist.calculate(dsHist);
-        assert(JSON.stringify(incInd.cachedZones) === JSON.stringify(freshHist.cachedZones),
-            'Historical H/L edit must invalidate prefix cache and match fresh replay');
+        // 5. Timestamp gap & resumed data
+        const gapped = [...candles.slice(0, 450), ...candles.slice(452, 950)];
+        const dsGap = new DataStore(gapped.length);
+        dsGap.setAll(gapped.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        incInd.calculate(dsGap);
+        assertMatchesFresh(incInd, dsGap, baseParams, '5. timestamp gap & resume');
 
-        // 5c. Timestamp gap discontinuity + post-gap resume
-        const gapped = candles.slice(0, 1400).filter((_, idx) => idx !== 905);
-        const dsGapPre = new DataStore(910);
-        dsGapPre.setAll(gapped.slice(0, 910).map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
-        incInd.calculate(dsGapPre);
-
-        const dsGapFull = new DataStore(gapped.length);
-        dsGapFull.setAll(gapped.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
-        incInd.calculate(dsGapFull);
-
-        const freshGapFull = new DTFXStrictCBCIndicator();
-        freshGapFull.updateParams({ timeframe: '3m', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true });
-        freshGapFull.calculate(dsGapFull);
-        assert(JSON.stringify(incInd.cachedZones) === JSON.stringify(freshGapFull.cachedZones),
-            'Gap discontinuity + post-gap resume incremental parity mismatch');
-
-        // 5d. Param switches (Matched -> 5m -> Off, pivotStrength 8 -> 4, mitigation true -> false) match fresh instances
-        for (const params of [
-            { v5PhlBoundingTf: '5m', v5PhlPivotStrength: 4, v5EnableBodyMitigation: true },
-            { v5PhlBoundingTf: 'Off', v5PhlPivotStrength: 8, v5EnableBodyMitigation: false }
-        ]) {
-            incInd.updateParams(params);
+        // 6-9. Bounding TF, pivotStrength, mitigation, and leg-history mode switches
+        for (const [label, p] of [
+            ['6. bounding TF -> 5m', { ...baseParams, v5PhlBoundingTf: '5m' }],
+            ['7. pivotStrength -> 4', { ...baseParams, v5PhlBoundingTf: '5m', v5PhlPivotStrength: 4 }],
+            ['8. mitigation -> false', { ...baseParams, v5EnableBodyMitigation: false }],
+            ['9a. legHistory -> Current + Prev Leg', { ...baseParams, v5PhlLegHistoryMode: 'Current + Prev Leg' }],
+            ['9b. legHistory -> Current Leg Only', { ...baseParams, v5PhlLegHistoryMode: 'Current Leg Only' }]
+        ] as const) {
+            incInd.updateParams(p);
             incInd.calculate(ds901);
-            const f = new DTFXStrictCBCIndicator();
-            f.updateParams({ timeframe: '3m', dispAll: true, v5PhlLegHistoryMode: 'All Legs', ...params });
-            f.calculate(ds901);
-            assert(JSON.stringify(incInd.cachedZones) === JSON.stringify(f.cachedZones), 'Param change parity mismatch');
+            assertMatchesFresh(incInd, ds901, p, label);
         }
+
+        // 10. Explicit reset() clears all cache & recalculates identically to fresh instance
+        incInd.reset();
+        assert(incInd.cachedZones.length === 0, 'reset() must clear cachedZones');
+        incInd.updateParams({ timeframe: '3m', dispAll: true, ...baseParams });
+        incInd.calculate(ds900);
+        assertMatchesFresh(incInd, ds900, baseParams, '10a. post-reset recalculation');
+
+        // 10b. onParamsUpdated() (via updateParams) invalidates prefix snapshot cleanly before historical-edited dsHist
+        incInd.updateParams({ timeframe: '5m', dispAll: true, ...baseParams });
+        assert(incInd.cachedZones.length === 0, 'onParamsUpdated must clear cachedZones');
+        incInd.calculate(dsHist);
+        const fresh5mHist = new DTFXStrictCBCIndicator();
+        fresh5mHist.updateParams({ timeframe: '5m', dispAll: true, ...baseParams });
+        fresh5mHist.calculate(dsHist);
+        assert(JSON.stringify(incInd.cachedZones) === JSON.stringify(fresh5mHist.cachedZones),
+            '10b. onParamsUpdated invalidation + historical edit parity mismatch');
     });
 
 

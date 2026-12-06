@@ -24,9 +24,6 @@ import {
 } from './StrictCBCZigZagIndicator';
 import { Graphics } from 'pixi.js';
 
-const _prefixF64 = new Float64Array(1);
-const _prefixU32 = new Uint32Array(_prefixF64.buffer);
-
 export type DTFXStrictCBCLineStyle = '___' | '- - -' | '. . .';
 
 export interface DTFXStrictCBCFibLine {
@@ -52,6 +49,7 @@ export interface DTFXStrictCBCZone {
     brokenBar?: number;
     retestBars?: number[];
     phlLegId?: string | null;
+    v5ZoneId?: string;
     isLegEnded?: boolean;
     legEndedBar?: number;
     isMitigated?: boolean;
@@ -93,10 +91,12 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
     private gpuZoneCount = 0;
     private gpuZoneKey = '';
 
-    // Incremental closed-bar V5 cache (keyed by immutable bit-exact closed-bar prefix hash, not ds.revision)
+    // Incremental closed-bar V5 cache (keyed by immutable bit-exact closed-bar prefix snapshot, not ds.revision)
     private v5CacheKey = '';
     private v5ClosedCount = 0;
-    private v5ClosedPrefixSig = '';
+    private v5ClosedPrefixSnapshot: Float64Array | null = null;
+    private lastBuildDataSnapshot: Float64Array | null = null;
+    private buildDataEpoch = 0;
     private v5ClosedState = createInitialV5DTFXStrictCBCState();
     private v5ClosedPhlState: V5PHLState = createInitialV5PHLState();
     private v5ClosedPhlAtrState: ATRPeriodState | undefined;
@@ -222,7 +222,8 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         this.cachedZones = [];
         this.v5CacheKey = '';
         this.v5ClosedCount = 0;
-        this.v5ClosedPrefixSig = '';
+        this.v5ClosedPrefixSnapshot = null;
+        this.lastBuildDataSnapshot = null;
         this.v5ClosedState = createInitialV5DTFXStrictCBCState();
         this.v5ClosedPhlState = createInitialV5PHLState();
         this.v5ClosedPhlAtrState = undefined;
@@ -262,7 +263,8 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         this.lastStateHash = '';
         this.v5CacheKey = '';
         this.v5ClosedCount = 0;
-        this.v5ClosedPrefixSig = '';
+        this.v5ClosedPrefixSnapshot = null;
+        this.lastBuildDataSnapshot = null;
         this.v5ClosedState = createInitialV5DTFXStrictCBCState();
         this.v5ClosedPhlState = createInitialV5PHLState();
         this.v5ClosedPhlAtrState = undefined;
@@ -339,17 +341,15 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         }
     }
 
-    private computeClosedPrefixSig(data: Float64Array, closedCount: number): string {
-        if (closedCount <= 0) return '0:0:0';
-        let h1 = 0x811c9dc5;
-        let h2 = 0x9e3779b9;
-        const limit = closedCount * 6;
-        for (let i = 0; i < limit; i++) {
-            _prefixF64[0] = data[i];
-            h1 = Math.imul(h1 ^ _prefixU32[0], 0x01000193) >>> 0;
-            h2 = Math.imul(h2 ^ _prefixU32[1], 0x85ebca6b) >>> 0;
+    private isClosedPrefixBitExact(data: Float64Array, closedCount: number): boolean {
+        const snap = this.v5ClosedPrefixSnapshot;
+        const expectedLen = closedCount * 6;
+        if (closedCount === 0) return snap === null || snap.length === 0;
+        if (!snap || snap.length !== expectedLen || data.length < expectedLen) return false;
+        for (let k = 0; k < expectedLen; k++) {
+            if (!Object.is(data[k], snap[k])) return false;
         }
-        return `${closedCount}:${h1.toString(16)}:${h2.toString(16)}`;
+        return true;
     }
 
     private computeV5DtfxZones(
@@ -499,6 +499,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                             brokenBar: undefined,
                             retestBars: [],
                             phlLegId: ev.phlLegId,
+                            v5ZoneId: ev.zoneId,
                             isLegEnded: false,
                             legEndedBar: undefined,
                             isMitigated: false,
@@ -554,17 +555,17 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 }
             };
 
-            // Full bit-exact closed-prefix OHLCV verification so historical edits invalidate cache cleanly
+            // Exact numeric-value comparison of the closed OHLCV prefix (Object.is across closedCount * 6 finite values)
             const canReuseClosed = this.v5CacheKey === cacheKey &&
                 (this.v5ClosedCount === closedTarget || (this.v5ClosedCount === closedTarget - 1 && closedTarget > 0)) &&
                 (this.v5ClosedCount === 0 ||
-                    this.computeClosedPrefixSig(ds.data, this.v5ClosedCount) === this.v5ClosedPrefixSig);
+                    this.isClosedPrefixBitExact(ds.data, this.v5ClosedCount));
 
             let startClosedIdx = 0;
             if (!canReuseClosed) {
                 this.v5CacheKey = cacheKey;
                 this.v5ClosedCount = 0;
-                this.v5ClosedPrefixSig = '';
+                this.v5ClosedPrefixSnapshot = null;
                 this.v5ClosedState = createInitialV5DTFXStrictCBCState();
                 this.v5ClosedPhlState = createInitialV5PHLState();
                 this.v5ClosedPhlAtrState = undefined;
@@ -608,7 +609,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 this.v5ClosedPrevTime = closedCtx.prevTime;
                 this.v5ClosedNextId = closedCtx.nextId;
                 this.v5ClosedCount = closedTarget;
-                this.v5ClosedPrefixSig = this.computeClosedPrefixSig(ds.data, closedTarget);
+                this.v5ClosedPrefixSnapshot = closedTarget > 0 ? ds.data.slice(0, closedTarget * 6) : null;
             }
 
             const liveActiveMap = new Map<string, DTFXStrictCBCZone>();
@@ -747,6 +748,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
             this.cachedZones = [];
             this.lastCalculatedLength = 0;
             this.lastStateHash = '';
+            this.lastBuildDataSnapshot = null;
             return;
         }
 
@@ -770,8 +772,24 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
 
         const baseLast = (len - 1) * 6;
         const dsRevision = (ds as any).revision ?? 0;
-        const closedPrefixSig = this.computeClosedPrefixSig(ds.data, Math.max(0, len - 1));
-        const stateHash = `${tfMs}:${isHTF}:${len}:${dsRevision}:${closedPrefixSig}:${ds.data[0]}:${ds.data[baseLast]}:${ds.data[baseLast + 1]}:${ds.data[baseLast + 2]}:${ds.data[baseLast + 3]}:${ds.data[baseLast + 4]}:${zoneDispNum}:${dispAll}:${zoneFilter}:${noOverlap}:${v5ExtendUntilBroken}:${v5EnableBodyMitigation}:${v5PhlBoundingTf}:${v5PhlLegHistoryMode}:${v5PhlPivotStrength}:${fibSig}`;
+        const requiredFloats = len * 6;
+        let isDataBitExact = this.lastBuildDataSnapshot !== null &&
+            this.lastBuildDataSnapshot.length === requiredFloats &&
+            ds.data.length >= requiredFloats;
+        if (isDataBitExact) {
+            const snap = this.lastBuildDataSnapshot!;
+            for (let k = 0; k < requiredFloats; k++) {
+                if (!Object.is(ds.data[k], snap[k])) {
+                    isDataBitExact = false;
+                    break;
+                }
+            }
+        }
+        if (!isDataBitExact) {
+            this.buildDataEpoch++;
+            this.lastBuildDataSnapshot = ds.data.slice(0, requiredFloats);
+        }
+        const stateHash = `${tfMs}:${isHTF}:${len}:${dsRevision}:${this.buildDataEpoch}:${ds.data[0]}:${ds.data[baseLast]}:${ds.data[baseLast + 1]}:${ds.data[baseLast + 2]}:${ds.data[baseLast + 3]}:${ds.data[baseLast + 4]}:${zoneDispNum}:${dispAll}:${zoneFilter}:${noOverlap}:${v5ExtendUntilBroken}:${v5EnableBodyMitigation}:${v5PhlBoundingTf}:${v5PhlLegHistoryMode}:${v5PhlPivotStrength}:${fibSig}`;
 
         if (this.lastStateHash === stateHash && this.lastCalculatedLength === len) {
             return;
@@ -1209,15 +1227,12 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         const v5ShowRetests = this.getParam<boolean>('v5ShowRetestDots', false);
         const v5EnableMit = this.getParam<boolean>('v5EnableBodyMitigation', true);
         const v5ShowMitMarkers = this.getParam<boolean>('v5ShowMitigationMarkers', true);
-        const v5PhlBoundingTf = this.getParam<string>('v5PhlBoundingTf', 'Matched');
-        const v5PhlLegHistoryMode = this.getParam<string>('v5PhlLegHistoryMode', 'Current + Prev Leg');
-        const v5PhlPivotStrength = Math.max(1, Math.floor(this.getParam<number>('v5PhlPivotStrength', 8)));
         const useGpu = Boolean((r as any).isInitialized && typeof (r as any).drawGPUZoneBoxes === 'function');
 
         if (useGpu && this.cachedZones.length > 0) {
             const bR = ((bullClr.color >> 16) & 0xff) / 255, bG = ((bullClr.color >> 8) & 0xff) / 255, bB = (bullClr.color & 0xff) / 255;
             const rR = ((bearClr.color >> 16) & 0xff) / 255, rG = ((bearClr.color >> 8) & 0xff) / 255, rB = (bearClr.color & 0xff) / 255;
-            const gpuKey = `${this.lastStateHash}:${bullClr.color}:${bearClr.color}:${defaultZoneAlpha}:${v5Extend}:${v5EnableMit}:${v5PhlBoundingTf}:${v5PhlLegHistoryMode}:${v5PhlPivotStrength}`;
+            const gpuKey = `${this.lastStateHash}:${bullClr.color}:${bearClr.color}:${defaultZoneAlpha}:${v5Extend}:${v5ShowBreaks}:${v5ShowRetests}:${v5EnableMit}:${v5ShowMitMarkers}:${this.getParam('v5PhlBoundingTf', 'Matched')}:${this.getParam('v5PhlLegHistoryMode', 'Current + Prev Leg')}:${this.getParam('v5PhlPivotStrength', 8)}`;
             if (this.gpuZoneKey !== gpuKey) {
                 if (this.gpuZoneData.length < this.cachedZones.length * 12) {
                     this.gpuZoneData = new Float32Array(Math.max(256, this.cachedZones.length * 2) * 12);
