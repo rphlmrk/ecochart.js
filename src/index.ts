@@ -136,6 +136,7 @@ import { runPhaseEV5ExportAcceptanceTests } from './test/phaseE-v5-export-accept
 import { runPhaseEV51StageAContractAcceptanceTests } from './test/phaseE-v51-stageA-contract-acceptance';
 import { runPhaseAV51MitigationAcceptanceTests } from './test/phaseA-v51-mitigation-acceptance';
 import { runPhaseEV51ExportAcceptanceTests } from './test/phaseE-v51-export-acceptance';
+import { runPhaseFV51IntegrationAcceptanceTests } from './test/phaseF-v51-integration-acceptance';
 export {
     runPhase1V6AcceptanceTests,
     runPhase2V4MTFAcceptanceTests,
@@ -149,8 +150,41 @@ export {
     runPhaseEV5ExportAcceptanceTests,
     runPhaseEV51StageAContractAcceptanceTests,
     runPhaseAV51MitigationAcceptanceTests,
-    runPhaseEV51ExportAcceptanceTests
+    runPhaseEV51ExportAcceptanceTests,
+    runPhaseFV51IntegrationAcceptanceTests
 };
+
+export async function runAllChronosV5VerificationSuites(): Promise<boolean> {
+    const suites: Array<{ name: string; fn: () => boolean | Promise<boolean> }> = [
+        { name: 'Phase 1 (V6 Features)', fn: runPhase1V6AcceptanceTests },
+        { name: 'Phase 2 (V4 MTF)', fn: runPhase2V4MTFAcceptanceTests },
+        { name: 'Phase 3 (V4 Teachers)', fn: runPhase3V4TeachersAcceptanceTests },
+        { name: 'Phase 4 (V4 Export)', fn: runPhase4V4ExportAcceptanceTests },
+        { name: 'Phase A (V5 DTFX)', fn: runPhaseAV5DtfxAcceptanceTests },
+        { name: 'Phase B (V5 PHL)', fn: runPhaseBV5PhlAcceptanceTests },
+        { name: 'Phase C (V5 Chart)', fn: runPhaseCV5ChartAcceptanceTests },
+        { name: 'Phase D (V5 Pipeline & Censoring)', fn: runPhaseDV5Step3AAcceptanceTests },
+        { name: 'Phase E Part 1 (V5 Audit)', fn: runPhaseEV5Part1AuditAcceptanceTests },
+        { name: 'Phase E (V5 Export)', fn: runPhaseEV5ExportAcceptanceTests },
+        { name: 'Phase E V5.1 Stage A (Contracts)', fn: runPhaseEV51StageAContractAcceptanceTests },
+        { name: 'Phase A V5.1 (Body Mitigation)', fn: runPhaseAV51MitigationAcceptanceTests },
+        { name: 'Phase E V5.1 (Export & Audit)', fn: runPhaseEV51ExportAcceptanceTests },
+        { name: 'Stage D V5.1 (Teacher↔Chart↔Export Parity & Split)', fn: runPhaseFV51IntegrationAcceptanceTests }
+    ];
+
+    let allPassed = true;
+    for (const suite of suites) {
+        const ok = await Promise.resolve(suite.fn());
+        if (!ok) {
+            allPassed = false;
+            console.error(`❌ Verification suite failed: ${suite.name}`);
+        }
+    }
+    console.log(allPassed
+        ? '\n🏆 ALL 14 CHRONOS V5 / V5.1 VERIFICATION SUITES PASSED!\n'
+        : '\n⚠️ ONE OR MORE CHRONOS V5 / V5.1 VERIFICATION SUITES FAILED!\n');
+    return allPassed;
+}
 
 const auditBoundButtons = new WeakSet<HTMLElement>();
 
@@ -6252,5 +6286,7 @@ export class WorkspaceManager {
         (window as any).runPhaseEV51StageAContractAcceptanceTests = runPhaseEV51StageAContractAcceptanceTests;
         (window as any).runPhaseAV51MitigationAcceptanceTests = runPhaseAV51MitigationAcceptanceTests;
         (window as any).runPhaseEV51ExportAcceptanceTests = runPhaseEV51ExportAcceptanceTests;
+        (window as any).runPhaseFV51IntegrationAcceptanceTests = runPhaseFV51IntegrationAcceptanceTests;
+        (window as any).runAllChronosV5VerificationSuites = runAllChronosV5VerificationSuites;
     }
 }

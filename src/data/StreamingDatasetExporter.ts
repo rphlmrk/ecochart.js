@@ -2403,4 +2403,92 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
     }
 }
 
+// =========================================================================
+// Stage D: Production Discovery/Confirm vs Untouched Holdout Split Helper
+// =========================================================================
 
+export function sliceCandleBufferByTimestampRange(
+    rawCandleBuffer: Float64Array,
+    startTimestampInclusive: number,
+    endTimestampInclusive: number
+): Float64Array {
+    if (!(rawCandleBuffer instanceof Float64Array) || rawCandleBuffer.length === 0 || rawCandleBuffer.length % 6 !== 0) {
+        throw new Error('V5.1 Split Error: malformed or empty candle buffer.');
+    }
+    if (!Number.isSafeInteger(startTimestampInclusive) || !Number.isSafeInteger(endTimestampInclusive) ||
+        startTimestampInclusive > endTimestampInclusive) {
+        throw new Error('V5.1 Split Error: invalid timestamp range.');
+    }
+    const total = rawCandleBuffer.length / 6;
+    let firstIdx = -1;
+    let lastIdx = -1;
+    for (let i = 0; i < total; i++) {
+        const ts = rawCandleBuffer[i * 6];
+        if (ts >= startTimestampInclusive && ts <= endTimestampInclusive) {
+            if (firstIdx === -1) firstIdx = i;
+            lastIdx = i;
+        }
+    }
+    if (firstIdx === -1 || lastIdx < firstIdx) {
+        throw new Error('V5.1 Split Error: no candles found within requested timestamp range.');
+    }
+    return rawCandleBuffer.slice(firstIdx * 6, (lastIdx + 1) * 6);
+}
+
+export async function exportV51SplitToSinks(params: {
+    readonly rawCandleBuffer: Float64Array;
+    readonly symbol: string;
+    readonly interval: string;
+    readonly intervalMs: number;
+    readonly splitTimestampInclusive: number;
+    readonly discoverySink: StreamingSink;
+    readonly holdoutSink: StreamingSink;
+    readonly include3m5mMtf?: boolean;
+    readonly requireContiguous?: boolean;
+    readonly requireFullAudit?: boolean;
+    readonly buildTimestamp?: number;
+}): Promise<{
+    readonly discovery: V51StreamingExportResult;
+    readonly holdout: V51StreamingExportResult;
+}> {
+    if (!(params.rawCandleBuffer instanceof Float64Array) || params.rawCandleBuffer.length === 0 || params.rawCandleBuffer.length % 6 !== 0) {
+        throw new Error('V5.1 Split Error: malformed or empty candle buffer.');
+    }
+    const total = params.rawCandleBuffer.length / 6;
+    if (total === 0) throw new Error('V5.1 Split Error: empty candle buffer.');
+    const minTs = params.rawCandleBuffer[0];
+    const maxTs = params.rawCandleBuffer[(total - 1) * 6];
+    if (!Number.isSafeInteger(params.splitTimestampInclusive) ||
+        params.splitTimestampInclusive <= minTs || params.splitTimestampInclusive >= maxTs) {
+        throw new Error('V5.1 Split Error: splitTimestampInclusive must fall strictly inside the dataset range.');
+    }
+
+    const discBuf = sliceCandleBufferByTimestampRange(params.rawCandleBuffer, minTs, params.splitTimestampInclusive);
+    const holdBuf = sliceCandleBufferByTimestampRange(params.rawCandleBuffer, params.splitTimestampInclusive + 1, maxTs);
+
+    const discovery = await exportV51ToFolderOrOpfs({
+        rawCandleBuffer: discBuf,
+        symbol: params.symbol,
+        interval: params.interval,
+        intervalMs: params.intervalMs,
+        sink: params.discoverySink,
+        include3m5mMtf: params.include3m5mMtf,
+        requireContiguous: params.requireContiguous,
+        requireFullAudit: params.requireFullAudit,
+        buildTimestamp: params.buildTimestamp
+    });
+
+    const holdout = await exportV51ToFolderOrOpfs({
+        rawCandleBuffer: holdBuf,
+        symbol: params.symbol,
+        interval: params.interval,
+        intervalMs: params.intervalMs,
+        sink: params.holdoutSink,
+        include3m5mMtf: params.include3m5mMtf,
+        requireContiguous: params.requireContiguous,
+        requireFullAudit: params.requireFullAudit,
+        buildTimestamp: params.buildTimestamp
+    });
+
+    return { discovery, holdout };
+}
