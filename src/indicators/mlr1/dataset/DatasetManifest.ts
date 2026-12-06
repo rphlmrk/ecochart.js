@@ -119,6 +119,8 @@ export interface DatasetManifest {
     readonly v5PipelineSettings?: {
         readonly requireContiguous: boolean;
         readonly include3m5mMtf: boolean;
+        readonly warmupCandleCount?: number;
+        readonly warmupMode?: 'NONE' | 'FEATURE_MTF_ONLY';
     };
     readonly v51MitigationConfig?: {
         readonly mitigationThreshold: 0.5;

@@ -1310,10 +1310,12 @@ export interface StreamingSink {
     closeFile(fileName: string): Promise<void>;
     readFile?(fileName: string): Promise<string>;
     deleteFile?(fileName: string): Promise<void>;
+    getLocationKey?(): string;
 }
 
 export interface V5StreamingExportRequest {
     readonly rawCandleBuffer: Float64Array;
+    readonly warmupCandleBuffer?: Float64Array;
     readonly symbol: string;
     readonly interval: string;
     readonly intervalMs: number;
@@ -1891,6 +1893,24 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
 
     const include3m5mMtf = request.include3m5mMtf ?? true;
     const requireContiguous = request.requireContiguous ?? true;
+    if (request.warmupCandleBuffer !== undefined) {
+        if (!(request.warmupCandleBuffer instanceof Float64Array) || request.warmupCandleBuffer.length % 6 !== 0) {
+            throw new Error('V5.1 Streaming Export Error: malformed warmupCandleBuffer.');
+        }
+        if (request.warmupCandleBuffer.length > 0) {
+            validateChronologicalCandleBuffer(request.warmupCandleBuffer, intervalMs, requireContiguous);
+            const lastWarmupTs = request.warmupCandleBuffer[request.warmupCandleBuffer.length - 6];
+            if (lastWarmupTs >= rawCandleBuffer[0]) {
+                throw new Error('V5.1 Streaming Export Error: warmupCandleBuffer overlaps or follows rawCandleBuffer.');
+            }
+            if ((rawCandleBuffer[0] - lastWarmupTs) % intervalMs !== 0) {
+                throw new Error('V5.1 Streaming Export Error: off-grid gap between warmupCandleBuffer and rawCandleBuffer.');
+            }
+            if (requireContiguous && lastWarmupTs !== rawCandleBuffer[0] - intervalMs) {
+                throw new Error('V5.1 Streaming Export Error: non-contiguous gap between warmupCandleBuffer and rawCandleBuffer.');
+            }
+        }
+    }
     const chunkLimit = Math.max(256, Math.floor(request.chunkSizeBytes ?? 512 * 1024));
     const yieldEvery = Math.max(100, request.yieldIntervalCandles ?? 2000);
 
@@ -2011,6 +2031,28 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
         let startTimestamp = 0;
         let endTimestamp = 0;
 
+        if (request.warmupCandleBuffer !== undefined) {
+            if (!(request.warmupCandleBuffer instanceof Float64Array) || request.warmupCandleBuffer.length % 6 !== 0) {
+                throw new Error('V5.1 Streaming Export Error: malformed warmupCandleBuffer.');
+            }
+            const warmupTotal = request.warmupCandleBuffer.length / 6;
+            for (let w = 0; w < warmupTotal; w++) {
+                if (request.signal?.aborted) {
+                    throw new Error('V5.1 Export cancelled by user.');
+                }
+                const wOff = w * 6;
+                runner.warmupCandle({
+                    time: request.warmupCandleBuffer[wOff],
+                    open: request.warmupCandleBuffer[wOff + 1],
+                    high: request.warmupCandleBuffer[wOff + 2],
+                    low: request.warmupCandleBuffer[wOff + 3],
+                    close: request.warmupCandleBuffer[wOff + 4],
+                    volume: request.warmupCandleBuffer[wOff + 5],
+                    isSynthetic: false
+                });
+            }
+        }
+
         for (let i = 0; i < totalCandles; i++) {
             if (request.signal?.aborted) {
                 throw new Error('V5.1 Export cancelled by user.');
@@ -2088,6 +2130,7 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
             throw new Error('V5.1 Streaming Export Error: missing dtfxV51Summary from V5PipelineRunner.finalize().');
         }
 
+        const warmupCount = runner.getWarmupCandleCount();
         const manifest = buildV51StreamingDatasetManifest({
             symbol,
             timeframe: interval,
@@ -2107,7 +2150,9 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
             dtfxReducerSummary,
             fileChecksums,
             sourceTimestampBounds: config.sourceTimestampBounds,
-            buildTimestamp: request.buildTimestamp
+            buildTimestamp: request.buildTimestamp,
+            warmupCandleCount: warmupCount,
+            warmupMode: warmupCount > 0 ? 'FEATURE_MTF_ONLY' : 'NONE'
         });
         validateV51ManifestCompatibility(manifest, dtfxZoneSummaryCount);
         const manifestJson = JSON.stringify(manifest, null, 2);
@@ -2120,6 +2165,22 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
         let auditStatus: V5StreamingAuditStatus = 'CHECKSUM_AND_MANIFEST_VALIDATED_ONLY';
         let auditRemarks: readonly string[] = Object.freeze([]);
         if (request.requireFullAudit === true) {
+            const warmupCandles: ML1Candle[] = [];
+            if (request.warmupCandleBuffer && request.warmupCandleBuffer.length > 0) {
+                const warmupTotal = request.warmupCandleBuffer.length / 6;
+                for (let w = 0; w < warmupTotal; w++) {
+                    const wOff = w * 6;
+                    warmupCandles.push({
+                        time: request.warmupCandleBuffer[wOff],
+                        open: request.warmupCandleBuffer[wOff + 1],
+                        high: request.warmupCandleBuffer[wOff + 2],
+                        low: request.warmupCandleBuffer[wOff + 3],
+                        close: request.warmupCandleBuffer[wOff + 4],
+                        volume: request.warmupCandleBuffer[wOff + 5],
+                        isSynthetic: false
+                    });
+                }
+            }
             const rawCandles: ML1Candle[] = [];
             for (let i = 0; i < totalCandles; i++) {
                 const off = i * 6;
@@ -2141,6 +2202,7 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
                 representationCsv: await sink.readFile!(fileNames.representationFileName),
                 strategyEventsCsv: await sink.readFile!(fileNames.strategyEventsFileName),
                 rawCandles,
+                warmupCandles: warmupCandles.length > 0 ? warmupCandles : undefined,
                 pipelineConfig: config
             });
             if (!res.passed) {
@@ -2404,17 +2466,66 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
 }
 
 // =========================================================================
-// Stage D: Production Discovery/Confirm vs Untouched Holdout Split Helper
+// Stage D: Zero-Copy Discovery/Confirm vs Causally-Warmed Holdout Split
 // =========================================================================
 
-export function sliceCandleBufferByTimestampRange(
+export type V51HoldoutWarmupMode = 'CAUSALLY_WARMED' | 'COLD_START';
+
+export interface V51SplitExportResult {
+    readonly discovery: V51StreamingExportResult;
+    readonly holdout: V51StreamingExportResult;
+    readonly holdoutWarmupMode: V51HoldoutWarmupMode;
+    readonly warmupContract: 'FEATURE_MTF_ONLY' | 'NONE';
+    readonly warmupCandleCount: number;
+}
+
+function validateChronologicalCandleBuffer(
     rawCandleBuffer: Float64Array,
-    startTimestampInclusive: number,
-    endTimestampInclusive: number
-): Float64Array {
+    intervalMs: number,
+    requireContiguous: boolean
+): void {
     if (!(rawCandleBuffer instanceof Float64Array) || rawCandleBuffer.length === 0 || rawCandleBuffer.length % 6 !== 0) {
         throw new Error('V5.1 Split Error: malformed or empty candle buffer.');
     }
+    if (!Number.isSafeInteger(intervalMs) || intervalMs <= 0) {
+        throw new Error(`V5.1 Split Error: invalid intervalMs ${intervalMs}.`);
+    }
+    const total = rawCandleBuffer.length / 6;
+    const firstTs = rawCandleBuffer[0];
+    let prevTs = -1;
+    for (let i = 0; i < total; i++) {
+        const off = i * 6;
+        const t = rawCandleBuffer[off];
+        const o = rawCandleBuffer[off + 1], h = rawCandleBuffer[off + 2];
+        const l = rawCandleBuffer[off + 3], c = rawCandleBuffer[off + 4], v = rawCandleBuffer[off + 5];
+        if (!Number.isSafeInteger(t) || t < 1e12 ||
+            !Number.isFinite(o) || o <= 0 || !Number.isFinite(h) || h <= 0 ||
+            !Number.isFinite(l) || l <= 0 || !Number.isFinite(c) || c <= 0 ||
+            !Number.isFinite(v) || v < 0 ||
+            h < l || h < Math.max(o, c) || l > Math.min(o, c)) {
+            throw new Error(`V5.1 Split Error: invalid candle OHLCV or timestamp at index ${i}.`);
+        }
+        if ((t - firstTs) % intervalMs !== 0) {
+            throw new Error(`V5.1 Split Error: off-grid timestamp at index ${i}.`);
+        }
+        if (prevTs !== -1) {
+            if (t <= prevTs) throw new Error(`V5.1 Split Error: non-chronological timestamp at index ${i}.`);
+            if (requireContiguous && t !== prevTs + intervalMs) {
+                throw new Error(`V5.1 Split Error: non-contiguous gap at index ${i}.`);
+            }
+        }
+        prevTs = t;
+    }
+}
+
+export function viewCandleBufferByTimestampRange(
+    rawCandleBuffer: Float64Array,
+    startTimestampInclusive: number,
+    endTimestampInclusive: number,
+    intervalMs: number,
+    requireContiguous = false
+): Float64Array {
+    validateChronologicalCandleBuffer(rawCandleBuffer, intervalMs, requireContiguous);
     if (!Number.isSafeInteger(startTimestampInclusive) || !Number.isSafeInteger(endTimestampInclusive) ||
         startTimestampInclusive > endTimestampInclusive) {
         throw new Error('V5.1 Split Error: invalid timestamp range.');
@@ -2432,7 +2543,8 @@ export function sliceCandleBufferByTimestampRange(
     if (firstIdx === -1 || lastIdx < firstIdx) {
         throw new Error('V5.1 Split Error: no candles found within requested timestamp range.');
     }
-    return rawCandleBuffer.slice(firstIdx * 6, (lastIdx + 1) * 6);
+    // Zero-copy TypedArray view (O(1) memory)
+    return rawCandleBuffer.subarray(firstIdx * 6, (lastIdx + 1) * 6);
 }
 
 export async function exportV51SplitToSinks(params: {
@@ -2443,52 +2555,107 @@ export async function exportV51SplitToSinks(params: {
     readonly splitTimestampInclusive: number;
     readonly discoverySink: StreamingSink;
     readonly holdoutSink: StreamingSink;
+    readonly holdoutWarmupMode?: V51HoldoutWarmupMode;
+    readonly maxWarmupCandles?: number;
     readonly include3m5mMtf?: boolean;
     readonly requireContiguous?: boolean;
     readonly requireFullAudit?: boolean;
     readonly buildTimestamp?: number;
-}): Promise<{
-    readonly discovery: V51StreamingExportResult;
-    readonly holdout: V51StreamingExportResult;
-}> {
-    if (!(params.rawCandleBuffer instanceof Float64Array) || params.rawCandleBuffer.length === 0 || params.rawCandleBuffer.length % 6 !== 0) {
-        throw new Error('V5.1 Split Error: malformed or empty candle buffer.');
+}): Promise<V51SplitExportResult> {
+    if (params.discoverySink === params.holdoutSink) {
+        throw new Error('V5.1 Split Error: discoverySink and holdoutSink must be distinct sink instances.');
     }
+    if (typeof params.discoverySink.getLocationKey === 'function' &&
+        typeof params.holdoutSink.getLocationKey === 'function' &&
+        params.discoverySink.getLocationKey() === params.holdoutSink.getLocationKey()) {
+        throw new Error('V5.1 Split Error: discoverySink and holdoutSink cannot target the same underlying location.');
+    }
+    if (typeof params.discoverySink.deleteFile !== 'function' ||
+        typeof params.holdoutSink.deleteFile !== 'function') {
+        throw new Error('V5.1 Split Error: transactional split export requires deleteFile() on both discoverySink and holdoutSink.');
+    }
+    if (params.maxWarmupCandles !== undefined &&
+        (!Number.isSafeInteger(params.maxWarmupCandles) || params.maxWarmupCandles < 0)) {
+        throw new Error(`V5.1 Split Error: maxWarmupCandles must be a non-negative safe integer, got ${String(params.maxWarmupCandles)}.`);
+    }
+
+    const requireContig = params.requireContiguous ?? true;
+    validateChronologicalCandleBuffer(params.rawCandleBuffer, params.intervalMs, requireContig);
+
     const total = params.rawCandleBuffer.length / 6;
-    if (total === 0) throw new Error('V5.1 Split Error: empty candle buffer.');
     const minTs = params.rawCandleBuffer[0];
     const maxTs = params.rawCandleBuffer[(total - 1) * 6];
     if (!Number.isSafeInteger(params.splitTimestampInclusive) ||
         params.splitTimestampInclusive <= minTs || params.splitTimestampInclusive >= maxTs) {
-        throw new Error('V5.1 Split Error: splitTimestampInclusive must fall strictly inside the dataset range.');
+        throw new Error('V5.1 Split Error: splitTimestampInclusive must strictly partition Discovery and Holdout.');
     }
 
-    const discBuf = sliceCandleBufferByTimestampRange(params.rawCandleBuffer, minTs, params.splitTimestampInclusive);
-    const holdBuf = sliceCandleBufferByTimestampRange(params.rawCandleBuffer, params.splitTimestampInclusive + 1, maxTs);
+    const discBuf = viewCandleBufferByTimestampRange(params.rawCandleBuffer, minTs, params.splitTimestampInclusive, params.intervalMs, requireContig);
+    const holdBuf = viewCandleBufferByTimestampRange(params.rawCandleBuffer, params.splitTimestampInclusive + 1, maxTs, params.intervalMs, requireContig);
 
-    const discovery = await exportV51ToFolderOrOpfs({
-        rawCandleBuffer: discBuf,
-        symbol: params.symbol,
-        interval: params.interval,
-        intervalMs: params.intervalMs,
-        sink: params.discoverySink,
-        include3m5mMtf: params.include3m5mMtf,
-        requireContiguous: params.requireContiguous,
-        requireFullAudit: params.requireFullAudit,
-        buildTimestamp: params.buildTimestamp
-    });
+    const warmupMode: V51HoldoutWarmupMode = params.holdoutWarmupMode ?? 'CAUSALLY_WARMED';
+    const maxWarmup = params.maxWarmupCandles ?? 1050;
+    const discCount = discBuf.length / 6;
+    const warmupCandles = warmupMode === 'CAUSALLY_WARMED' ? Math.min(discCount, maxWarmup) : 0;
+    const warmupView = warmupCandles > 0
+        ? discBuf.subarray((discCount - warmupCandles) * 6, discCount * 6)
+        : undefined;
 
-    const holdout = await exportV51ToFolderOrOpfs({
-        rawCandleBuffer: holdBuf,
-        symbol: params.symbol,
-        interval: params.interval,
-        intervalMs: params.intervalMs,
-        sink: params.holdoutSink,
-        include3m5mMtf: params.include3m5mMtf,
-        requireContiguous: params.requireContiguous,
-        requireFullAudit: params.requireFullAudit,
-        buildTimestamp: params.buildTimestamp
-    });
+    const cleanupSink = async (sink: StreamingSink, names: ReturnType<typeof getV51FileNames>) => {
+        for (const f of [
+            names.manifestFileName, names.continuousFileName, names.lifecycleFileName,
+            names.dtfxZoneSummaryFileName, names.representationFileName, names.strategyEventsFileName
+        ]) {
+            try { await sink.deleteFile!(f); } catch {}
+        }
+    };
 
-    return { discovery, holdout };
+    const fileNames = getV51FileNames(params.symbol, params.interval);
+    let discovery: V51StreamingExportResult | null = null;
+    try {
+        discovery = await exportV51ToFolderOrOpfs({
+            rawCandleBuffer: discBuf,
+            symbol: params.symbol,
+            interval: params.interval,
+            intervalMs: params.intervalMs,
+            sink: params.discoverySink,
+            include3m5mMtf: params.include3m5mMtf,
+            requireContiguous: requireContig,
+            requireFullAudit: params.requireFullAudit,
+            buildTimestamp: params.buildTimestamp
+        });
+
+        const holdout = await exportV51ToFolderOrOpfs({
+            rawCandleBuffer: holdBuf,
+            warmupCandleBuffer: warmupView,
+            symbol: params.symbol,
+            interval: params.interval,
+            intervalMs: params.intervalMs,
+            sink: params.holdoutSink,
+            include3m5mMtf: params.include3m5mMtf,
+            requireContiguous: requireContig,
+            requireFullAudit: params.requireFullAudit,
+            buildTimestamp: params.buildTimestamp
+        });
+
+        if (discovery.manifest.endTimestamp >= holdout.manifest.startTimestamp) {
+            throw new Error('V5.1 Split Error: Discovery and Holdout date ranges overlap.');
+        }
+
+        return Object.freeze({
+            discovery,
+            holdout,
+            holdoutWarmupMode: warmupMode,
+            warmupContract: warmupCandles > 0 ? 'FEATURE_MTF_ONLY' : 'NONE',
+            warmupCandleCount: warmupCandles
+        });
+    } catch (err) {
+        await cleanupSink(params.holdoutSink, fileNames);
+        if (discovery !== null) {
+            await cleanupSink(params.discoverySink, discovery.fileNames);
+        } else {
+            await cleanupSink(params.discoverySink, fileNames);
+        }
+        throw err;
+    }
 }

@@ -1301,6 +1301,7 @@ const V51_TF_BIT: Readonly<Record<V5ZoneTimeframe, number>> = { '1m': 1, '3m': 2
 
 export interface V51AuditInput extends V5AuditInput {
     readonly dtfxZoneSummaryCsv: string;
+    readonly warmupCandles?: readonly ML1Candle[];
 }
 
 function parseV51LifecycleRecordRow(cells: readonly string[]): V51ZoneLifecycleRecord {
@@ -1483,7 +1484,20 @@ export class V51ArtifactAuditor {
                 return fail('other', 'V5.1 Audit Error: manifest missing required V5 pipeline settings or accounting.');
             }
 
-            const { requireContiguous, include3m5mMtf } = manifest.v5PipelineSettings;
+            const { requireContiguous, include3m5mMtf, warmupCandleCount, warmupMode } = manifest.v5PipelineSettings;
+            if (warmupCandleCount !== undefined && (!Number.isSafeInteger(warmupCandleCount) || warmupCandleCount < 0)) {
+                return fail('other', `V5.1 Audit Error: invalid manifest.v5PipelineSettings.warmupCandleCount (${String(warmupCandleCount)}).`);
+            }
+            if (warmupMode !== undefined) {
+                const expectedMode = (warmupCandleCount ?? 0) > 0 ? 'FEATURE_MTF_ONLY' : 'NONE';
+                if (warmupCandleCount === undefined || warmupMode !== expectedMode) {
+                    return fail('other', `V5.1 Audit Error: invalid manifest.v5PipelineSettings.warmupMode (${String(warmupMode)}).`);
+                }
+            }
+            const warmupCandles = params.warmupCandles ?? [];
+            if (!Array.isArray(warmupCandles as unknown) || (warmupCandleCount ?? 0) !== warmupCandles.length) {
+                return fail('chrono', `V5.1 Audit Error: manifest warmupCandleCount (${warmupCandleCount ?? 0}) !== warmupCandles length (${Array.isArray(warmupCandles) ? warmupCandles.length : 'invalid'}).`);
+            }
             const manifestHasMtf = manifest.featureVersion.includes(V5_3M5M_MTF_VERSION);
             if (manifestHasMtf !== include3m5mMtf) {
                 return fail('sep', `V5.1 Audit Error: manifest featureVersion '${manifest.featureVersion}' disagrees with include3m5mMtf (${include3m5mMtf}).`);
@@ -1667,6 +1681,44 @@ export class V51ArtifactAuditor {
                 readonly cand: V5PhlRetestCandidateRecord;
                 readonly atr: number | null;
             }>();
+            const warmupCount = warmupCandles.length;
+            if (warmupCount > 0) {
+                for (let w = 0; w < warmupCount; w++) {
+                    const wc = warmupCandles[w];
+                    if (!validateCandleOhlcv(wc) || wc.time < 1e12 || (wc.time - rawCandles[0].time) % 60_000 !== 0) {
+                        return fail('chrono', `V5.1 Audit Error: invalid or off-grid warmup candle at index ${w}.`);
+                    }
+                    if (w > 0) {
+                        const wDelta = wc.time - warmupCandles[w - 1].time;
+                        if (wDelta <= 0) return fail('chrono', `V5.1 Audit Error: non-increasing warmup candle timestamp at index ${w}.`);
+                        if (!allowGaps && wDelta !== 60_000) {
+                            return fail('chrono', `V5.1 Audit Error: unexpected gap (${wDelta}ms) in warmup candle ${w} with allowGaps=false.`);
+                        }
+                    }
+                    const wcFrozen: ML1Candle = Object.freeze({
+                        time: wc.time,
+                        open: wc.open,
+                        high: wc.high,
+                        low: wc.low,
+                        close: wc.close,
+                        volume: wc.volume,
+                        isSynthetic: false as const
+                    });
+                    replayFeatureState = stepML1FeaturesV6(wcFrozen, w, replayFeatureState, replayFeatureConfig).nextState;
+                    if (include3m5mMtf && replayMtfState !== null && replayMtfConfig !== null) {
+                        replayMtfState = stepV4MTFCombined(wcFrozen, true, replayMtfState, replayMtfConfig, w).nextState;
+                    }
+                    fullReplayRunner.warmupCandle(wcFrozen);
+                }
+                const lastWarmupTime = warmupCandles[warmupCount - 1].time;
+                if (rawCandles[0].time <= lastWarmupTime) {
+                    return fail('chrono', `V5.1 Audit Error: rawCandles[0] (${rawCandles[0].time}) must strictly follow last warmup candle (${lastWarmupTime}).`);
+                }
+                if (!allowGaps && rawCandles[0].time !== lastWarmupTime + 60_000) {
+                    return fail('chrono', `V5.1 Audit Error: non-contiguous gap between warmup and rawCandles[0] with allowGaps=false.`);
+                }
+            }
+
             const expectedOutcomeRowsById = new Map<string, V51CandidateOutcomeRow>();
             const fixedOffset = 11;
             const featCount = canonicalFeatures.length;
@@ -1717,7 +1769,7 @@ export class V51ArtifactAuditor {
                     volume: candle.volume,
                     isSynthetic: false as const
                 });
-                const featStep = stepML1FeaturesV6(replayCandle, rowIdx, replayFeatureState, replayFeatureConfig);
+                const featStep = stepML1FeaturesV6(replayCandle, warmupCount + rowIdx, replayFeatureState, replayFeatureConfig);
                 replayFeatureState = featStep.nextState;
                 const expectedDq = extractDataQuality(featStep.observation);
                 for (const dk of DATA_QUALITY_KEYS) {
@@ -1793,7 +1845,7 @@ export class V51ArtifactAuditor {
                 }
 
                 if (include3m5mMtf && replayMtfState !== null && replayMtfConfig !== null) {
-                    const combined = stepV4MTFCombined(replayCandle, true, replayMtfState, replayMtfConfig, rowIdx);
+                    const combined = stepV4MTFCombined(replayCandle, true, replayMtfState, replayMtfConfig, warmupCount + rowIdx);
                     replayMtfState = combined.nextState;
                     const expectedAligned = alignV4MTFContext(obsTs, manifest.symbol, replayMtfState, replayMtfConfig);
                     independentCtx3mByBar[rowIdx] = expectedAligned.context3m;

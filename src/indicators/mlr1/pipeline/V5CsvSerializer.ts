@@ -1247,14 +1247,31 @@ export function validateV5DatasetManifest(
         throw new Error('V5 Manifest Error: V5 manifest must not contain legacy experimentalTeachers.');
     }
 
+    const hasWarmupKeys =
+        manifest.v5PipelineSettings &&
+        typeof manifest.v5PipelineSettings === 'object' &&
+        (Object.prototype.hasOwnProperty.call(manifest.v5PipelineSettings, 'warmupCandleCount') ||
+            Object.prototype.hasOwnProperty.call(manifest.v5PipelineSettings, 'warmupMode'));
+    const v5SettingsKeys = hasWarmupKeys
+        ? ['requireContiguous', 'include3m5mMtf', 'warmupCandleCount', 'warmupMode']
+        : ['requireContiguous', 'include3m5mMtf'];
     const pipelineSettingsRaw = assertStrictPlainObjectDescriptorValues(
         manifest.v5PipelineSettings,
         'v5PipelineSettings',
-        ['requireContiguous', 'include3m5mMtf']
+        v5SettingsKeys
     );
     if (typeof pipelineSettingsRaw['requireContiguous'] !== 'boolean' ||
         typeof pipelineSettingsRaw['include3m5mMtf'] !== 'boolean') {
         throw new Error('V5 Manifest Validation Error: v5PipelineSettings fields must be booleans.');
+    }
+    if (hasWarmupKeys) {
+        const wCount = assertNonNegativeSafeInt(pipelineSettingsRaw['warmupCandleCount'], 'v5PipelineSettings.warmupCandleCount');
+        const expectedMode = wCount > 0 ? 'FEATURE_MTF_ONLY' : 'NONE';
+        if (pipelineSettingsRaw['warmupMode'] !== expectedMode) {
+            throw new Error(
+                `V5 Manifest Validation Error: v5PipelineSettings.warmupMode (${String(pipelineSettingsRaw['warmupMode'])}) must equal '${expectedMode}'.`
+            );
+        }
     }
 
     const tfRosterRaw = assertStrictPlainObjectDescriptorValues(
@@ -1650,12 +1667,26 @@ export function buildV51StreamingDatasetManifest(params: {
     readonly sourceTimestampBounds?: RawSourceTimestampBounds;
     readonly mtfStats?: Partial<MissingDataStatistics>;
     readonly buildTimestamp?: number;
+    readonly warmupCandleCount?: number;
+    readonly warmupMode?: 'NONE' | 'FEATURE_MTF_ONLY';
 }): DatasetManifest {
     if (typeof params.symbol !== 'string' || params.symbol.trim().length === 0 ||
         typeof params.timeframe !== 'string' || params.timeframe.trim().length === 0 ||
         !Number.isSafeInteger(params.intervalMs) || params.intervalMs <= 0 ||
         typeof params.include3m5mMtf !== 'boolean' || typeof params.requireContiguous !== 'boolean') {
         throw new Error('V5.1 Manifest Error: invalid symbol/timeframe/intervalMs/settings.');
+    }
+    let resolvedWarmupMode: 'NONE' | 'FEATURE_MTF_ONLY' | undefined;
+    if (params.warmupCandleCount !== undefined) {
+        assertNonNegativeSafeInt(params.warmupCandleCount, 'warmupCandleCount');
+        resolvedWarmupMode = params.warmupCandleCount > 0 ? 'FEATURE_MTF_ONLY' : 'NONE';
+        if (params.warmupMode !== undefined && params.warmupMode !== resolvedWarmupMode) {
+            throw new Error(
+                `V5.1 Manifest Error: warmupMode (${params.warmupMode}) disagrees with warmupCandleCount (${params.warmupCandleCount}).`
+            );
+        }
+    } else if (params.warmupMode !== undefined) {
+        throw new Error('V5.1 Manifest Error: warmupMode requires warmupCandleCount.');
     }
     assertNonNegativeSafeInt(params.continuousRowCount, 'continuousRowCount');
     assertNonNegativeSafeInt(params.lifecycleCount, 'lifecycleCount');
@@ -1869,7 +1900,14 @@ export function buildV51StreamingDatasetManifest(params: {
         teacherTimeframes: { phl: ['1m', '3m', '5m'], dtfxStrictCbc: ['1m', '3m', '5m'] },
         fileChecksums: { ...params.fileChecksums },
         zoneLifecycleAccounting: { ...la, dtfxLegEndedByTimeframe: { ...la.dtfxLegEndedByTimeframe } },
-        v5PipelineSettings: { requireContiguous: params.requireContiguous, include3m5mMtf: params.include3m5mMtf },
+        v5PipelineSettings: params.warmupCandleCount !== undefined
+            ? {
+                requireContiguous: params.requireContiguous,
+                include3m5mMtf: params.include3m5mMtf,
+                warmupCandleCount: params.warmupCandleCount,
+                warmupMode: resolvedWarmupMode!
+            }
+            : { requireContiguous: params.requireContiguous, include3m5mMtf: params.include3m5mMtf },
         v51MitigationConfig: {
             mitigationThreshold: V5_1_MITIGATION_THRESHOLD,
             triggerRule: V5_1_MITIGATION_TRIGGER_RULE,

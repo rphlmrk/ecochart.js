@@ -155,35 +155,40 @@ export {
 };
 
 export async function runAllChronosV5VerificationSuites(): Promise<boolean> {
-    const suites: Array<{ name: string; fn: () => boolean | Promise<boolean> }> = [
-        { name: 'Phase 1 (V6 Features)', fn: runPhase1V6AcceptanceTests },
-        { name: 'Phase 2 (V4 MTF)', fn: runPhase2V4MTFAcceptanceTests },
-        { name: 'Phase 3 (V4 Teachers)', fn: runPhase3V4TeachersAcceptanceTests },
-        { name: 'Phase 4 (V4 Export)', fn: runPhase4V4ExportAcceptanceTests },
-        { name: 'Phase A (V5 DTFX)', fn: runPhaseAV5DtfxAcceptanceTests },
-        { name: 'Phase B (V5 PHL)', fn: runPhaseBV5PhlAcceptanceTests },
-        { name: 'Phase C (V5 Chart)', fn: runPhaseCV5ChartAcceptanceTests },
-        { name: 'Phase D (V5 Pipeline & Censoring)', fn: runPhaseDV5Step3AAcceptanceTests },
-        { name: 'Phase E Part 1 (V5 Audit)', fn: runPhaseEV5Part1AuditAcceptanceTests },
-        { name: 'Phase E (V5 Export)', fn: runPhaseEV5ExportAcceptanceTests },
-        { name: 'Phase E V5.1 Stage A (Contracts)', fn: runPhaseEV51StageAContractAcceptanceTests },
-        { name: 'Phase A V5.1 (Body Mitigation)', fn: runPhaseAV51MitigationAcceptanceTests },
-        { name: 'Phase E V5.1 (Export & Audit)', fn: runPhaseEV51ExportAcceptanceTests },
-        { name: 'Stage D V5.1 (Teacher↔Chart↔Export Parity & Split)', fn: runPhaseFV51IntegrationAcceptanceTests }
-    ];
-
-    let allPassed = true;
-    for (const suite of suites) {
-        const ok = await Promise.resolve(suite.fn());
-        if (!ok) {
-            allPassed = false;
-            console.error(`❌ Verification suite failed: ${suite.name}`);
+    const results: Array<[string, boolean]> = [];
+    const runSuite = async (name: string, fn: () => boolean | Promise<boolean>) => {
+        try {
+            const ok = await fn();
+            results.push([name, ok === true]);
+        } catch (err) {
+            console.error(`❌ Exception in suite '${name}':`, err);
+            results.push([name, false]);
         }
+    };
+
+    await runSuite('V4 Phase 1', runPhase1V6AcceptanceTests);
+    await runSuite('V4 Phase 2', runPhase2V4MTFAcceptanceTests);
+    await runSuite('V4 Phase 3', runPhase3V4TeachersAcceptanceTests);
+    await runSuite('V4 Phase 4', runPhase4V4ExportAcceptanceTests);
+
+    await runSuite('V5 Phase A', runPhaseAV5DtfxAcceptanceTests);
+    await runSuite('V5 Phase B', runPhaseBV5PhlAcceptanceTests);
+    await runSuite('V5 Step 3A', runPhaseDV5Step3AAcceptanceTests);
+    await runSuite('V5 Step 3B Part 1', runPhaseEV5Part1AuditAcceptanceTests);
+    await runSuite('V5 Step 3B Part 2', runPhaseEV5ExportAcceptanceTests);
+
+    await runSuite('V5.1 Stage A', runPhaseEV51StageAContractAcceptanceTests);
+    await runSuite('V5.1 Stage B Part 1', runPhaseAV51MitigationAcceptanceTests);
+    await runSuite('V5.1 Stage B Part 2', runPhaseEV51ExportAcceptanceTests);
+    await runSuite('V5.1 Stage C (Chart)', runPhaseCV5ChartAcceptanceTests);
+    await runSuite('V5.1 Stage D (Integration)', runPhaseFV51IntegrationAcceptanceTests);
+
+    for (const [name, passed] of results) {
+        console.log(`  ${passed ? '✅ PASS' : '❌ FAIL'}: ${name}`);
     }
-    console.log(allPassed
-        ? '\n🏆 ALL 14 CHRONOS V5 / V5.1 VERIFICATION SUITES PASSED!\n'
-        : '\n⚠️ ONE OR MORE CHRONOS V5 / V5.1 VERIFICATION SUITES FAILED!\n');
-    return allPassed;
+    const failedCount = results.filter(([, p]) => p !== true).length;
+    console.log(`\nChronos V5 Verification: ${results.length - failedCount}/${results.length} suites passed\n`);
+    return failedCount === 0;
 }
 
 const auditBoundButtons = new WeakSet<HTMLElement>();

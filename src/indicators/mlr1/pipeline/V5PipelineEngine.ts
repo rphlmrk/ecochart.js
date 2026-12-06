@@ -1347,6 +1347,8 @@ export class V5PipelineRunner {
     private finalized = false;
 
     private acceptedCount = 0;
+    private featureBarOffset = 0;
+    private prevWarmupTs = -1;
     private gridAnchor: number | null;
     private prevAcceptedTs = -1;
 
@@ -1412,6 +1414,44 @@ export class V5PipelineRunner {
         return row;
     }
 
+    /**
+     * Advances ONLY causal Tier A (ML1FeatureEngineV6) and 3m/5m MTF aggregation
+     * for Holdout warmup—never steps teachers, outcomes, or accepted export stats.
+     */
+    public warmupCandle(rawCandle: ML1Candle): void {
+        if (this.acceptedCount > 0 || this.finalizationStarted || this.finalized) {
+            throw new Error('V5 Pipeline Warmup Error: warmupCandle() must be called before stepCandle().');
+        }
+        if (!Number.isSafeInteger(rawCandle.time) || rawCandle.time < 1e12 || !validateCandleOhlcv(rawCandle)) {
+            throw new Error('V5 Pipeline Warmup Error: invalid candle OHLCV or timestamp.');
+        }
+        if (this.prevWarmupTs !== -1) {
+            const dt = rawCandle.time - this.prevWarmupTs;
+            if (dt <= 0) throw new Error('V5 Pipeline Warmup Error: non-ascending warmup timestamp.');
+            if (dt % this.config.intervalMs !== 0) {
+                throw new Error('V5 Pipeline Warmup Error: off-grid warmup candle.');
+            }
+            if (this.config.requireContiguous && dt !== this.config.intervalMs) {
+                throw new Error('V5 Pipeline Warmup Error: non-contiguous warmup candle.');
+            }
+        }
+        this.prevWarmupTs = rawCandle.time;
+        const candle: ML1Candle = Object.freeze({
+            time: rawCandle.time, open: rawCandle.open, high: rawCandle.high,
+            low: rawCandle.low, close: rawCandle.close, volume: rawCandle.volume, isSynthetic: false as const
+        });
+        const featStep = stepML1FeaturesV6(candle, this.featureBarOffset, this.featureState, this.config.featureConfig);
+        this.featureState = featStep.nextState;
+        if (this.mtfState !== null && this.config.mtfConfig !== null) {
+            this.mtfState = stepV4MTFCombined(candle, true, this.mtfState, this.config.mtfConfig, this.featureBarOffset).nextState;
+        }
+        this.featureBarOffset++;
+    }
+
+    public getWarmupCandleCount(): number {
+        return this.featureBarOffset;
+    }
+
     public stepCandle(rawCandle: ML1Candle): V5PipelineBarStepOutput {
         if (this.finalizationStarted || this.finalized) {
             throw new Error('V5 Pipeline Error: cannot call stepCandle() after finalize() has started.');
@@ -1421,6 +1461,18 @@ export class V5PipelineRunner {
 
         if (!Number.isSafeInteger(rawCandle.time) || rawCandle.time < 1e12 || !validateCandleOhlcv(rawCandle)) {
             throw new Error(`V5 Source Integrity Error: invalid OHLCV or timestamp at bar ${barIndex}.`);
+        }
+        if (this.prevWarmupTs !== -1 && rawCandle.time <= this.prevWarmupTs) {
+            throw new Error(`V5 Source Integrity Error: candle timestamp (${rawCandle.time}) does not follow warmup end (${this.prevWarmupTs}).`);
+        }
+        if (this.prevAcceptedTs === -1 && this.prevWarmupTs !== -1) {
+            const warmupToStartDelta = rawCandle.time - this.prevWarmupTs;
+            if (warmupToStartDelta % intervalMs !== 0) {
+                throw new Error(`V5 Source Integrity Error: off-grid transition from warmup to bar ${barIndex}.`);
+            }
+            if (this.config.requireContiguous && warmupToStartDelta !== intervalMs) {
+                throw new Error(`V5 Source Integrity Error: non-contiguous transition from warmup to bar ${barIndex}.`);
+            }
         }
         const anchor = this.gridAnchor ?? rawCandle.time;
         this.gridAnchor = anchor;
@@ -1450,7 +1502,7 @@ export class V5PipelineRunner {
         });
 
         // 1. Step 1m Tier A (ML1_CONFIG_D)
-        const featStep = stepML1FeaturesV6(candle, barIndex, this.featureState, this.config.featureConfig);
+        const featStep = stepML1FeaturesV6(candle, this.featureBarOffset + barIndex, this.featureState, this.config.featureConfig);
         this.featureState = featStep.nextState;
         const obs = featStep.observation;
         const dataQuality = extractDataQuality(obs);
@@ -1475,7 +1527,7 @@ export class V5PipelineRunner {
         let context5m: V4MTFTimeframeContext | null = null;
         let htf5mDiagnostic: V4HTFIncompleteDiagnostic | null = null;
         if (this.mtfState !== null && this.config.mtfConfig !== null) {
-            const combined = stepV4MTFCombined(candle, true, this.mtfState, this.config.mtfConfig, barIndex);
+            const combined = stepV4MTFCombined(candle, true, this.mtfState, this.config.mtfConfig, this.featureBarOffset + barIndex);
             this.mtfState = combined.nextState;
             htf3mDiagnostic = this.mtfState.state3m.aggregation.lastDiagnostic;
             htf5mDiagnostic = this.mtfState.state5m.aggregation.lastDiagnostic;
