@@ -9,8 +9,11 @@ import {
     stepDTFXStrictCBCV5
 } from '../mlr1/teachers/DTFXStrictCBCTeacher';
 import {
+    createDefaultPHLConfig,
     createDefaultPHLV4Config,
+    createInitialPHLState,
     createInitialV5PHLState,
+    stepPHL,
     stepPHLV5,
     type V5PHLState
 } from '../mlr1/teachers/ProtectedHighsLowsTeacher';
@@ -682,30 +685,125 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         zoneDispNum: number
     ): DTFXStrictCBCZone[] {
         const len = ds.length;
+        if (len === 0) return [];
+
+        const enableMitigation = this.getParam<boolean>('v5EnableBodyMitigation', true);
+        const boundingSetting = this.getParam<string>('v5PhlBoundingTf', 'Matched');
+        const legHistoryMode = this.getParam<string>('v5PhlLegHistoryMode', 'Current + Prev Leg');
+        const phlPivotStrength = Math.max(1, Math.floor(this.getParam<number>('v5PhlPivotStrength', 8)));
+        const usePhlBounding = boundingSetting !== 'Off';
+
         const zonesByCreationBar = new Map<number, DTFXStrictCBCZone[]>();
         for (const z of fallbackZones) {
             z.createdBar = z.rightBar;
             z.isBroken = false;
             z.brokenBar = undefined;
+            z.isLegEnded = false;
+            z.legEndedBar = undefined;
+            z.isMitigated = false;
+            z.mitigatedBar = undefined;
+            z.phlLegId = null;
             z.retestBars = [];
             const list = zonesByCreationBar.get(z.createdBar) ?? [];
             list.push(z);
             zonesByCreationBar.set(z.createdBar, list);
         }
-        interface ActiveItem { z: DTFXStrictCBCZone; wasOutside: boolean; lastRetestBar: number; }
+
+        const phlCfg = usePhlBounding
+            ? {
+                ...createDefaultPHLConfig('CHART', `${Math.round(chartTfMs / 60_000)}m`, chartTfMs),
+                pivotStrength: phlPivotStrength,
+                useValidPullbacks: true,
+                extraValidPullbacks: false
+            }
+            : null;
+        let phlState = createInitialPHLState();
+        let atrState: ATRPeriodState | undefined;
+        let prevClose: number | null = null;
+        let acceptedPhlIdx = 0;
+        let currentPhlLegId: string | null = usePhlBounding ? null : '__UNBOUNDED__';
+        let currentPhlLegStartBar = 0;
+        let nextPhlLegSeq = 1;
+        const legHistory: string[] = [];
+
+        interface ActiveItem {
+            z: DTFXStrictCBCZone;
+            wasOutside: boolean;
+            lastRetestBar: number;
+            fib05: number;
+        }
         let active: ActiveItem[] = [];
+        const emittedZones: DTFXStrictCBCZone[] = [];
         let prevTime = -1;
+
         for (let i = 0; i < len; i++) {
             const base = i * 6;
-            const tTime = ds.data[base], h = ds.data[base + 2], l = ds.data[base + 3], c = ds.data[base + 4];
-            if (prevTime !== -1 && tTime !== prevTime + chartTfMs) {
+            const tTime = ds.data[base], o = ds.data[base + 1], h = ds.data[base + 2];
+            const l = ds.data[base + 3], c = ds.data[base + 4], v = ds.data[base + 5];
+            const isDisc = prevTime !== -1 && tTime !== prevTime + chartTfMs;
+
+            if (isDisc) {
                 for (const item of active) {
                     item.z.rightBar = Math.max(item.z.leftBar, i - 1);
                     item.z.fibEndBar = item.z.rightBar;
                 }
                 active = [];
+                if (usePhlBounding) {
+                    phlState = createInitialPHLState();
+                    atrState = undefined;
+                    prevClose = null;
+                    acceptedPhlIdx = 0;
+                    currentPhlLegId = null;
+                }
+            }
+
+            // 1. Step canonical PHL on chart bars when PHL bounding is active
+            if (phlCfg !== null) {
+                const atrRes = updateWilderATR(h, l, prevClose, 14, atrState, isDisc || acceptedPhlIdx === 0);
+                atrState = atrRes.nextState;
+                prevClose = c;
+                const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
+                const phlStep = stepPHL(
+                    { time: tTime, open: o, high: h, low: l, close: c, volume: v, isSynthetic: false },
+                    acceptedPhlIdx,
+                    phlState,
+                    phlCfg,
+                    isDisc,
+                    atrVal,
+                    null
+                );
+                phlState = phlStep.nextState;
+                acceptedPhlIdx++;
+
+                if (phlStep.events.length > 0) {
+                    const ev = phlStep.events[phlStep.events.length - 1];
+                    const evType = ev.eventType as string;
+                    const isBreakOnly = evType === 'PHL_PL_BROKEN' || evType === 'PHL_PH_BROKEN';
+                    const isNewLeg = evType === 'PHL_BOS_BULL' || evType === 'PHL_MSS_BULL' ||
+                        evType === 'PHL_BOS_BEAR' || evType === 'PHL_MSS_BEAR';
+
+                    if (isBreakOnly || isNewLeg) {
+                        for (const item of active) {
+                            item.z.isBroken = false;
+                            item.z.isLegEnded = true;
+                            item.z.legEndedBar = i;
+                            item.z.rightBar = Math.max(item.z.leftBar, i - 1);
+                            item.z.fibEndBar = item.z.rightBar;
+                        }
+                        active = [];
+                        if (isNewLeg) {
+                            currentPhlLegId = `CHART_PHL_${chartTfMs}_LEG_${nextPhlLegSeq++}_${i}`;
+                            currentPhlLegStartBar = i;
+                            legHistory.push(currentPhlLegId);
+                        } else {
+                            currentPhlLegId = null;
+                        }
+                    }
+                }
             }
             prevTime = tTime;
+
+            // 2. Evaluate BROKEN -> RETESTED -> MITIGATED on surviving active zones
             const nextActive: ActiveItem[] = [];
             for (const item of active) {
                 if (item.z.direction === 1 ? c < item.z.bottom : c > item.z.top) {
@@ -724,21 +822,68 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 } else {
                     item.wasOutside = item.wasOutside || outsideNow;
                 }
+
+                if (enableMitigation && i > (item.z.createdBar ?? i)) {
+                    const bodyExt = item.z.direction === 1 ? Math.min(o, c) : Math.max(o, c);
+                    const mit = item.z.direction === 1 ? bodyExt <= item.fib05 : bodyExt >= item.fib05;
+                    if (mit) {
+                        item.z.isMitigated = true;
+                        item.z.mitigatedBar = i;
+                        item.z.rightBar = i;
+                        item.z.fibEndBar = i;
+                        continue;
+                    }
+                }
                 nextActive.push(item);
             }
+
+            // 3. Admit new zones created on bar i (leg-scoped when PHL bounding is active)
             for (const z of (zonesByCreationBar.get(i) ?? [])) {
-                if (z.top > z.bottom) nextActive.push({ z, wasOutside: z.direction === 1 ? c > z.top : c < z.bottom, lastRetestBar: -1 });
+                if (z.top <= z.bottom) continue;
+                if (usePhlBounding && (currentPhlLegId === null || z.leftBar < currentPhlLegStartBar)) {
+                    continue;
+                }
+                z.phlLegId = usePhlBounding ? currentPhlLegId : null;
+                emittedZones.push(z);
+                nextActive.push({
+                    z,
+                    wasOutside: z.direction === 1 ? c > z.top : c < z.bottom,
+                    lastRetestBar: -1,
+                    fib05: (z.top + z.bottom) * 0.5
+                });
             }
             active = nextActive;
         }
+
         for (const item of active) {
             item.z.isBroken = false;
             item.z.rightBar = len - 1;
             item.z.fibEndBar = len - 1;
         }
-        if (dispAll) return fallbackZones;
+
+        let filtered = emittedZones;
+        if (usePhlBounding && legHistoryMode !== 'All Legs') {
+            const allowedLegs = new Set<string>();
+            if (legHistoryMode === 'Current Leg Only') {
+                if (currentPhlLegId !== null) allowedLegs.add(currentPhlLegId);
+            } else {
+                if (currentPhlLegId !== null) {
+                    allowedLegs.add(currentPhlLegId);
+                    if (legHistory.length >= 2 && legHistory[legHistory.length - 1] === currentPhlLegId) {
+                        allowedLegs.add(legHistory[legHistory.length - 2]);
+                    } else if (legHistory.length >= 1 && legHistory[legHistory.length - 1] !== currentPhlLegId) {
+                        allowedLegs.add(legHistory[legHistory.length - 1]);
+                    }
+                } else if (legHistory.length >= 1) {
+                    allowedLegs.add(legHistory[legHistory.length - 1]);
+                }
+            }
+            filtered = emittedZones.filter(z => z.phlLegId !== null && z.phlLegId !== undefined && allowedLegs.has(z.phlLegId));
+        }
+
+        if (dispAll) return filtered;
         if (zoneDispNum <= 0) return [];
-        return fallbackZones.slice(-zoneDispNum);
+        return filtered.slice(-zoneDispNum);
     }
 
     private buildZones(ds: DataStore): void {
@@ -904,7 +1049,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                                 fibEndBar: i,
                                 fibs: this.computeFibs(topPrice, botPrice, 1, fibConfigs)
                             });
-                            this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum, v5ExtendUntilBroken);
+                            this.applyZonePostProcess(zones, noOverlap && !v5ExtendUntilBroken, dispAll, zoneDispNum, v5ExtendUntilBroken);
                         }
                     }
 
@@ -927,7 +1072,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                                 fibEndBar: i,
                                 fibs: this.computeFibs(topPrice, botPrice, -1, fibConfigs)
                             });
-                            this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum, v5ExtendUntilBroken);
+                            this.applyZonePostProcess(zones, noOverlap && !v5ExtendUntilBroken, dispAll, zoneDispNum, v5ExtendUntilBroken);
                         }
                     }
                 }
@@ -1123,7 +1268,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                             fibEndBar: bar.lastChartBar,
                             fibs: this.computeFibs(topPrice, botPrice, 1, fibConfigs)
                         });
-                        this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum, v5ExtendUntilBroken);
+                        this.applyZonePostProcess(zones, noOverlap && !v5ExtendUntilBroken, dispAll, zoneDispNum, v5ExtendUntilBroken);
                     }
                 }
 
@@ -1143,7 +1288,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                             fibEndBar: bar.lastChartBar,
                             fibs: this.computeFibs(topPrice, botPrice, -1, fibConfigs)
                         });
-                        this.applyZonePostProcess(zones, noOverlap, dispAll, zoneDispNum, v5ExtendUntilBroken);
+                        this.applyZonePostProcess(zones, noOverlap && !v5ExtendUntilBroken, dispAll, zoneDispNum, v5ExtendUntilBroken);
                     }
                 }
             }

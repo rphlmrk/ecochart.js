@@ -160,7 +160,7 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         assert(twoBull.cachedZones.length === 2 && twoBull.cachedZones.every(z => z.direction === 1), 'Bullish Only + zoneDispNum=2 failed');
 
         const customHtf = new DTFXStrictCBCIndicator();
-        customHtf.updateParams({ timeframe: 'Custom HTF', customTfMins: 10, dispAll: true, v5ExtendUntilBroken: true });
+        customHtf.updateParams({ timeframe: 'Custom HTF', customTfMins: 10, dispAll: true, v5ExtendUntilBroken: true, v5PhlBoundingTf: 'Off', v5EnableBodyMitigation: false });
         customHtf.calculate(ds);
         assert(customHtf.cachedZones.length > 0 && customHtf.cachedZones.some(z => z.isBroken), 'Custom HTF fallback failed');
 
@@ -958,6 +958,45 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
             '10b. onParamsUpdated invalidation + historical edit parity mismatch');
     });
 
+
+    runTest('6. Above-1m chart timeframes (5m & 15m) track Current + Prev Leg, body mitigation & uncoupled crossing zones', () => {
+        // Build 900 5m candles (dt5 = 300_000) so multi-leg PHL + DTFX zones form cleanly on a 5m chart
+        const dt5 = 300_000;
+        const candles5m = makeWaveCandles(900, t0, dt5);
+        const ds5m = new DataStore(candles5m.length);
+        ds5m.setAll(candles5m.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+
+        const indAll = new DTFXStrictCBCIndicator();
+        indAll.updateParams({ timeframe: 'Current', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true, v5PhlPivotStrength: 8 });
+        indAll.calculate(ds5m);
+
+        const indTwo = new DTFXStrictCBCIndicator();
+        indTwo.updateParams({ timeframe: 'Current', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'Current + Prev Leg', v5EnableBodyMitigation: true, v5PhlPivotStrength: 8 });
+        indTwo.calculate(ds5m);
+
+        const indOne = new DTFXStrictCBCIndicator();
+        indOne.updateParams({ timeframe: 'Current', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'Current Leg Only', v5EnableBodyMitigation: true, v5PhlPivotStrength: 8 });
+        indOne.calculate(ds5m);
+
+        const allLegs5m = new Set(indAll.cachedZones.map(z => z.phlLegId).filter(Boolean));
+        const twoLegs5m = new Set(indTwo.cachedZones.map(z => z.phlLegId).filter(Boolean));
+        const oneLegs5m = new Set(indOne.cachedZones.map(z => z.phlLegId).filter(Boolean));
+
+        assert(allLegs5m.size >= 3, `Expected >= 3 PHL legs on 5m chart, got ${allLegs5m.size}`);
+        assert(twoLegs5m.size === 2 && indTwo.cachedZones.length > 0 && indTwo.cachedZones.length < indAll.cachedZones.length,
+            `5m chart Current + Prev Leg must retain exactly 2 legs (got ${twoLegs5m.size})`);
+        assert(oneLegs5m.size <= 1 && indOne.cachedZones.length <= indTwo.cachedZones.length,
+            '5m chart Current Leg Only must retain <= 1 leg');
+        assert(indAll.cachedZones.some(z => z.isMitigated) && indAll.cachedZones.some(z => z.isLegEnded),
+            '5m chart must track both body mitigation and LEG_ENDED');
+
+        // Uncoupled (v5PhlBoundingTf: 'Off') tracks every StrictCBC crossover on 5m chart (even with noOverlap: true)
+        const indOff = new DTFXStrictCBCIndicator();
+        indOff.updateParams({ timeframe: 'Current', dispAll: true, noOverlap: true, v5PhlBoundingTf: 'Off', v5EnableBodyMitigation: true });
+        indOff.calculate(ds5m);
+        assert(indOff.cachedZones.length >= indAll.cachedZones.length && indOff.cachedZones.length > 0,
+            'Uncoupled 5m chart must track all StrictCBC crossing zones');
+    });
 
     console.log(`\nPhase C (V5 Chart Toggles & Parity) Acceptance: ${passed} passed, ${failed} failed.\n`);
     return failed === 0;
