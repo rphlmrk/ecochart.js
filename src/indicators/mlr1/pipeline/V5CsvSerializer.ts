@@ -1247,7 +1247,9 @@ export function validateV5DatasetManifest(
         throw new Error('V5 Manifest Error: V5 manifest must not contain legacy experimentalTeachers.');
     }
 
-    if (!manifest.v5PipelineSettings || typeof manifest.v5PipelineSettings !== 'object' || Array.isArray(manifest.v5PipelineSettings)) {
+    const settings = manifest.v5PipelineSettings;
+    if (!settings || typeof settings !== 'object' || Array.isArray(settings) ||
+        (Object.getPrototypeOf(settings) !== Object.prototype && Object.getPrototypeOf(settings) !== null)) {
         throw new Error('V5 Manifest Validation Error: v5PipelineSettings must be a plain object.');
     }
     const psKeys = Object.keys(manifest.v5PipelineSettings);

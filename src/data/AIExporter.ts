@@ -1168,6 +1168,7 @@ export async function buildV51ExportArtifacts(options: V5ExportOptions): Promise
         intervalMs,
         include3m5mMtf,
         requireContiguous,
+        warmupCandleCount: runner.getWarmupCandleCount(),
         startTimestamp,
         endTimestamp,
         stats: runner.getStats(),

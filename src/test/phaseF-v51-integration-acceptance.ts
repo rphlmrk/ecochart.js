@@ -265,7 +265,9 @@ async function verifyTeacherChartArtifactParity(candles: readonly ML1Candle[], r
 
         // Field-by-field verification of ALL 40 exported lifecycle columns for tf against independent teacherLifeById
         assert(V5_1_ZONE_LIFECYCLE_COLUMNS.length === 40, `Expected 40 V5.1 lifecycle columns, got ${V5_1_ZONE_LIFECYCLE_COLUMNS.length}`);
-        const floatCols = new Set(['zoneTop', 'zoneBot', 'touchDepthNormRaw', 'touchDepthNormClamped', 'closeDepthNormRaw', 'closeDepthNormClamped', 'zoneWidthAtr', 'mitigationDepthRaw', 'bodyMitigationPrice', 'mitigationThreshold']);
+        assert(new Set(V5_1_ZONE_LIFECYCLE_COLUMNS).size === 40, 'V5_1_ZONE_LIFECYCLE_COLUMNS must have 40 unique columns');
+        const floatCols = new Set(['zoneTop', 'zoneBot', 'closeDepthNormRaw', 'closeDepthNormClamped', 'mitigationThreshold']);
+        const nullableFloatCols = new Set(['touchDepthNormRaw', 'touchDepthNormClamped', 'zoneWidthAtr', 'mitigationDepthRaw', 'bodyMitigationPrice']);
         const boolCols = new Set(['outcomeEligible', 'atr14Valid', 'isMitigated']);
         const intCols = new Set(['retestCount', 'createdSourceTimestamp', 'createdConfirmationTimestamp', 'confirmationTimestamp', 'createdBaseBarIndex', 'confirmationBaseBarIndex', 'createdNativeBarIndex', 'confirmationNativeBarIndex', 'zoneAgeBaseBars', 'zoneAgeNativeBars']);
         const nullableIntCols = new Set(['mitigatedBaseBarIndex', 'mitigatedTimestamp']);
@@ -283,18 +285,21 @@ async function verifyTeacherChartArtifactParity(candles: readonly ML1Candle[], r
                 const raw = r[lCol(col)];
                 const expVal = (exp as any)[col];
                 if (floatCols.has(col)) {
+                    assert(raw !== '' && Number.isFinite(Number(raw)) && typeof expVal === 'number' && Number.isFinite(expVal) && Math.abs(Number(raw) - expVal) <= 1e-12, `${col} float mismatch on ${lid}`);
+                } else if (nullableFloatCols.has(col)) {
                     if (raw === '') assert(expVal === null, `${col} expected null on ${lid}`);
-                    else assert(expVal !== null && Math.abs(Number(raw) - expVal) <= 1e-12, `${col} float mismatch on ${lid}`);
+                    else assert(expVal !== null && Number.isFinite(Number(raw)) && Number.isFinite(expVal) && Math.abs(Number(raw) - expVal) <= 1e-12, `${col} nullable-float mismatch on ${lid}`);
                 } else if (boolCols.has(col)) {
-                    assert(raw === String(expVal), `${col} bool mismatch on ${lid}`);
+                    assert((raw === 'true' || raw === 'false') && raw === String(expVal), `${col} bool mismatch on ${lid}`);
                 } else if (intCols.has(col)) {
-                    assert(raw !== '' && Number(raw) === expVal, `${col} int mismatch on ${lid}`);
+                    assert(raw !== '' && Number.isSafeInteger(Number(raw)) && Number(raw) === expVal, `${col} int mismatch on ${lid}`);
                 } else if (nullableIntCols.has(col)) {
-                    assert((raw === '' ? null : Number(raw)) === expVal, `${col} nullable-int mismatch on ${lid}`);
+                    if (raw === '') assert(expVal === null, `${col} expected null on ${lid}`);
+                    else assert(Number.isSafeInteger(Number(raw)) && Number(raw) === expVal, `${col} nullable-int mismatch on ${lid}`);
                 } else if (nullableStrCols.has(col)) {
                     assert((raw === '' ? null : raw) === expVal, `${col} nullable-str mismatch on ${lid}`);
                 } else {
-                    assert(raw === String(expVal), `${col} str mismatch on ${lid}`);
+                    assert(raw !== '' && raw === String(expVal), `${col} str mismatch on ${lid}`);
                 }
             }
         }
@@ -574,6 +579,12 @@ export async function runPhaseFV51IntegrationAcceptanceTests(): Promise<boolean>
             for (const fName of Object.values(part.fileNames).filter(n => n.endsWith('.csv'))) {
                 const rows = parseCsvDocumentCRLF(sink.files.get(fName)!);
                 assert(man.exportAccounting.actualFileRowCounts[fName] === rows.length - 1, `Actual CSV count mismatch on ${fName}`);
+                if (fName === part.fileNames.continuousFileName) {
+                    const tsIdx = requiredColumn(rows[0], 'source_timestamp');
+                    assert(Number(rows[1][tsIdx]) === man.buildConfig.dateRange.startTimestamp &&
+                        Number(rows[rows.length - 1][tsIdx]) === man.buildConfig.dateRange.endTimestamp,
+                        'Manifest dateRange must match first/last source_timestamp in Continuous_Observations.csv');
+                }
             }
             validateML1ExportRequest(createML1ZipExportRequest(man, 'MODEL_INPUTS'));
             validateML1ExportRequest(createML1ZipExportRequest(man, 'STRUCTURAL_TEACHER'));
@@ -748,12 +759,17 @@ export async function runPhaseFV51IntegrationAcceptanceTests(): Promise<boolean>
         // 7d. Async post-export validation failure via onBeforeCommit -> ALL 12 files (6 Discovery + 6 Holdout) deleted!
         const postDisc = new MemoryAuditSink();
         const postHold = new MemoryAuditSink();
+        assert(postDisc.files.size === 0 && postHold.files.size === 0, 'Pre-export sinks must be empty');
         let postThrew = false;
         try {
             await exportV51SplitToSinks({
                 rawCandleBuffer: buf, symbol: 'SOLUSDT', interval: '1m', intervalMs: dt,
                 splitTimestampInclusive: wave[999].time, discoverySink: postDisc, holdoutSink: postHold,
-                onBeforeCommit: async () => { throw new Error('Async post-export validation failed'); }
+                onBeforeCommit: async () => {
+                    assert(postDisc.files.size === 6 && postHold.files.size === 6,
+                        `Expected 6 discovery + 6 holdout files before commit, got ${postDisc.files.size}+${postHold.files.size}`);
+                    throw new Error('Async post-export validation failed');
+                }
             });
         } catch {
             postThrew = true;

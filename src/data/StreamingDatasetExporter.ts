@@ -450,7 +450,7 @@ export class StreamingDatasetExporter {
                 }
                 await manifestWritable.close();
             } catch (manifestErr) {
-                await manifestWritable.abort().catch(() => {});
+                await manifestWritable.abort().catch(() => { });
                 throw manifestErr;
             }
 
@@ -490,12 +490,12 @@ export class StreamingDatasetExporter {
                         }
                         await dstWritable.close();
                     } catch (pubErr) {
-                        await dstWritable.abort().catch(() => {});
+                        await dstWritable.abort().catch(() => { });
                         throw pubErr;
                     }
                 }
                 if (typeof params.rootDirHandle.removeEntry === 'function') {
-                    await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => {});
+                    await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => { });
                 }
             }
 
@@ -529,7 +529,7 @@ export class StreamingDatasetExporter {
                     await new Promise(r => setTimeout(r, 250));
                 }
                 setTimeout(() => {
-                    opfsRoot.removeEntry(opfsStagingDirName!, { recursive: true }).catch(() => {});
+                    opfsRoot.removeEntry(opfsStagingDirName!, { recursive: true }).catch(() => { });
                 }, 10_000);
             }
 
@@ -558,15 +558,15 @@ export class StreamingDatasetExporter {
                 // Only remove individual files written by THIS execution; never delete an unowned directory recursively
                 if (finalDirHandle && typeof finalDirHandle.removeEntry === 'function') {
                     for (const fName of publishedDestinationFiles) {
-                        await finalDirHandle.removeEntry(fName).catch(() => {});
+                        await finalDirHandle.removeEntry(fName).catch(() => { });
                     }
                 }
                 if (params.rootDirHandle && typeof params.rootDirHandle.removeEntry === 'function') {
-                    await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => {});
+                    await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => { });
                 }
             }
             if (destinationType === 'opfs' && opfsRoot && opfsStagingDirName) {
-                await opfsRoot.removeEntry(opfsStagingDirName, { recursive: true }).catch(() => {});
+                await opfsRoot.removeEntry(opfsStagingDirName, { recursive: true }).catch(() => { });
             }
             throw err;
         } finally {
@@ -914,7 +914,7 @@ export class StreamingDatasetExporter {
                 await manifestWritable.write(manifestBytes);
                 await manifestWritable.close();
             } catch (err) {
-                await manifestWritable.abort().catch(() => {});
+                await manifestWritable.abort().catch(() => { });
                 throw err;
             }
 
@@ -936,12 +936,12 @@ export class StreamingDatasetExporter {
                         await dstWritable.write(await srcFile.arrayBuffer());
                         await dstWritable.close();
                     } catch (pubErr) {
-                        await dstWritable.abort().catch(() => {});
+                        await dstWritable.abort().catch(() => { });
                         throw pubErr;
                     }
                 }
                 if (typeof params.rootDirHandle.removeEntry === 'function') {
-                    await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => {});
+                    await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => { });
                 }
             } else if (opfsRoot) {
                 for (const name of [
@@ -965,7 +965,7 @@ export class StreamingDatasetExporter {
                     await new Promise(r => setTimeout(r, 250));
                 }
                 setTimeout(() => {
-                    opfsRoot.removeEntry(opfsStagingDirName!, { recursive: true }).catch(() => {});
+                    opfsRoot.removeEntry(opfsStagingDirName!, { recursive: true }).catch(() => { });
                 }, 10_000);
             }
 
@@ -995,14 +995,14 @@ export class StreamingDatasetExporter {
             ]);
             if (destinationType === 'directory_picker') {
                 if (finalDirHandle && typeof finalDirHandle.removeEntry === 'function') {
-                    for (const fName of publishedDestinationFiles) await finalDirHandle.removeEntry(fName).catch(() => {});
+                    for (const fName of publishedDestinationFiles) await finalDirHandle.removeEntry(fName).catch(() => { });
                 }
                 if (params.rootDirHandle && typeof params.rootDirHandle.removeEntry === 'function') {
-                    await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => {});
+                    await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => { });
                 }
             }
             if (destinationType === 'opfs' && opfsRoot && opfsStagingDirName) {
-                await opfsRoot.removeEntry(opfsStagingDirName, { recursive: true }).catch(() => {});
+                await opfsRoot.removeEntry(opfsStagingDirName, { recursive: true }).catch(() => { });
             }
             throw err;
         } finally {
@@ -1175,7 +1175,7 @@ function makeDeterministicTestCandles(count: number): Float64Array {
 class MemoryCaptureStream {
     private readonly chunks: Uint8Array[] = [];
     public write = async (data: Uint8Array) => { this.chunks.push(data.slice()); };
-    public close = async () => {};
+    public close = async () => { };
     public abort = async () => { this.chunks.length = 0; };
     public toStringUtf8(): string {
         const total = this.chunks.reduce((s, c) => s + c.length, 0);
@@ -1631,16 +1631,16 @@ export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest):
         };
     } catch (err) {
         for (const f of Array.from(openFiles)) {
-            try { await sink.closeFile(f); } catch {}
+            try { await sink.closeFile(f); } catch { }
         }
         // Delete manifest first, then all partial CSVs so incomplete exports never look complete
         if (typeof sink.deleteFile === 'function') {
             if (createdFiles.has(fileNames.manifestFileName)) {
-                try { await sink.deleteFile(fileNames.manifestFileName); } catch {}
+                try { await sink.deleteFile(fileNames.manifestFileName); } catch { }
             }
             for (const f of Array.from(createdFiles)) {
                 if (f !== fileNames.manifestFileName) {
-                    try { await sink.deleteFile(f); } catch {}
+                    try { await sink.deleteFile(f); } catch { }
                 }
             }
         }
@@ -1745,7 +1745,7 @@ export async function exportV5BrowserToFolderOrOpfs(params: {
                 try {
                     await writable.close();
                 } catch (closeErr) {
-                    try { await writable.abort(); } catch {}
+                    try { await writable.abort(); } catch { }
                     throw closeErr;
                 } finally {
                     writableMap.delete(fileName);
@@ -1763,7 +1763,7 @@ export async function exportV5BrowserToFolderOrOpfs(params: {
                 const writable = writableMap.get(fileName);
                 if (writable) {
                     writableMap.delete(fileName);
-                    try { await writable.abort(); } catch {}
+                    try { await writable.abort(); } catch { }
                 }
                 try {
                     await targetDirHandle.removeEntry(fileName);
@@ -1813,12 +1813,12 @@ export async function exportV5BrowserToFolderOrOpfs(params: {
                     await dstWritable.write(await srcFile.arrayBuffer());
                     await dstWritable.close();
                 } catch (pubErr) {
-                    await dstWritable.abort().catch(() => {});
+                    await dstWritable.abort().catch(() => { });
                     throw pubErr;
                 }
             }
             if (typeof params.rootDirHandle.removeEntry === 'function') {
-                await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => {});
+                await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => { });
             }
         } else if (opfsRoot) {
             for (const name of [fileNames.manifestFileName, ...allFiles.slice(0, 4)]) {
@@ -1837,7 +1837,7 @@ export async function exportV5BrowserToFolderOrOpfs(params: {
                 await new Promise(r => setTimeout(r, 250));
             }
             setTimeout(() => {
-                opfsRoot.removeEntry(opfsStagingDirName!, { recursive: true }).catch(() => {});
+                opfsRoot.removeEntry(opfsStagingDirName!, { recursive: true }).catch(() => { });
             }, 10_000);
         }
 
@@ -1858,14 +1858,14 @@ export async function exportV5BrowserToFolderOrOpfs(params: {
     } catch (err) {
         if (destinationType === 'directory_picker') {
             if (finalDirHandle && typeof finalDirHandle.removeEntry === 'function') {
-                for (const fName of publishedFiles) await finalDirHandle.removeEntry(fName).catch(() => {});
+                for (const fName of publishedFiles) await finalDirHandle.removeEntry(fName).catch(() => { });
             }
             if (params.rootDirHandle && typeof params.rootDirHandle.removeEntry === 'function') {
-                await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => {});
+                await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => { });
             }
         }
         if (destinationType === 'opfs' && opfsRoot && opfsStagingDirName) {
-            await opfsRoot.removeEntry(opfsStagingDirName, { recursive: true }).catch(() => {});
+            await opfsRoot.removeEntry(opfsStagingDirName, { recursive: true }).catch(() => { });
         }
         throw err;
     }
@@ -2231,15 +2231,15 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
         };
     } catch (err) {
         for (const f of Array.from(openFiles)) {
-            try { await sink.closeFile(f); } catch {}
+            try { await sink.closeFile(f); } catch { }
         }
         if (typeof sink.deleteFile === 'function') {
             if (createdFiles.has(fileNames.manifestFileName)) {
-                try { await sink.deleteFile(fileNames.manifestFileName); } catch {}
+                try { await sink.deleteFile(fileNames.manifestFileName); } catch { }
             }
             for (const f of Array.from(createdFiles)) {
                 if (f !== fileNames.manifestFileName) {
-                    try { await sink.deleteFile(f); } catch {}
+                    try { await sink.deleteFile(f); } catch { }
                 }
             }
         }
@@ -2344,7 +2344,7 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
                 try {
                     await writable.close();
                 } catch (closeErr) {
-                    try { await writable.abort(); } catch {}
+                    try { await writable.abort(); } catch { }
                     throw closeErr;
                 } finally {
                     writableMap.delete(fileName);
@@ -2362,7 +2362,7 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
                 const writable = writableMap.get(fileName);
                 if (writable) {
                     writableMap.delete(fileName);
-                    try { await writable.abort(); } catch {}
+                    try { await writable.abort(); } catch { }
                 }
                 try {
                     await targetDirHandle.removeEntry(fileName);
@@ -2413,12 +2413,12 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
                     await dstWritable.write(await srcFile.arrayBuffer());
                     await dstWritable.close();
                 } catch (pubErr) {
-                    await dstWritable.abort().catch(() => {});
+                    await dstWritable.abort().catch(() => { });
                     throw pubErr;
                 }
             }
             if (typeof params.rootDirHandle.removeEntry === 'function') {
-                await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => {});
+                await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => { });
             }
         } else if (opfsRoot) {
             for (const name of [fileNames.manifestFileName, ...allFiles.slice(0, 5)]) {
@@ -2437,7 +2437,7 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
                 await new Promise(r => setTimeout(r, 250));
             }
             setTimeout(() => {
-                opfsRoot.removeEntry(opfsStagingDirName!, { recursive: true }).catch(() => {});
+                opfsRoot.removeEntry(opfsStagingDirName!, { recursive: true }).catch(() => { });
             }, 10_000);
         }
 
@@ -2458,14 +2458,14 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
     } catch (err) {
         if (destinationType === 'directory_picker') {
             if (finalDirHandle && typeof finalDirHandle.removeEntry === 'function') {
-                for (const fName of publishedFiles) await finalDirHandle.removeEntry(fName).catch(() => {});
+                for (const fName of publishedFiles) await finalDirHandle.removeEntry(fName).catch(() => { });
             }
             if (params.rootDirHandle && typeof params.rootDirHandle.removeEntry === 'function') {
-                await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => {});
+                await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => { });
             }
         }
         if (destinationType === 'opfs' && opfsRoot && opfsStagingDirName) {
-            await opfsRoot.removeEntry(opfsStagingDirName, { recursive: true }).catch(() => {});
+            await opfsRoot.removeEntry(opfsStagingDirName, { recursive: true }).catch(() => { });
         }
         throw err;
     }
@@ -2586,6 +2586,12 @@ export async function exportV51SplitToSinks(params: {
     if (typeof rawDLoc !== 'string' || typeof rawHLoc !== 'string' ||
         dLoc.length === 0 || hLoc.length === 0 || dLoc === hLoc) {
         throw new Error('V5.1 Split Error: discoverySink and holdoutSink must have non-empty, distinct canonical location keys.');
+    }
+    if ((typeof (params.discoverySink as any).isSameDirectory === 'function' &&
+        await (params.discoverySink as any).isSameDirectory(params.holdoutSink)) ||
+        (typeof (params.holdoutSink as any).isSameDirectory === 'function' &&
+        await (params.holdoutSink as any).isSameDirectory(params.discoverySink))) {
+        throw new Error('V5.1 Split Error: discoverySink and holdoutSink resolve to the same directory handle.');
     }
     if (typeof params.discoverySink.deleteFile !== 'function' ||
         typeof params.holdoutSink.deleteFile !== 'function') {
