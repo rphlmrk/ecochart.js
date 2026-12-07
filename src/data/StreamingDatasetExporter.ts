@@ -1726,6 +1726,9 @@ export async function exportV5BrowserToFolderOrOpfs(params: {
 
         const writableMap = new Map<string, any>();
         const browserSink: StreamingSink = {
+            getLocationKey: () => destinationType === 'directory_picker'
+                ? `folder:${String(params.rootDirHandle?.name ?? 'root').trim()}:${folderName.trim()}`
+                : `opfs:${folderName.trim().replace(/\/+/g, '/').replace(/^\/|\/$/g, '')}`,
             openFile: async (fileName: string) => {
                 const fileHandle = await targetDirHandle.getFileHandle(fileName, { create: true });
                 const writable = await fileHandle.createWritable();
@@ -2322,6 +2325,9 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
 
         const writableMap = new Map<string, any>();
         const browserSink: StreamingSink = {
+            getLocationKey: () => destinationType === 'directory_picker'
+                ? `folder:${String(params.rootDirHandle?.name ?? 'root').trim()}:${folderName.trim()}`
+                : `opfs:${folderName.trim().replace(/\/+/g, '/').replace(/^\/|\/$/g, '')}`,
             openFile: async (fileName: string) => {
                 const fileHandle = await targetDirHandle.getFileHandle(fileName, { create: true });
                 const writable = await fileHandle.createWritable();
@@ -2561,25 +2567,43 @@ export async function exportV51SplitToSinks(params: {
     readonly requireContiguous?: boolean;
     readonly requireFullAudit?: boolean;
     readonly buildTimestamp?: number;
+    readonly onBeforeCommit?: (res: {
+        readonly discovery: V51StreamingExportResult;
+        readonly holdout: V51StreamingExportResult;
+    }) => void | Promise<void>;
 }): Promise<V51SplitExportResult> {
     if (params.discoverySink === params.holdoutSink) {
         throw new Error('V5.1 Split Error: discoverySink and holdoutSink must be distinct sink instances.');
     }
-    if (typeof params.discoverySink.getLocationKey === 'function' &&
-        typeof params.holdoutSink.getLocationKey === 'function' &&
-        params.discoverySink.getLocationKey() === params.holdoutSink.getLocationKey()) {
-        throw new Error('V5.1 Split Error: discoverySink and holdoutSink cannot target the same underlying location.');
+    if (typeof params.discoverySink.getLocationKey !== 'function' ||
+        typeof params.holdoutSink.getLocationKey !== 'function') {
+        throw new Error('V5.1 Split Error: both discoverySink and holdoutSink must implement getLocationKey().');
+    }
+    const rawDLoc = params.discoverySink.getLocationKey();
+    const rawHLoc = params.holdoutSink.getLocationKey();
+    const dLoc = typeof rawDLoc === 'string' ? rawDLoc.trim() : '';
+    const hLoc = typeof rawHLoc === 'string' ? rawHLoc.trim() : '';
+    if (typeof rawDLoc !== 'string' || typeof rawHLoc !== 'string' ||
+        dLoc.length === 0 || hLoc.length === 0 || dLoc === hLoc) {
+        throw new Error('V5.1 Split Error: discoverySink and holdoutSink must have non-empty, distinct canonical location keys.');
     }
     if (typeof params.discoverySink.deleteFile !== 'function' ||
         typeof params.holdoutSink.deleteFile !== 'function') {
         throw new Error('V5.1 Split Error: transactional split export requires deleteFile() on both discoverySink and holdoutSink.');
     }
+    if (params.holdoutWarmupMode !== undefined &&
+        params.holdoutWarmupMode !== 'CAUSALLY_WARMED' &&
+        params.holdoutWarmupMode !== 'COLD_START') {
+        throw new Error(`V5.1 Split Error: invalid holdoutWarmupMode '${String(params.holdoutWarmupMode)}'.`);
+    }
+    const warmupMode: V51HoldoutWarmupMode = params.holdoutWarmupMode ?? 'CAUSALLY_WARMED';
     if (params.maxWarmupCandles !== undefined &&
         (!Number.isSafeInteger(params.maxWarmupCandles) || params.maxWarmupCandles < 0)) {
         throw new Error(`V5.1 Split Error: maxWarmupCandles must be a non-negative safe integer, got ${String(params.maxWarmupCandles)}.`);
     }
 
     const requireContig = params.requireContiguous ?? true;
+    const includeMtf = params.include3m5mMtf ?? true;
     validateChronologicalCandleBuffer(params.rawCandleBuffer, params.intervalMs, requireContig);
 
     const total = params.rawCandleBuffer.length / 6;
@@ -2593,20 +2617,38 @@ export async function exportV51SplitToSinks(params: {
     const discBuf = viewCandleBufferByTimestampRange(params.rawCandleBuffer, minTs, params.splitTimestampInclusive, params.intervalMs, requireContig);
     const holdBuf = viewCandleBufferByTimestampRange(params.rawCandleBuffer, params.splitTimestampInclusive + 1, maxTs, params.intervalMs, requireContig);
 
-    const warmupMode: V51HoldoutWarmupMode = params.holdoutWarmupMode ?? 'CAUSALLY_WARMED';
     const maxWarmup = params.maxWarmupCandles ?? 1050;
     const discCount = discBuf.length / 6;
-    const warmupCandles = warmupMode === 'CAUSALLY_WARMED' ? Math.min(discCount, maxWarmup) : 0;
-    const warmupView = warmupCandles > 0
-        ? discBuf.subarray((discCount - warmupCandles) * 6, discCount * 6)
-        : undefined;
 
-    const cleanupSink = async (sink: StreamingSink, names: ReturnType<typeof getV51FileNames>) => {
+    let warmStartIdx = discCount;
+    if (warmupMode === 'CAUSALLY_WARMED' && maxWarmup > 0) {
+        warmStartIdx = Math.max(0, discCount - maxWarmup);
+        if (includeMtf) {
+            let alignedIdx = warmStartIdx;
+            while (alignedIdx < discCount && discBuf[alignedIdx * 6] % 900_000 !== 0) {
+                alignedIdx++;
+            }
+            // If no 900_000ms UTC boundary exists inside the permitted window, warmStartIdx === discCount (0 warmup)
+            warmStartIdx = alignedIdx;
+        }
+    }
+    const warmupCandles = warmupMode === 'CAUSALLY_WARMED' && maxWarmup > 0 ? (discCount - warmStartIdx) : 0;
+    const warmupView = warmupCandles > 0 ? discBuf.subarray(warmStartIdx * 6, discCount * 6) : undefined;
+
+    const cleanupErrors: unknown[] = [];
+    const cleanupSink = async (
+        sink: StreamingSink,
+        names: ReturnType<typeof getV51FileNames>
+    ) => {
         for (const f of [
             names.manifestFileName, names.continuousFileName, names.lifecycleFileName,
             names.dtfxZoneSummaryFileName, names.representationFileName, names.strategyEventsFileName
         ]) {
-            try { await sink.deleteFile!(f); } catch {}
+            try {
+                await sink.deleteFile!(f);
+            } catch (delErr) {
+                cleanupErrors.push(delErr);
+            }
         }
     };
 
@@ -2619,7 +2661,7 @@ export async function exportV51SplitToSinks(params: {
             interval: params.interval,
             intervalMs: params.intervalMs,
             sink: params.discoverySink,
-            include3m5mMtf: params.include3m5mMtf,
+            include3m5mMtf: includeMtf,
             requireContiguous: requireContig,
             requireFullAudit: params.requireFullAudit,
             buildTimestamp: params.buildTimestamp
@@ -2632,7 +2674,7 @@ export async function exportV51SplitToSinks(params: {
             interval: params.interval,
             intervalMs: params.intervalMs,
             sink: params.holdoutSink,
-            include3m5mMtf: params.include3m5mMtf,
+            include3m5mMtf: includeMtf,
             requireContiguous: requireContig,
             requireFullAudit: params.requireFullAudit,
             buildTimestamp: params.buildTimestamp
@@ -2640,6 +2682,10 @@ export async function exportV51SplitToSinks(params: {
 
         if (discovery.manifest.endTimestamp >= holdout.manifest.startTimestamp) {
             throw new Error('V5.1 Split Error: Discovery and Holdout date ranges overlap.');
+        }
+
+        if (params.onBeforeCommit) {
+            await params.onBeforeCommit({ discovery, holdout });
         }
 
         return Object.freeze({
@@ -2655,6 +2701,12 @@ export async function exportV51SplitToSinks(params: {
             await cleanupSink(params.discoverySink, discovery.fileNames);
         } else {
             await cleanupSink(params.discoverySink, fileNames);
+        }
+        if (cleanupErrors.length > 0) {
+            throw new AggregateError(
+                [err, ...cleanupErrors],
+                `V5.1 Split Error: export failed and rollback encountered ${cleanupErrors.length} cleanup error(s).`
+            );
         }
         throw err;
     }

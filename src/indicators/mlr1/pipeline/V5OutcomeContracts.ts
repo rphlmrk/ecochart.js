@@ -942,6 +942,38 @@ export function validateV51ManifestCompatibility(
             `V5.1 Manifest Error: dtfxZoneSummaryFileRowCount (${mc.dtfxZoneSummaryFileRowCount}) !== actual (${actualDtfxZoneSummaryRowCount}).`
         );
     }
+
+    if (manifest.v5PipelineSettings !== undefined) {
+        const ps = manifest.v5PipelineSettings;
+        if (!ps || typeof ps !== 'object') {
+            throw new Error('V5.1 Manifest Error: invalid v5PipelineSettings.');
+        }
+        const psKeys = Object.keys(ps);
+        const hasWarmupCount = Object.prototype.hasOwnProperty.call(ps, 'warmupCandleCount');
+        const hasWarmupMode = Object.prototype.hasOwnProperty.call(ps, 'warmupMode');
+        if (hasWarmupCount !== hasWarmupMode) {
+            throw new Error('V5.1 Manifest Error: warmupCandleCount and warmupMode must both be present or both absent.');
+        }
+        const expectedPsKeys = hasWarmupCount
+            ? ['requireContiguous', 'include3m5mMtf', 'warmupCandleCount', 'warmupMode']
+            : ['requireContiguous', 'include3m5mMtf'];
+        if (psKeys.length !== expectedPsKeys.length || expectedPsKeys.some(k => !Object.prototype.hasOwnProperty.call(ps, k))) {
+            throw new Error('V5.1 Manifest Error: invalid v5PipelineSettings keys.');
+        }
+        if (typeof ps.requireContiguous !== 'boolean' || typeof ps.include3m5mMtf !== 'boolean') {
+            throw new Error('V5.1 Manifest Error: v5PipelineSettings fields must be booleans.');
+        }
+        if (hasWarmupCount) {
+            const wc = ps.warmupCandleCount;
+            const wm = ps.warmupMode;
+            if (typeof wc !== 'number' || !Number.isSafeInteger(wc) || wc < 0) {
+                throw new Error(`V5.1 Manifest Error: invalid warmupCandleCount '${String(wc)}'.`);
+            }
+            if ((wc === 0 && wm !== 'NONE') || (wc > 0 && wm !== 'FEATURE_MTF_ONLY')) {
+                throw new Error(`V5.1 Manifest Error: warmupMode '${String(wm)}' disagrees with warmupCandleCount=${wc}.`);
+            }
+        }
+    }
 }
 
 export const V5_1_DTFX_ZONE_SUMMARY_COLUMNS: readonly (keyof V5DtfxZoneSummaryRecord)[] = Object.freeze([

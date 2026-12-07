@@ -1247,30 +1247,41 @@ export function validateV5DatasetManifest(
         throw new Error('V5 Manifest Error: V5 manifest must not contain legacy experimentalTeachers.');
     }
 
-    const hasWarmupKeys =
-        manifest.v5PipelineSettings &&
-        typeof manifest.v5PipelineSettings === 'object' &&
-        (Object.prototype.hasOwnProperty.call(manifest.v5PipelineSettings, 'warmupCandleCount') ||
-            Object.prototype.hasOwnProperty.call(manifest.v5PipelineSettings, 'warmupMode'));
-    const v5SettingsKeys = hasWarmupKeys
+    if (!manifest.v5PipelineSettings || typeof manifest.v5PipelineSettings !== 'object' || Array.isArray(manifest.v5PipelineSettings)) {
+        throw new Error('V5 Manifest Validation Error: v5PipelineSettings must be a plain object.');
+    }
+    const psKeys = Object.keys(manifest.v5PipelineSettings);
+    const hasWarmupCount = Object.prototype.hasOwnProperty.call(manifest.v5PipelineSettings, 'warmupCandleCount');
+    const hasWarmupMode = Object.prototype.hasOwnProperty.call(manifest.v5PipelineSettings, 'warmupMode');
+    if (hasWarmupCount !== hasWarmupMode) {
+        throw new Error('V5 Manifest Validation Error: warmupCandleCount and warmupMode must both be present or both absent.');
+    }
+    const expectedPsKeys = hasWarmupCount
         ? ['requireContiguous', 'include3m5mMtf', 'warmupCandleCount', 'warmupMode']
         : ['requireContiguous', 'include3m5mMtf'];
+    if (psKeys.length !== expectedPsKeys.length || expectedPsKeys.some(k => !Object.prototype.hasOwnProperty.call(manifest.v5PipelineSettings, k))) {
+        throw new Error('V5 Manifest Validation Error: invalid v5PipelineSettings keys.');
+    }
     const pipelineSettingsRaw = assertStrictPlainObjectDescriptorValues(
         manifest.v5PipelineSettings,
         'v5PipelineSettings',
-        v5SettingsKeys
+        expectedPsKeys
     );
     if (typeof pipelineSettingsRaw['requireContiguous'] !== 'boolean' ||
         typeof pipelineSettingsRaw['include3m5mMtf'] !== 'boolean') {
         throw new Error('V5 Manifest Validation Error: v5PipelineSettings fields must be booleans.');
     }
-    if (hasWarmupKeys) {
-        const wCount = assertNonNegativeSafeInt(pipelineSettingsRaw['warmupCandleCount'], 'v5PipelineSettings.warmupCandleCount');
-        const expectedMode = wCount > 0 ? 'FEATURE_MTF_ONLY' : 'NONE';
-        if (pipelineSettingsRaw['warmupMode'] !== expectedMode) {
-            throw new Error(
-                `V5 Manifest Validation Error: v5PipelineSettings.warmupMode (${String(pipelineSettingsRaw['warmupMode'])}) must equal '${expectedMode}'.`
-            );
+    if (hasWarmupCount) {
+        const wc = pipelineSettingsRaw['warmupCandleCount'];
+        const wm = pipelineSettingsRaw['warmupMode'];
+        if (wm !== 'NONE' && wm !== 'FEATURE_MTF_ONLY') {
+            throw new Error(`V5 Manifest Validation Error: invalid warmupMode '${String(wm)}'.`);
+        }
+        if (typeof wc !== 'number' || !Number.isSafeInteger(wc) || wc < 0) {
+            throw new Error(`V5 Manifest Validation Error: invalid warmupCandleCount '${String(wc)}'.`);
+        }
+        if ((wc === 0 && wm !== 'NONE') || (wc > 0 && wm !== 'FEATURE_MTF_ONLY')) {
+            throw new Error(`V5 Manifest Validation Error: inconsistent warmup pair (${wc}, '${wm}').`);
         }
     }
 

@@ -1417,6 +1417,12 @@ export class V5PipelineRunner {
     /**
      * Advances ONLY causal Tier A (ML1FeatureEngineV6) and 3m/5m MTF aggregation
      * for Holdout warmup—never steps teachers, outcomes, or accepted export stats.
+     *
+     * Index & Closure Contract:
+     * - `isBarClosed = true`: every warmup candle represents a closed historical 1m bar.
+     * - `this.featureBarOffset`: tracks total processed warmup candles and is passed
+     *   sequentially to both 1m features and 3m/5m MTF aggregation (`0 .. warmupCount - 1`),
+     *   after which `stepCandle()` continues cleanly from `this.featureBarOffset + barIndex`.
      */
     public warmupCandle(rawCandle: ML1Candle): void {
         if (this.acceptedCount > 0 || this.finalizationStarted || this.finalized) {
@@ -1436,6 +1442,7 @@ export class V5PipelineRunner {
             }
         }
         this.prevWarmupTs = rawCandle.time;
+        const isBarClosed = true;
         const candle: ML1Candle = Object.freeze({
             time: rawCandle.time, open: rawCandle.open, high: rawCandle.high,
             low: rawCandle.low, close: rawCandle.close, volume: rawCandle.volume, isSynthetic: false as const
@@ -1443,7 +1450,7 @@ export class V5PipelineRunner {
         const featStep = stepML1FeaturesV6(candle, this.featureBarOffset, this.featureState, this.config.featureConfig);
         this.featureState = featStep.nextState;
         if (this.mtfState !== null && this.config.mtfConfig !== null) {
-            this.mtfState = stepV4MTFCombined(candle, true, this.mtfState, this.config.mtfConfig, this.featureBarOffset).nextState;
+            this.mtfState = stepV4MTFCombined(candle, isBarClosed, this.mtfState, this.config.mtfConfig, this.featureBarOffset).nextState;
         }
         this.featureBarOffset++;
     }
