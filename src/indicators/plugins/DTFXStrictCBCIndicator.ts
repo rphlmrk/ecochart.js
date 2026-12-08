@@ -6,7 +6,9 @@ import { stepStrictCBCWithReset } from '../mlr1/teachers/StrategyEventTypes';
 import {
     createDefaultV5DTFXStrictCBCMultiConfigs,
     createInitialV5DTFXStrictCBCState,
-    stepDTFXStrictCBCV5
+    stepDTFXStrictCBCV5,
+    type DTFXStrictCBCConfig,
+    type DTFXStrictCBCTimeframe
 } from '../mlr1/teachers/DTFXStrictCBCTeacher';
 import {
     createDefaultPHLConfig,
@@ -15,6 +17,7 @@ import {
     createInitialV5PHLState,
     stepPHL,
     stepPHLV5,
+    type V5PHLLegContext,
     type V5PHLState
 } from '../mlr1/teachers/ProtectedHighsLowsTeacher';
 import { updateWilderATR } from '../mlr1/volatility/ATR';
@@ -686,8 +689,17 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         return this.applyFallbackV5Lifecycles(fallbackZones, ds, chartTfMs, dispAll, zoneDispNum);
     }
 
+    public static createFallbackChartPhlConfig(chartTfMs: number, pivotStrength: number) {
+        return {
+            ...createDefaultPHLConfig('CHART', `${Math.round(chartTfMs / 60_000)}m`, chartTfMs),
+            pivotStrength: Math.max(1, Math.floor(pivotStrength)),
+            useValidPullbacks: true,
+            extraValidPullbacks: false
+        };
+    }
+
     private applyFallbackV5Lifecycles(
-        fallbackZones: DTFXStrictCBCZone[],
+        _fallbackZones: DTFXStrictCBCZone[],
         ds: DataStore,
         chartTfMs: number,
         dispAll: boolean,
@@ -702,117 +714,98 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         const phlPivotStrength = Math.max(1, Math.floor(this.getParam<number>('v5PhlPivotStrength', 8)));
         const usePhlBounding = boundingSetting !== 'Off';
 
-        const zonesByCreationBar = new Map<number, DTFXStrictCBCZone[]>();
-        for (const z of fallbackZones) {
-            const createIdx = z.createdBar ?? z.rightBar;
-            z.createdBar = createIdx;
-            z.isBroken = false;
-            z.brokenBar = undefined;
-            z.isLegEnded = false;
-            z.legEndedBar = undefined;
-            z.isMitigated = false;
-            z.mitigatedBar = undefined;
-            z.isGapReset = false;
-            z.gapResetBar = undefined;
-            z.phlLegId = null;
-            z.retestBars = [];
-            const list = zonesByCreationBar.get(createIdx) ?? [];
-            list.push(z);
-            zonesByCreationBar.set(createIdx, list);
-        }
+        // Concern A: exact V5ZoneTimeframe for 1m/3m/5m; >5m chart exploration reuses '5m' schema tag
+        // since V5ZoneTimeframe is strictly '1m' | '3m' | '5m'.
+        const zoneTf: DTFXStrictCBCTimeframe =
+            chartTfMs === 60_000 ? '1m' :
+            chartTfMs === 180_000 ? '3m' :
+            '5m';
+
+        const dtfxCfg: DTFXStrictCBCConfig = {
+            symbol: 'CHART',
+            baseTimeframe: `${Math.round(chartTfMs / 60_000)}m`,
+            baseIntervalMs: chartTfMs,
+            zoneTimeframe: zoneTf,
+            zoneIntervalMs: chartTfMs,
+            expectedBarsPerBucket: 1,
+            maxActiveZones: 50,
+            maxRetestsPerZone: 50,
+            emitRetests: true
+        };
 
         const phlCfg = usePhlBounding
-            ? {
-                  ...createDefaultPHLConfig('CHART', `${Math.round(chartTfMs / 60_000)}m`, chartTfMs),
-                  pivotStrength: phlPivotStrength,
-                  useValidPullbacks: true,
-                  extraValidPullbacks: false
-              }
+            ? DTFXStrictCBCIndicator.createFallbackChartPhlConfig(chartTfMs, phlPivotStrength)
             : null;
         let phlState = createInitialPHLState();
+        let dtfxState = createInitialV5DTFXStrictCBCState();
         let atrState: ATRPeriodState | undefined;
         let prevClose: number | null = null;
         let acceptedPhlIdx = 0;
         let currentPhlLegId: string | null = usePhlBounding ? null : '__UNBOUNDED__';
-        let currentPhlLegStartBar = 0;
+        let previousPhlLegId: string | null = null;
         let nextPhlLegSeq = 1;
         const legHistory: string[] = [];
+        let prevTime: number | null = null;
 
-        interface ActiveItem {
-            z: DTFXStrictCBCZone;
-            wasOutside: boolean;
-            lastRetestBar: number;
-            fib05: number;
-        }
-        let active: ActiveItem[] = [];
+        const zonesById = new Map<string, DTFXStrictCBCZone>();
         const emittedZones: DTFXStrictCBCZone[] = [];
-        let prevTime = -1;
+        let nextZoneId = 1;
 
         for (let i = 0; i < len; i++) {
             const base = i * 6;
-            const tTime = ds.data[base], o = ds.data[base + 1], h = ds.data[base + 2];
-            const l = ds.data[base + 3], c = ds.data[base + 4], v = ds.data[base + 5];
-            const isDisc = prevTime !== -1 && tTime !== prevTime + chartTfMs;
+            const tTime = ds.data[base];
+            const o = ds.data[base + 1];
+            const h = ds.data[base + 2];
+            const l = ds.data[base + 3];
+            const c = ds.data[base + 4];
+            const v = ds.data[base + 5];
 
-            // Step 1: GAP_RESET (records explicit isGapReset state, clears pre-gap legHistory, skips bar price evaluation)
+            const isDisc = prevTime !== null && (tTime <= prevTime || tTime - prevTime > chartTfMs);
+            const ar = updateWilderATR(h, l, prevClose, 14, atrState, i === 0 || isDisc);
+            atrState = ar.nextState;
+            prevClose = c;
+
+            const candle = { time: tTime, open: o, high: h, low: l, close: c, volume: v, isSynthetic: false };
+
+            let phlLegBoundaryTriggered = false;
+            let boundaryEventType: V5PHLLegContext['boundaryEventType'] = null;
+
             if (isDisc) {
-                for (const item of active) {
-                    item.z.isBroken = false;
-                    item.z.isGapReset = true;
-                    item.z.gapResetBar = i;
-                    item.z.rightBar = Math.max(item.z.leftBar, i - 1);
-                    item.z.fibEndBar = item.z.rightBar;
-                }
-                active = [];
                 if (usePhlBounding) {
                     phlState = createInitialPHLState();
-                    atrState = undefined;
-                    prevClose = null;
                     acceptedPhlIdx = 0;
+                    previousPhlLegId = currentPhlLegId ?? previousPhlLegId;
                     currentPhlLegId = null;
                     legHistory.length = 0;
+                    phlLegBoundaryTriggered = true;
+                    boundaryEventType = 'GAP_RESET';
                 }
-            }
-
-            // Step 2: Canonical PHL + LEG_ENDED at i-1 BEFORE current-bar DTFX transitions (matches frozen stepDTFXStrictCBCV5)
-            if (phlCfg !== null) {
-                const atrRes = updateWilderATR(h, l, prevClose, 14, atrState, isDisc || acceptedPhlIdx === 0);
-                atrState = atrRes.nextState;
-                prevClose = c;
-                const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
+            } else if (phlCfg !== null) {
                 const phlStep = stepPHL(
-                    { time: tTime, open: o, high: h, low: l, close: c, volume: v, isSynthetic: false },
+                    candle,
                     acceptedPhlIdx,
                     phlState,
                     phlCfg,
-                    isDisc,
-                    atrVal,
+                    false,
+                    ar.isValid && ar.atrValue > 0 ? ar.atrValue : null,
                     null
                 );
                 phlState = phlStep.nextState;
                 acceptedPhlIdx++;
 
-                if (phlStep.events.length > 1) {
-                    throw new Error(`DTFX Chart PHL Error: expected <= 1 PHL event per step, got ${phlStep.events.length}.`);
-                }
-                if (phlStep.events.length === 1) {
-                    const evType = phlStep.events[0].eventType as string;
+                for (const phlEv of phlStep.events) {
+                    const evType = phlEv.eventType as string;
                     const isBreakOnly = evType === 'PHL_PL_BROKEN' || evType === 'PHL_PH_BROKEN';
                     const isNewLeg = evType === 'PHL_BOS_BULL' || evType === 'PHL_MSS_BULL' ||
                         evType === 'PHL_BOS_BEAR' || evType === 'PHL_MSS_BEAR';
 
                     if (isBreakOnly || isNewLeg) {
-                        for (const item of active) {
-                            item.z.isBroken = false;
-                            item.z.isLegEnded = true;
-                            item.z.legEndedBar = i;
-                            item.z.rightBar = Math.max(item.z.leftBar, i - 1);
-                            item.z.fibEndBar = item.z.rightBar;
-                        }
-                        active = [];
+                        phlLegBoundaryTriggered = true;
+                        boundaryEventType = isNewLeg ? 'CREATED' : 'BROKEN';
+                        // Concern B: preserve previousPhlLegId across null intervals matching stepPHLV5
+                        previousPhlLegId = currentPhlLegId ?? previousPhlLegId;
                         if (isNewLeg) {
                             currentPhlLegId = `CHART_PHL_${chartTfMs}_LEG_${nextPhlLegSeq++}_${i}`;
-                            currentPhlLegStartBar = i;
                             legHistory.push(currentPhlLegId);
                         } else {
                             currentPhlLegId = null;
@@ -822,64 +815,89 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
             }
             prevTime = tTime;
 
-            // Step 3: Evaluate BROKEN -> RETESTED -> MITIGATED on surviving active zones (skipped on GAP_RESET bar)
-            const nextActive: ActiveItem[] = [];
-            if (!isDisc) {
-                for (const item of active) {
-                    if (item.z.direction === 1 ? c < item.z.bottom : c > item.z.top) {
-                        item.z.isBroken = true;
-                        item.z.brokenBar = i;
-                        item.z.rightBar = i;
-                        item.z.fibEndBar = i;
-                        continue;
-                    }
-                    const touched = h >= item.z.bottom && l <= item.z.top;
-                    const outsideNow = item.z.direction === 1 ? l > item.z.top : h < item.z.bottom;
-                    if (touched && item.wasOutside && i > item.lastRetestBar) {
-                        item.z.retestBars!.push(i);
-                        item.wasOutside = false;
-                        item.lastRetestBar = i;
-                    } else {
-                        item.wasOutside = item.wasOutside || outsideNow;
-                    }
-
-                    if (enableMitigation && i > (item.z.createdBar ?? i)) {
-                        const bodyExt = item.z.direction === 1 ? Math.min(o, c) : Math.max(o, c);
-                        const mit = item.z.direction === 1 ? bodyExt <= item.fib05 : bodyExt >= item.fib05;
-                        if (mit) {
-                            item.z.isMitigated = true;
-                            item.z.mitigatedBar = i;
-                            item.z.rightBar = i;
-                            item.z.fibEndBar = i;
-                            continue;
-                        }
-                    }
-                    nextActive.push(item);
+            const phlLegContext: V5PHLLegContext | undefined = usePhlBounding
+                ? {
+                    currentPhlLegId,
+                    previousPhlLegId,
+                    phlLegBoundaryTriggered,
+                    boundaryEventType
                 }
+                : undefined;
 
-                // Step 4: Admit new zones created on bar i (leg-scoped when PHL bounding is active)
-                for (const z of (zonesByCreationBar.get(i) ?? [])) {
-                    if (z.top <= z.bottom) continue;
-                    if (usePhlBounding && (currentPhlLegId === null || z.leftBar < currentPhlLegStartBar)) {
-                        continue;
-                    }
-                    z.phlLegId = usePhlBounding ? currentPhlLegId : null;
+            const stepRes = stepDTFXStrictCBCV5(
+                candle,
+                i,
+                dtfxState,
+                dtfxCfg,
+                isDisc,
+                ar.isValid && ar.atrValue > 0 ? ar.atrValue : null,
+                phlLegContext,
+                { enableBodyFib05Mitigation: enableMitigation }
+            );
+            dtfxState = stepRes.nextState;
+
+            for (const ev of stepRes.lifecycleEvents) {
+                if (ev.eventType === 'CREATED') {
+                    const dir: 1 | -1 = ev.zoneDirection === 'bull' ? 1 : -1;
+                    const z: DTFXStrictCBCZone = {
+                        id: nextZoneId++,
+                        direction: dir,
+                        top: ev.zoneTop,
+                        bottom: ev.zoneBot,
+                        leftBar: ev.createdSourceBarIndex,
+                        rightBar: i,
+                        fibStartBar: ev.createdSourceBarIndex,
+                        fibEndBar: i,
+                        fibs: [],
+                        isBroken: false,
+                        createdBar: i,
+                        isLegEnded: false,
+                        isMitigated: false,
+                        isGapReset: false,
+                        phlLegId: ev.phlLegId ?? currentPhlLegId,
+                        v5ZoneId: ev.zoneId,
+                        retestBars: []
+                    };
+                    zonesById.set(ev.zoneId, z);
                     emittedZones.push(z);
-                    nextActive.push({
-                        z,
-                        wasOutside: z.direction === 1 ? c > z.top : c < z.bottom,
-                        lastRetestBar: -1,
-                        fib05: (z.top + z.bottom) * 0.5
-                    });
+                } else {
+                    const z = zonesById.get(ev.zoneId);
+                    if (!z) continue;
+                    if (ev.eventType === 'RETESTED') {
+                        if (!z.retestBars) z.retestBars = [];
+                        z.retestBars.push(i);
+                    } else if (ev.eventType === 'BROKEN') {
+                        z.isBroken = true;
+                        z.brokenBar = i;
+                        z.rightBar = i;
+                        z.fibEndBar = i;
+                    } else if (ev.eventType === 'MITIGATED') {
+                        z.isMitigated = true;
+                        z.mitigatedBar = i;
+                        z.rightBar = i;
+                        z.fibEndBar = i;
+                    } else if (ev.eventType === 'LEG_ENDED') {
+                        z.isBroken = false;
+                        z.isLegEnded = true;
+                        z.legEndedBar = i;
+                        z.rightBar = Math.max(z.leftBar, i - 1);
+                        z.fibEndBar = z.rightBar;
+                    } else if (ev.eventType === 'GAP_RESET') {
+                        z.isGapReset = true;
+                        z.gapResetBar = i;
+                        z.rightBar = Math.max(z.leftBar, i - 1);
+                        z.fibEndBar = z.rightBar;
+                    }
                 }
             }
-            active = nextActive;
         }
 
-        for (const item of active) {
-            item.z.isBroken = false;
-            item.z.rightBar = len - 1;
-            item.z.fibEndBar = len - 1;
+        for (const az of dtfxState.activeZones) {
+            const z = zonesById.get(az.v5ZoneId);
+            if (z && !z.isBroken && !z.isLegEnded && !z.isMitigated && !z.isGapReset) {
+                z.rightBar = len - 1;
+                z.fibEndBar = len - 1;
+            }
         }
 
         let filtered = emittedZones;

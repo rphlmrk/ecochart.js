@@ -4,6 +4,7 @@ export class DataStore {
     public data: Float64Array;
     public length: number = 0;
     public revision: number = 0; // Incremented on every data mutation to invalidate downstream caches
+    public interval: string = '1m';
     private capacity: number;
 
     private createArray(capacity: number): Float64Array {

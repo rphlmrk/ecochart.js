@@ -12,7 +12,6 @@ import {
     stepDTFXStrictCBCV5
 } from '../indicators/mlr1/teachers/DTFXStrictCBCTeacher';
 import {
-    createDefaultPHLConfig,
     createDefaultPHLV4Config,
     createDefaultV5PHLMultiConfigs,
     createInitialPHLState,
@@ -971,28 +970,39 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         ];
 
         for (const { label, dtMs } of tfCases) {
-            // 900 bars with ps=8 (same swing structure as Test 4) gives multi-leg PHL + admitted DTFX zones
             const candlesTf = makeWaveCandles(900, t0, dtMs);
             const dsTf = new DataStore(candlesTf.length);
+            dsTf.interval = label;
             dsTf.setAll(candlesTf.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+            assert(dsTf.interval === label, `${label}: DataStore interval was not configured correctly`);
 
-            // Independently verify PHL generates >= 3 distinct legs (separated from DTFX zone admission)
-            const phlCfg = { ...createDefaultPHLConfig('CHART', label, dtMs), pivotStrength: 8, useValidPullbacks: true, extraValidPullbacks: false };
+            // Independently step PHL using the EXACT same config helper as applyFallbackV5Lifecycles
+            const phlCfg = DTFXStrictCBCIndicator.createFallbackChartPhlConfig(dtMs, 8);
             let pSt = createInitialPHLState();
             let atrSt: ATRPeriodState | undefined;
             let prevC: number | null = null;
-            let phlLegTransitions = 0;
+            let phlSeq = 1;
+            let curLegId: string | null = null;
+            const phlLegHistory: string[] = [];
+
             for (let i = 0; i < candlesTf.length; i++) {
                 const c = candlesTf[i];
                 const ar = updateWilderATR(c.high, c.low, prevC, 14, atrSt, i === 0);
                 atrSt = ar.nextState; prevC = c.close;
-                const pStep = stepPHL(c, i, pSt, phlCfg, false, ar.isValid ? ar.atrValue : null, null);
+                const pStep = stepPHL(c, i, pSt, phlCfg, false, ar.isValid && ar.atrValue > 0 ? ar.atrValue : null, null);
                 pSt = pStep.nextState;
-                if (pStep.events.some(e => e.eventType === 'PHL_BOS_BULL' || e.eventType === 'PHL_MSS_BULL' || e.eventType === 'PHL_BOS_BEAR' || e.eventType === 'PHL_MSS_BEAR')) {
-                    phlLegTransitions++;
+                assert(pStep.events.length <= 1, `${label}: stepPHL emitted >1 event at bar ${i}`);
+                for (const ev of pStep.events) {
+                    const et = ev.eventType as string;
+                    if (et === 'PHL_BOS_BULL' || et === 'PHL_MSS_BULL' || et === 'PHL_BOS_BEAR' || et === 'PHL_MSS_BEAR') {
+                        curLegId = `CHART_PHL_${dtMs}_LEG_${phlSeq++}_${i}`;
+                        phlLegHistory.push(curLegId);
+                    } else if (et === 'PHL_PL_BROKEN' || et === 'PHL_PH_BROKEN') {
+                        curLegId = null;
+                    }
                 }
             }
-            assert(phlLegTransitions >= 3, `${label}: independent PHL must generate >= 3 legs (got ${phlLegTransitions})`);
+            assert(phlLegHistory.length >= 3, `${label}: expected >= 3 PHL legs (got ${phlLegHistory.length})`);
 
             const indAll = new DTFXStrictCBCIndicator();
             indAll.updateParams({ timeframe: 'Current', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true, v5PhlPivotStrength: 8 });
@@ -1006,17 +1016,28 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
             indOne.updateParams({ timeframe: 'Current', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'Current Leg Only', v5EnableBodyMitigation: true, v5PhlPivotStrength: 8 });
             indOne.calculate(dsTf);
 
-            const allLegs = new Set(indAll.cachedZones.map(z => z.phlLegId).filter(Boolean));
-            const twoLegs = new Set(indTwo.cachedZones.map(z => z.phlLegId).filter(Boolean));
-            const oneLegs = new Set(indOne.cachedZones.map(z => z.phlLegId).filter(Boolean));
+            assert(indAll.cachedZones.length > 0 && new Set(indAll.cachedZones.map(z => z.phlLegId).filter(Boolean)).size >= 2,
+                `${label}: expected admitted DTFX zones across >= 2 PHL legs`);
 
-            assert(allLegs.size >= 2, `${label}: expected >= 2 PHL legs on admitted DTFX zones (got ${allLegs.size})`);
-            assert(twoLegs.size === 2 && indTwo.cachedZones.length > 0 && indTwo.cachedZones.length < indAll.cachedZones.length,
-                `${label}: Current + Prev Leg must retain 2 legs (got ${twoLegs.size})`);
-            assert(oneLegs.size <= 1 && indOne.cachedZones.length <= indTwo.cachedZones.length,
-                `${label}: Current Leg Only must retain <= 1 leg`);
+            // Allowed-set validation for Current + Prev Leg & Current Leg Only
+            const expTwoSet = new Set<string>(curLegId !== null
+                ? (phlLegHistory.length >= 2 && phlLegHistory[phlLegHistory.length - 1] === curLegId
+                    ? [curLegId, phlLegHistory[phlLegHistory.length - 2]]
+                    : [curLegId, ...phlLegHistory.slice(-1)])
+                : phlLegHistory.slice(-2));
+            const expOneSet = new Set<string>(curLegId !== null ? [curLegId] : []);
 
-            // noOverlap true vs false must match across ALL zone identity, boundary & lifecycle metadata
+            const expTwoZones = indAll.cachedZones.filter(z => z.phlLegId && expTwoSet.has(z.phlLegId));
+            const expOneZones = indAll.cachedZones.filter(z => z.phlLegId && expOneSet.has(z.phlLegId));
+
+            assert(indTwo.cachedZones.length === expTwoZones.length &&
+                indTwo.cachedZones.every(z => z.phlLegId && expTwoSet.has(z.phlLegId)),
+                `${label}: Current + Prev Leg must match exact allowed 2-leg subset`);
+            assert(indOne.cachedZones.length === expOneZones.length &&
+                indOne.cachedZones.every(z => z.phlLegId && expOneSet.has(z.phlLegId)),
+                `${label}: Current Leg Only must match exact allowed 1-leg subset`);
+
+            // noOverlap true vs false invariance
             const indNoOvTrue = new DTFXStrictCBCIndicator();
             indNoOvTrue.updateParams({ timeframe: 'Current', dispAll: true, noOverlap: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true, v5PhlPivotStrength: 8 });
             indNoOvTrue.calculate(dsTf);
@@ -1028,7 +1049,7 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
             assert(JSON.stringify(indNoOvTrue.cachedZones) === JSON.stringify(indNoOvFalse.cachedZones),
                 `${label}: noOverlap true vs false must produce identical zones, boundaries & lifecycle metadata`);
 
-            // Verify body-fib05 mitigation invariants WITH PHL bounding active!
+            // Body-fib05 mitigation invariants WITH PHL bounding active
             const mitZones = indAll.cachedZones.filter(z => z.isMitigated);
             assert(mitZones.length > 0 && indAll.cachedZones.some(z => z.isLegEnded),
                 `${label}: PHL-bounded chart must produce both MITIGATED and LEG_ENDED zones`);
@@ -1052,50 +1073,120 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
             }
         }
 
-        // 6b. Custom HTF 10m WITH PHL bounding active (Matched + Current + Prev Leg)
+        // 6b. Custom HTF 10m WITH PHL bounding active (Matched + All Legs / Current + Prev Leg / Current Leg Only)
         const customAll = new DTFXStrictCBCIndicator();
         customAll.updateParams({ timeframe: 'Custom HTF', customTfMins: 10, dispAll: true, v5ExtendUntilBroken: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true });
         customAll.calculate(ds);
         const customTwo = new DTFXStrictCBCIndicator();
         customTwo.updateParams({ timeframe: 'Custom HTF', customTfMins: 10, dispAll: true, v5ExtendUntilBroken: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'Current + Prev Leg', v5EnableBodyMitigation: true });
         customTwo.calculate(ds);
-        assert(customAll.cachedZones.length > 0 && new Set(customTwo.cachedZones.map(z => z.phlLegId).filter(Boolean)).size <= 2,
+        const customOne = new DTFXStrictCBCIndicator();
+        customOne.updateParams({ timeframe: 'Custom HTF', customTfMins: 10, dispAll: true, v5ExtendUntilBroken: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'Current Leg Only', v5EnableBodyMitigation: true });
+        customOne.calculate(ds);
+
+        // Step stepPHL independently on 10m-bucketed candles of `candles` (150 10m bars from 1500 1m bars)
+        const dt10 = 600_000;
+        const customPhlCfg = DTFXStrictCBCIndicator.createFallbackChartPhlConfig(dt10, 8);
+        let cPSt = createInitialPHLState();
+        let cAtrSt: ATRPeriodState | undefined;
+        let cPrevC: number | null = null;
+        let cPhlSeq = 1;
+        let cCurLegId: string | null = null;
+        const cPhlLegHistory: string[] = [];
+        for (let b = 0; b + 10 <= candles.length; b += 10) {
+            const slice = candles.slice(b, b + 10);
+            const bar10 = {
+                time: slice[0].time,
+                open: slice[0].open,
+                high: Math.max(...slice.map(x => x.high)),
+                low: Math.min(...slice.map(x => x.low)),
+                close: slice[slice.length - 1].close,
+                volume: slice.reduce((s, x) => s + x.volume, 0),
+                isSynthetic: false
+            };
+            const ar = updateWilderATR(bar10.high, bar10.low, cPrevC, 14, cAtrSt, b === 0);
+            cAtrSt = ar.nextState; cPrevC = bar10.close;
+            const pStep = stepPHL(bar10, b / 10, cPSt, customPhlCfg, false, ar.isValid && ar.atrValue > 0 ? ar.atrValue : null, null);
+            cPSt = pStep.nextState;
+            for (const ev of pStep.events) {
+                const et = ev.eventType as string;
+                if (et === 'PHL_BOS_BULL' || et === 'PHL_MSS_BULL' || et === 'PHL_BOS_BEAR' || et === 'PHL_MSS_BEAR') {
+                    cCurLegId = `CHART_PHL_${dt10}_LEG_${cPhlSeq++}_${b / 10}`;
+                    cPhlLegHistory.push(cCurLegId);
+                } else if (et === 'PHL_PL_BROKEN' || et === 'PHL_PH_BROKEN') {
+                    cCurLegId = null;
+                }
+            }
+        }
+        const expCustomTwoSet = new Set<string>(cCurLegId !== null
+            ? (cPhlLegHistory.length >= 2 && cPhlLegHistory[cPhlLegHistory.length - 1] === cCurLegId
+                ? [cCurLegId, cPhlLegHistory[cPhlLegHistory.length - 2]]
+                : [cCurLegId, ...cPhlLegHistory.slice(-1)])
+            : cPhlLegHistory.slice(-2));
+        const expCustomOneSet = new Set<string>(cCurLegId !== null ? [cCurLegId] : []);
+
+        assert(customAll.cachedZones.length > 0 && customTwo.cachedZones.length > 0 &&
+            customTwo.cachedZones.every(z => z.phlLegId && expCustomTwoSet.has(z.phlLegId)) &&
+            customTwo.cachedZones.length === customAll.cachedZones.filter(z => z.phlLegId && expCustomTwoSet.has(z.phlLegId)).length &&
+            customOne.cachedZones.every(z => z.phlLegId && expCustomOneSet.has(z.phlLegId)) &&
+            customOne.cachedZones.length === customAll.cachedZones.filter(z => z.phlLegId && expCustomOneSet.has(z.phlLegId)).length,
             'Custom HTF 10m PHL leg bounding failed');
 
-        // 6c. Deterministic simultaneous PHL LEG_ENDED + would-be DTFX BROKEN on bar i: LEG_ENDED wins at i-1 (frozen teacher order)
+        // 6c. Deterministic simultaneous PHL LEG_ENDED + would-be DTFX BROKEN on bar 9: LEG_ENDED wins at i-1
         const dt5 = 300_000;
         const simSeq: Array<[number, number, number, number]> = [
-            [100, 101, 99, 100.5],     // 0
-            [100.5, 105, 100, 104],    // 1: PH=105
-            [104, 104.5, 102, 102.5],  // 2: confirms PH=105
-            [102.5, 103, 98, 99],      // 3: PL=98
-            [99, 101, 98.5, 100.5],    // 4: confirms PL=98 -> trackLow=98
-            [100.5, 106.5, 100, 106],  // 5: PHL_MSS_BULL -> LEG_1 starts (pl=98)
-            [106, 109, 105.5, 108],    // 6: anchorHigh=109, phaseHigh=109
-            [108, 108.5, 102, 102.5],  // 7: StrictCBC bear flip confirms t=109, phaseLow=102
-            [102.5, 110, 102, 109.5],  // 8: StrictCBC bull bosUp -> CREATED DEMAND Z [102, 109] in LEG_1!
-            [109.5, 110, 96.0, 97.0]   // 9: close=97 < PHL pl(98) AND < DTFX bot(102) -> LEG_ENDED wins at rightBar=8 (i-1)!
+            [100, 101, 99, 100.5], [100.5, 105, 100, 104], [104, 104.5, 102, 102.5], [102.5, 103, 98, 99],
+            [99, 101, 98.5, 100.5], [100.5, 106.5, 100, 106], [106, 109, 105.5, 108],
+            [108, 108.5, 102, 102.5], [102.5, 110, 102, 109.5], [109.5, 110, 96.0, 97.0]
         ];
         const dsSim = new DataStore(simSeq.length);
+        dsSim.interval = '5m';
         dsSim.setAll(simSeq.map(([o, h, l, c], idx) => [t0 + idx * dt5, o, h, l, c, 100]));
+        assert(dsSim.interval === '5m', '5m: DataStore interval was not configured correctly');
+
+        // Confirm bar 9 independently triggers BOTH PHL boundary and DTFX close < bot
+        const simPhlCfg = DTFXStrictCBCIndicator.createFallbackChartPhlConfig(dt5, 1);
+        let sPSt = createInitialPHLState(), sAtr: ATRPeriodState | undefined, sPrevC: number | null = null;
+        let bar9PhlFired = false;
+        for (let i = 0; i < simSeq.length; i++) {
+            const [o, h, l, c] = simSeq[i];
+            const ar = updateWilderATR(h, l, sPrevC, 14, sAtr, i === 0);
+            sAtr = ar.nextState; sPrevC = c;
+            const pS = stepPHL({ time: t0 + i * dt5, open: o, high: h, low: l, close: c, volume: 100, isSynthetic: false }, i, sPSt, simPhlCfg, false, ar.isValid ? ar.atrValue : null, null);
+            sPSt = pS.nextState;
+            if (i === 9 && pS.events.some(e => (e.eventType as string) === 'PHL_PL_BROKEN' || (e.eventType as string) === 'PHL_MSS_BEAR')) bar9PhlFired = true;
+        }
+        assert(bar9PhlFired, 'Simultaneous fixture must trigger PHL boundary at bar 9');
+
         const indSim = new DTFXStrictCBCIndicator();
         indSim.updateParams({ timeframe: 'Current', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true, v5PhlPivotStrength: 1 });
         indSim.calculate(dsSim);
         const simZ = indSim.cachedZones.find(z => z.createdBar === 8);
-        assert(simZ !== undefined && simZ.isLegEnded === true && simZ.legEndedBar === 9 &&
+        assert(simZ !== undefined && simZ.direction === 1, 'Simultaneous fixture must create a DEMAND zone at bar 8');
+        const bar9Close = dsSim.data[9 * 6 + 4];
+        assert(bar9Close < simZ.bottom, `Simultaneous fixture must satisfy DTFX break condition (close=${bar9Close} < bottom=${simZ.bottom})`);
+        assert(simZ.isLegEnded === true && simZ.legEndedBar === 9 &&
             simZ.rightBar === 8 && simZ.fibEndBar === 8 && !simZ.isBroken && simZ.brokenBar === undefined,
             `Simultaneous PHL boundary + DTFX break must follow frozen teacher order (LEG_ENDED @ 9 -> rightBar=8), got ${JSON.stringify(simZ)}`);
 
-        // 6d. Explicit GAP_RESET on 5m chart records isGapReset & resets pre-gap legHistory
+        // 6d. Explicit GAP_RESET on 5m chart: records isGapReset, resets legHistory & isolates post-gap phlLegIds
         const gap5 = [...makeWaveCandles(450, t0, dt5), ...makeWaveCandles(450, t0 + 452 * dt5, dt5)];
         const dsGap5 = new DataStore(gap5.length);
+        dsGap5.interval = '5m';
         dsGap5.setAll(gap5.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        assert(dsGap5.interval === '5m', '5m gap: DataStore interval was not configured correctly');
+
         const indGap5 = new DTFXStrictCBCIndicator();
         indGap5.updateParams({ timeframe: 'Current', dispAll: true, v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true, v5PhlPivotStrength: 8 });
         indGap5.calculate(dsGap5);
+
+        const preGapLegIds = new Set(indGap5.cachedZones.filter(z => (z.createdBar ?? 0) < 450).map(z => z.phlLegId).filter(Boolean));
+        const postGapZones = indGap5.cachedZones.filter(z => (z.createdBar ?? 0) >= 450);
         const gapZones = indGap5.cachedZones.filter(z => z.isGapReset && z.gapResetBar === 450);
-        assert(gapZones.length > 0 && gapZones.every(z => z.rightBar === Math.max(z.leftBar, 449) && !z.isBroken && !z.isLegEnded),
+        assert(gapZones.length > 0 && gapZones.every(z => z.rightBar === Math.max(z.leftBar, 449) && !z.isBroken && !z.isLegEnded && !z.isMitigated),
             '5m GAP_RESET must record isGapReset at bar 450 and clip rightBar to 449');
+        assert(postGapZones.length > 0 && postGapZones.every(z => z.phlLegId && !preGapLegIds.has(z.phlLegId)),
+            'Post-gap zones must never receive pre-gap phlLegId');
     });
 
     console.log(`\nPhase C (V5 Chart Toggles & Parity) Acceptance: ${passed} passed, ${failed} failed.\n`);
