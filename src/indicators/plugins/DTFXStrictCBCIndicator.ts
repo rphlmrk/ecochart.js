@@ -750,6 +750,13 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
         const zonesById = new Map<string, DTFXStrictCBCZone>();
         const emittedZones: DTFXStrictCBCZone[] = [];
         let nextZoneId = 1;
+        let dbgTeacherSteps = 0;
+        let dbgBoundaryTriggeredCalls = 0;
+        let dbgNonNullLegCalls = 0;
+        let dbgTeacherCreatedEvents = 0;
+        const dbgLifecycleCounts: Record<string, number> = {};
+        const dbgFirst5Created: Array<{ bar: number; zoneId: string; phlLegId: string | null }> = [];
+        const dbgFirst3Boundaries: Array<any> = [];
 
         for (let i = 0; i < len; i++) {
             const base = i * 6;
@@ -835,8 +842,21 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                 { enableBodyFib05Mitigation: enableMitigation }
             );
             dtfxState = stepRes.nextState;
+            dbgTeacherSteps++;
+            if (phlLegContext?.phlLegBoundaryTriggered) {
+                dbgBoundaryTriggeredCalls++;
+                if (dbgFirst3Boundaries.length < 3) dbgFirst3Boundaries.push({ bar: i, ...phlLegContext });
+            }
+            if (phlLegContext?.currentPhlLegId !== null && phlLegContext?.currentPhlLegId !== undefined) dbgNonNullLegCalls++;
 
             for (const ev of stepRes.lifecycleEvents) {
+                dbgLifecycleCounts[ev.eventType] = (dbgLifecycleCounts[ev.eventType] ?? 0) + 1;
+                if (ev.eventType === 'CREATED') {
+                    dbgTeacherCreatedEvents++;
+                    if (dbgFirst5Created.length < 5) {
+                        dbgFirst5Created.push({ bar: i, zoneId: ev.zoneId, phlLegId: ev.phlLegId ?? currentPhlLegId });
+                    }
+                }
                 if (ev.eventType === 'CREATED') {
                     const dir: 1 | -1 = ev.zoneDirection === 'bull' ? 1 : -1;
                     const z: DTFXStrictCBCZone = {
@@ -922,6 +942,32 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
             filtered = emittedZones.filter(z => z.phlLegId !== null && z.phlLegId !== undefined && allowedLegs.has(z.phlLegId));
         }
 
+        const returnedZones = dispAll ? filtered : (zoneDispNum <= 0 ? [] : filtered.slice(-zoneDispNum));
+        if (chartTfMs === 180_000 && len === 900 && legHistoryMode === 'All Legs') {
+            console.log('[UNIFIED_DIAG_3M]', JSON.stringify({
+                dtfxCfg: {
+                    symbol: dtfxCfg.symbol,
+                    baseTimeframe: dtfxCfg.baseTimeframe,
+                    baseIntervalMs: dtfxCfg.baseIntervalMs,
+                    zoneTimeframe: dtfxCfg.zoneTimeframe,
+                    zoneIntervalMs: dtfxCfg.zoneIntervalMs,
+                    expectedBarsPerBucket: dtfxCfg.expectedBarsPerBucket
+                },
+                teacherSteps: dbgTeacherSteps,
+                boundaryTriggeredCalls: dbgBoundaryTriggeredCalls,
+                nonNullLegCalls: dbgNonNullLegCalls,
+                teacherCreatedEvents: dbgTeacherCreatedEvents,
+                lifecycleCounts: dbgLifecycleCounts,
+                mappedCreatedZones: emittedZones.length,
+                accumulatedZones: emittedZones.length,
+                removedByZoneFilter: 0,
+                removedByLegFilter: emittedZones.length - filtered.length,
+                removedByDisplayLimit: filtered.length - returnedZones.length,
+                returnedZones: returnedZones.length,
+                first5Created: dbgFirst5Created.length > 0 ? dbgFirst5Created : dbgFirst3Boundaries
+            }));
+        }
+        return returnedZones;
         if (dispAll) return filtered;
         if (zoneDispNum <= 0) return [];
         return filtered.slice(-zoneDispNum);

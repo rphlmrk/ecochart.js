@@ -1666,7 +1666,7 @@ export function stepDTFXStrictCBCV5(
                 const isCurrBucket = rawPivot.barIndex === htfIdx;
                 const pBar = isCurrBucket ? activeBucket.peakChartBar : phaseHighChart!.bar;
                 const pTime = isCurrBucket ? activeBucket.peakChartTime : phaseHighChart!.time;
-                const extremumLeg = isCurrBucket ? activeBucket.peakPhlLegId : state.phaseHighPhlLegId;
+                const extremumLeg = isCurrBucket ? activeBucket.peakPhlLegId : phaseHighPhlLegId;
 
                 if (canOperateInLeg && (!isLegCoupled || extremumLeg === targetLegId)) {
                     legT = {
@@ -1685,7 +1685,7 @@ export function stepDTFXStrictCBCV5(
                 const isCurrBucket = rawPivot.barIndex === htfIdx;
                 const pBar = isCurrBucket ? activeBucket.troughChartBar : phaseLowChart!.bar;
                 const pTime = isCurrBucket ? activeBucket.troughChartTime : phaseLowChart!.time;
-                const extremumLeg = isCurrBucket ? activeBucket.troughPhlLegId : state.phaseLowPhlLegId;
+                const extremumLeg = isCurrBucket ? activeBucket.troughPhlLegId : phaseLowPhlLegId;
 
                 if (canOperateInLeg && (!isLegCoupled || extremumLeg === targetLegId)) {
                     legB = {
