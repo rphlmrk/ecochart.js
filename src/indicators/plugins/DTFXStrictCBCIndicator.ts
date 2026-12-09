@@ -874,7 +874,7 @@ export class DTFXStrictCBCIndicator extends BaseIndicator {
                         isLegEnded: false,
                         isMitigated: false,
                         isGapReset: false,
-                        phlLegId: ev.phlLegId ?? currentPhlLegId,
+                        phlLegId: ev.phlLegId,
                         v5ZoneId: ev.zoneId,
                         retestBars: []
                     };
