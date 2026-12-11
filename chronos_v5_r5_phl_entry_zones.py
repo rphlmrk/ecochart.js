@@ -28,6 +28,7 @@ from chronos_v5_data import (
     assert_interval_purging,
     assert_zero_interval_overlap,
     audit_v51_folder,
+    coerce_bool_series,
     e2_synthetic_negative_tests,
     fit_train_scalers,
     transform_train_only,
@@ -88,24 +89,7 @@ def _require(condition: bool, message: str) -> None:
 
 def _coerce_bool_series(values: pd.Series, name: str,
                         default: bool = False) -> pd.Series:
-    parsed = []
-    for value in values:
-        if pd.isna(value):
-            parsed.append(default)
-            continue
-        if isinstance(value, (bool, np.bool_)):
-            parsed.append(bool(value))
-            continue
-        text = str(value).strip().lower()
-        if text in {"true", "1", "1.0"}:
-            parsed.append(True)
-        elif text in {"false", "0", "0.0"}:
-            parsed.append(False)
-        elif text in {"", "nan", "none", "<na>"}:
-            parsed.append(default)
-        else:
-            raise ValueError(f"Invalid boolean value in {name}: {value!r}")
-    return pd.Series(parsed, index=values.index, dtype=bool)
+    return coerce_bool_series(values, name, default=default)
 
 
 def horizon_metrics(events: pd.DataFrame, horizon: int) -> dict:
@@ -199,7 +183,8 @@ def r5a_baseline(events: pd.DataFrame) -> dict:
     return result
 
 
-def r5b_dtfx_ablation(events: pd.DataFrame, zone_summary: pd.DataFrame | None = None) -> dict:
+def r5b_dtfx_ablation(events: pd.DataFrame, zone_summary: pd.DataFrame | None = None,
+                      zone_summary_scope: str = "split_scoped") -> dict:
     aligned = pd.to_numeric(events["v5_aligned_active_ds_count"], errors="coerce").fillna(0).astype(int)
     opposed = pd.to_numeric(events["v5_opposed_active_ds_count"], errors="coerce").fillna(0).astype(int)
     mitigated = (
@@ -217,7 +202,8 @@ def r5b_dtfx_ablation(events: pd.DataFrame, zone_summary: pd.DataFrame | None = 
         for name, frame in variants.items()
     }
     if zone_summary is not None:
-        result["zone_summary"] = {
+        summary_block = {
+            "scope": zone_summary_scope,
             "zone_count": int(len(zone_summary)),
             "termination_reasons": {
                 str(key): int(value)
@@ -225,6 +211,8 @@ def r5b_dtfx_ablation(events: pd.DataFrame, zone_summary: pd.DataFrame | None = 
                 .value_counts(dropna=False).items()
             },
         }
+        result["zone_summary"] = summary_block
+        result["offline_dtfx_summary_diagnostics"] = dict(summary_block)
     return result
 
 
@@ -442,7 +430,20 @@ def _rule_quantiles(train_events: pd.DataFrame, train_continuous: pd.DataFrame) 
 
 
 def _direction_sign(value: object) -> int:
-    text = str(value).upper()
+    if value is None or pd.isna(value):
+        return 0
+    if not isinstance(value, (bool, np.bool_)):
+        try:
+            numeric = float(value)
+            if np.isfinite(numeric):
+                if numeric > 0:
+                    return 1
+                if numeric < 0:
+                    return -1
+                return 0
+        except (TypeError, ValueError):
+            pass
+    text = str(value).strip().upper()
     if any(token in text for token in ("BULL", "BUY", "LONG", "UP")):
         return 1
     if any(token in text for token in ("BEAR", "SELL", "SHORT", "DOWN")):
@@ -686,7 +687,10 @@ def run_real(discovery_dir: str, validation_dir: str | None, holdout_dir: str | 
         val_raw = validation.strategy
         train_cont = discovery.continuous
         val_cont = validation.continuous
+        train_summary = discovery.summary
+        train_summary_scope = "split_scoped:discovery_folder"
         val_summary = validation.summary
+        val_summary_scope = "split_scoped:validation_folder"
     else:
         _require(0.0 < train_frac < 1.0, "train_frac must be strictly between 0 and 1")
         event_count = len(discovery.strategy)
@@ -696,7 +700,18 @@ def run_real(discovery_dir: str, validation_dir: str | None, holdout_dir: str | 
         train_raw = discovery.strategy.iloc[:split_index].copy()
         val_raw = discovery.strategy.iloc[split_index:].copy()
         val_cont = discovery.continuous
-        val_summary = discovery.summary
+        min_val_conf_ts = int(pd.to_numeric(val_raw["v5_confirmation_timestamp"], errors="raise").min())
+        if not discovery.summary.empty:
+            created_conf_ts = pd.to_numeric(
+                discovery.summary["createdConfirmationTimestamp"], errors="coerce"
+            )
+            train_summary = discovery.summary.loc[created_conf_ts < min_val_conf_ts].copy()
+            val_summary = discovery.summary.loc[created_conf_ts >= min_val_conf_ts].copy()
+        else:
+            train_summary = discovery.summary.copy()
+            val_summary = discovery.summary.copy()
+        train_summary_scope = f"split_scoped:createdConfirmationTimestamp<{min_val_conf_ts}"
+        val_summary_scope = f"split_scoped:createdConfirmationTimestamp>={min_val_conf_ts}"
 
     train_surviving = assert_interval_purging(train_raw, val_raw, seq_length=seq_length)
     purged_count = int(len(train_raw) - len(train_surviving))
@@ -713,11 +728,11 @@ def run_real(discovery_dir: str, validation_dir: str | None, holdout_dir: str | 
     train_scaler = fit_train_scalers(train_cont)
     train_results = {
         "R5A": r5a_baseline(train_surviving),
-        "R5B": r5b_dtfx_ablation(train_surviving, discovery.summary),
+        "R5B": r5b_dtfx_ablation(train_surviving, train_summary, train_summary_scope),
     }
     validation_results = {
         "R5A": r5a_baseline(val_raw),
-        "R5B": r5b_dtfx_ablation(val_raw, val_summary),
+        "R5B": r5b_dtfx_ablation(val_raw, val_summary, val_summary_scope),
     }
     frozen_model = fit_r5c_model(
         train_surviving, val_raw, train_cont, val_cont, train_scaler
@@ -800,7 +815,7 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
         row.update({
             "observation_id": observation_ids[index],
             "source_timestamp": timestamp,
-            "observation_timestamp": timestamp,
+            "observation_timestamp": timestamp + 60_000,
             "open": 100.0 + index * 0.1,
             "high": 101.0 + index * 0.1,
             "low": 99.0 + index * 0.1,
@@ -811,8 +826,8 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
             "data_quality": "VALID",
         })
         for key in ML1_CONFIG_D_KEYS:
-            row[key] = float((index % 17) + 1) / 10.0
-            row[f"valid_{key}"] = "True"
+            row[key] = 0.0 if key == "IsDiscontinuity" else float((index % 17) + 1) / 10.0
+            row[f"valid_{key}"] = "true"
         for timeframe in ("3m", "5m"):
             candle_open = 100.0 + index * 0.1
             candle_close = candle_open + (0.25 if index % 2 == 0 else -0.25)
@@ -836,6 +851,7 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
     strategy_rows = []
     for event_index, confirmation_bar in enumerate(ev_bars):
         direction = 1 if event_index % 2 == 0 else -1
+        conf_ts = base_ts + confirmation_bar * 60_000
         representation = {column: "0" for column in V5_1_REPRESENTATION_COLUMNS}
         representation.update({
             "tierA_observation_id": observation_ids[confirmation_bar],
@@ -844,12 +860,12 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
             "tierA_exhaustion_20": "0.1", "tierA_exhaustion_20_valid": "1",
             "tierA_vcs_ratio_360": str(0.5 + event_index * 0.01),
             "tierA_vcs_zscore_360": str(event_index * 0.1),
-            "tierA_vcs_regime_360": "NORMAL", "tierA_vcs_valid": "1",
+            "tierA_vcs_regime_360": "1", "tierA_vcs_valid": "1",
             "tierA_vam_center_dist_atr": str(direction * 0.2),
             "tierA_vam_slope_3_atr": str(direction * 0.1),
             "tierA_vam_efficiency": "0.5", "tierA_vam_adx_14": "20",
             "tierA_vam_di_spread_14": str(direction * 5),
-            "tierA_vam_rsi_14": "55", "tierA_vam_trend": "UP" if direction > 0 else "DOWN",
+            "tierA_vam_rsi_14": "55", "tierA_vam_trend": "1" if direction > 0 else "-1",
             "tierA_vam_valid": "1",
             "tierA_sma_20_dist_atr": str(direction * 0.2),
             "tierA_sma_50_dist_atr": str(direction * 0.3),
@@ -866,8 +882,8 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
             "v5_event_id": f"EV_{symbol}_{event_index}",
             "v5_phl_zone_id": f"ZONE_{symbol}_{event_index}",
             "v5_phl_retest_episode_id": f"EP_{symbol}_{event_index}",
-            "v5_phl_timeframe": "1m", "v5_phl_zone_side": "DEMAND" if direction > 0 else "SUPPLY",
-            "v5_phl_direction": "BULL" if direction > 0 else "BEAR",
+            "v5_phl_timeframe": "1m", "v5_phl_zone_side": "PHL_BUY_ZONE" if direction > 0 else "PHL_SELL_ZONE",
+            "v5_phl_direction": "bull" if direction > 0 else "bear",
             "v5_phl_zone_top": "101", "v5_phl_zone_bot": "99",
             "v5_phl_zone_width_atr": "2", "v5_phl_retest_count": "1",
             "v5_phl_zone_age_base_bars": "10", "v5_phl_zone_age_native_bars": "10",
@@ -875,23 +891,22 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
             "v5_close_depth_norm_raw": "0.1", "v5_close_depth_norm_clamped": "0.1",
             "v5_entry_confirmation": "1", "v5_entry_confirmation_score": "1",
             "v5_confirmation_bar_index": str(confirmation_bar),
-            "v5_confirmation_timestamp": str(base_ts + confirmation_bar * 60_000),
+            "v5_confirmation_timestamp": str(conf_ts),
             "v5_best_overlap_ds_zone_id": "", "v5_best_overlap_ds_timeframe": "",
         })
         representation_rows.append(representation)
         strategy = {
             "symbol": symbol,
             "timeframe": "1m",
-            "event_role": "ENTRY_CANDIDATE",
-            "outcome_eligible": "True",
+            "event_role": "TRADE_CANDIDATE",
+            "outcome_eligible": "true",
             **representation,
         }
-        timestamp = base_ts + confirmation_bar * 60_000
         strategy.update({
             "entry_bar_index": str(confirmation_bar + 1),
-            "entry_time": str(timestamp + 60_000), "entry_price": "100",
+            "entry_time": str(conf_ts + 60_000), "entry_price": "100",
             "atr_at_confirmation": "1", "stop_price": "99", "target_price": "102",
-            "phl_leg_terminal_bar_index": "", "phl_leg_terminal_reason": "",
+            "phl_leg_terminal_bar_index": "", "phl_leg_terminal_reason": "NONE",
             "observation_cutoff_bar_index": str(confirmation_bar + 5),
         })
         for horizon in HORIZONS:
@@ -899,15 +914,80 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
             strategy.update({
                 f"exit_price_{horizon}": "101" if outcome > 0 else "99",
                 f"net_r_{horizon}": str(outcome),
-                f"outcome_{horizon}": "WIN" if outcome > 0 else "LOSS",
+                f"outcome_{horizon}": "TARGET_HIT" if outcome > 0 else "STOP_HIT",
                 f"resolved_bar_index_{horizon}": str(confirmation_bar + min(horizon, 5)),
-                f"censored_{horizon}": "0", f"censor_reason_{horizon}": "",
+                f"censored_{horizon}": "0", f"censor_reason_{horizon}": "NONE",
             })
         strategy_rows.append(strategy)
 
+    zone_bars = [max(1, bar - 5) for bar in ev_bars]
+    lifecycle_rows = []
+    summary_rows = []
+    for z_idx, created_bar in enumerate(zone_bars):
+        created_ts = base_ts + created_bar * 60_000
+        terminal_bar = created_bar + 3
+        terminal_ts = base_ts + terminal_bar * 60_000
+        z_id = f"DTFX_{symbol}_{z_idx}"
+        lifecycle_rows.extend([
+            {
+                "lifecycleId": f"LC_{symbol}_{z_idx}_C", "zoneId": z_id, "symbol": symbol,
+                "source": "DTFX_STRICTCBC", "zoneTimeframe": "5m", "zoneSide": "DEMAND",
+                "zoneDirection": "bull", "eventType": "CREATED", "eventDirection": "bull",
+                "zoneActivity": "ACTIVE", "eventRole": "STRUCTURAL_CONTEXT",
+                "outcomeEligible": "false", "retestCount": "0", "retestEpisodeId": "",
+                "zoneTop": "101", "zoneBot": "99",
+                "createdSourceTimestamp": str(created_ts),
+                "createdConfirmationTimestamp": str(created_ts),
+                "confirmationTimestamp": str(created_ts),
+                "createdBaseBarIndex": str(created_bar), "confirmationBaseBarIndex": str(created_bar),
+                "createdNativeBarIndex": str(created_bar), "confirmationNativeBarIndex": str(created_bar),
+                "zoneAgeBaseBars": "0", "zoneAgeNativeBars": "0",
+                "touchDepthNormRaw": "0", "touchDepthNormClamped": "0",
+                "closeDepthNormRaw": "0", "closeDepthNormClamped": "0",
+                "atr14Valid": "true", "zoneWidthAtr": "2",
+                "supersededByZoneId": "", "phlLegId": "",
+                "mitigationStatus": "UNMITIGATED", "isMitigated": "false",
+                "mitigatedBaseBarIndex": "", "mitigatedTimestamp": "",
+                "mitigationDepthRaw": "", "bodyMitigationPrice": "", "mitigationThreshold": "0.5",
+            },
+            {
+                "lifecycleId": f"LC_{symbol}_{z_idx}_M", "zoneId": z_id, "symbol": symbol,
+                "source": "DTFX_STRICTCBC", "zoneTimeframe": "5m", "zoneSide": "DEMAND",
+                "zoneDirection": "bull", "eventType": "MITIGATED", "eventDirection": "bull",
+                "zoneActivity": "COMPLETED_MITIGATED", "eventRole": "STRUCTURAL_CONTEXT",
+                "outcomeEligible": "false", "retestCount": "0", "retestEpisodeId": "",
+                "zoneTop": "101", "zoneBot": "99",
+                "createdSourceTimestamp": str(created_ts),
+                "createdConfirmationTimestamp": str(created_ts),
+                "confirmationTimestamp": str(terminal_ts),
+                "createdBaseBarIndex": str(created_bar), "confirmationBaseBarIndex": str(terminal_bar),
+                "createdNativeBarIndex": str(created_bar), "confirmationNativeBarIndex": str(terminal_bar),
+                "zoneAgeBaseBars": str(terminal_bar - created_bar),
+                "zoneAgeNativeBars": str(terminal_bar - created_bar),
+                "touchDepthNormRaw": "0.6", "touchDepthNormClamped": "0.6",
+                "closeDepthNormRaw": "0.6", "closeDepthNormClamped": "0.6",
+                "atr14Valid": "true", "zoneWidthAtr": "2",
+                "supersededByZoneId": "", "phlLegId": "",
+                "mitigationStatus": "MITIGATED", "isMitigated": "true",
+                "mitigatedBaseBarIndex": str(terminal_bar), "mitigatedTimestamp": str(terminal_ts),
+                "mitigationDepthRaw": "0.6", "bodyMitigationPrice": "99.8", "mitigationThreshold": "0.5",
+            },
+        ])
+        summary_rows.append({
+            "zoneId": z_id, "symbol": symbol, "phlLegId": "", "zoneTimeframe": "5m",
+            "zoneSide": "DEMAND", "zoneDirection": "bull", "zoneTop": "101", "zoneBot": "99",
+            "fib05": "100", "createdBaseBarIndex": str(created_bar),
+            "createdConfirmationTimestamp": str(created_ts),
+            "terminalBaseBarIndex": str(terminal_bar), "terminalTimestamp": str(terminal_ts),
+            "retestCountWithinLeg": "0", "mitigation_status": "MITIGATED",
+            "is_mitigated": "true", "mitigated_base_bar_index": str(terminal_bar),
+            "mitigated_timestamp": str(terminal_ts), "mitigation_depth_raw": "0.6",
+            "mitigation_threshold": "0.5", "termination_reason": "COMPLETED_MITIGATED",
+        })
+
     continuous = pd.DataFrame(continuous_rows, columns=CONTINUOUS_COLUMNS)
-    lifecycle = pd.DataFrame(columns=V5_1_ZONE_LIFECYCLE_COLUMNS)
-    summary = pd.DataFrame(columns=V5_1_DTFX_ZONE_SUMMARY_COLUMNS)
+    lifecycle = pd.DataFrame(lifecycle_rows, columns=V5_1_ZONE_LIFECYCLE_COLUMNS)
+    summary = pd.DataFrame(summary_rows, columns=V5_1_DTFX_ZONE_SUMMARY_COLUMNS)
     representation = pd.DataFrame(representation_rows, columns=V5_1_REPRESENTATION_COLUMNS)
     strategy = pd.DataFrame(strategy_rows, columns=V5_1_STRATEGY_EVENT_COLUMNS)
     file_frames = {
@@ -920,7 +1000,6 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
     for filename, frame in file_frames.items():
         frame.to_csv(folder / filename, index=False)
     checksums = {filename: sha256_file(folder / filename) for filename in file_frames}
-    start_timestamp = base_ts + warmup_count * 60_000
     manifest = {
         "datasetVersion": 5,
         "representationSchemaVersion": "MLR1_REPRESENTATION_V5_1",
@@ -932,9 +1011,9 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
             "candidateAccounting": {"crossLegOutcomeCount": 0},
             "dtfxReducerSummary": {
                 "crossLegLifecycleOrOutcomeCount": 0,
-                "totalZonesCreated": 0,
+                "totalZonesCreated": len(summary_rows),
                 "zonesCompletedBrokenBeforeBoundary": 0,
-                "zonesCompletedMitigated": 0,
+                "zonesCompletedMitigated": len(summary_rows),
                 "zonesCensoredByLegEnded": 0,
                 "zonesCensoredByGapReset": 0,
                 "zonesCensoredByEviction": 0,
@@ -945,7 +1024,7 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
             "warmupCandleCount": warmup_count,
             "warmupMode": "FEATURE_MTF_ONLY" if warmup_count else "NONE",
         },
-        "startTimestamp": start_timestamp,
+        "startTimestamp": base_ts,
         "fileChecksums": checksums,
     }
     (folder / f"{symbol}_Manifest.json").write_text(
@@ -975,6 +1054,8 @@ def main() -> int:
     args, _ = parser.parse_known_args()
 
     if args.run_synthetic_tests:
+        _require(_direction_sign(1) == 1 and _direction_sign("1") == 1 and _direction_sign(-1) == -1 and _direction_sign("-1") == -1,
+                 "Numeric tierA_vam_trend _direction_sign check failed")
         count = e2_synthetic_negative_tests()
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -994,7 +1075,7 @@ def main() -> int:
                 train_frac=0.5, seq_length=5,
             )
             _require(result["holdout_executed"], "Synthetic R5 Holdout flow did not execute")
-        print(f"E2D synthetic negative tests passed: {count}/10")
+        print(f"E2D synthetic negative tests passed: {count}/13")
         print("R5 full pipeline synthetic end-to-end dry-run: PASSED (no real metrics fabricated)")
         return 0
 

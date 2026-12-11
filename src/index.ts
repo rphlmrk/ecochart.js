@@ -39,6 +39,7 @@ import { TimeframeResampler } from './data/TimeframeResampler';
 import type { RawSourceTimestampBounds } from './indicators/mlr1/dataset/ObservationBackbone';
 export { alertManager } from './alerts/AlertManager';
 import { AIExporter } from './data/AIExporter';
+import { getV51FileNames } from './indicators/mlr1/pipeline/V5CsvSerializer';
 import {
     StreamingDatasetExporter,
     exportV51BrowserToFolderOrOpfs,
@@ -186,41 +187,92 @@ export async function exportV51SplitToFolderOrOpfs(params: {
         : 0;
     const warmupContract = warmupCandleCount > 0 ? 'FEATURE_MTF_ONLY' : 'NONE';
 
-    const result = await exportV51SplitToSinks({
-        rawCandleBuffer: params.rawCandleBuffer,
-        symbol: params.symbol,
-        interval: params.interval,
-        intervalMs: params.intervalMs,
-        splitTimestampInclusive: params.splitTimestampInclusive,
-        discoverySink,
-        holdoutSink,
-        holdoutWarmupMode: params.holdoutWarmupMode,
-        maxWarmupCandles: params.maxWarmupCandles,
-        include3m5mMtf: params.include3m5mMtf,
-        requireContiguous: params.requireContiguous,
-        requireFullAudit: params.requireFullAudit,
-        buildTimestamp: params.buildTimestamp,
-        onProgress: params.onProgress,
-        sourceTimestampBounds: params.sourceTimestampBounds,
-        signal: params.signal,
-        onBeforeCommit: requirePositiveWarmup
-            ? async () => {
-                if (warmupContract !== 'FEATURE_MTF_ONLY' ||
-                    warmupCandleCount <= 0 ||
-                    warmupCandleCount > 1050) {
-                    throw new Error(
-                        'V5.1 Production Holdout Guard: positive warm-up must be FEATURE_MTF_ONLY and contain 1..1050 candles.'
-                    );
+    let result: Awaited<ReturnType<typeof exportV51SplitToSinks>>;
+    try {
+        result = await exportV51SplitToSinks({
+            rawCandleBuffer: params.rawCandleBuffer,
+            symbol: params.symbol,
+            interval: params.interval,
+            intervalMs: params.intervalMs,
+            splitTimestampInclusive: params.splitTimestampInclusive,
+            discoverySink,
+            holdoutSink,
+            holdoutWarmupMode: params.holdoutWarmupMode,
+            maxWarmupCandles: params.maxWarmupCandles,
+            include3m5mMtf: params.include3m5mMtf,
+            requireContiguous: params.requireContiguous,
+            requireFullAudit: params.requireFullAudit,
+            buildTimestamp: params.buildTimestamp,
+            onProgress: params.onProgress,
+            sourceTimestampBounds: params.sourceTimestampBounds,
+            signal: params.signal,
+            onBeforeCommit: requirePositiveWarmup
+                ? async () => {
+                    if (warmupContract !== 'FEATURE_MTF_ONLY' ||
+                        warmupCandleCount <= 0 ||
+                        warmupCandleCount > 1050) {
+                        throw new Error(
+                            'V5.1 Production Holdout Guard: positive warm-up must be FEATURE_MTF_ONLY and contain 1..1050 candles.'
+                        );
+                    }
+                    const warmupStartTimestamp = params.rawCandleBuffer[warmStartIndex * 6];
+                    if (includeMtf && warmupStartTimestamp % 900_000 !== 0) {
+                        throw new Error(
+                            'V5.1 Production Holdout Guard: warm-up start is not aligned to a 900_000 ms UTC boundary.'
+                        );
+                    }
                 }
-                const warmupStartTimestamp = params.rawCandleBuffer[warmStartIndex * 6];
-                if (includeMtf && warmupStartTimestamp % 900_000 !== 0) {
-                    throw new Error(
-                        'V5.1 Production Holdout Guard: warm-up start is not aligned to a 900_000 ms UTC boundary.'
-                    );
+                : undefined
+        });
+
+        if (destinationType === 'opfs') {
+            if (typeof document === 'undefined') {
+                throw new Error('V5.1 Split Export requires Chrome/Edge folder picker (DOM unavailable for browser download fallback).');
+            }
+            const fileNames = getV51FileNames(params.symbol, params.interval);
+            const orderedNames = [
+                fileNames.manifestFileName,
+                fileNames.continuousFileName,
+                fileNames.lifecycleFileName,
+                fileNames.dtfxZoneSummaryFileName,
+                fileNames.representationFileName,
+                fileNames.strategyEventsFileName
+            ];
+            const splitTargets: ReadonlyArray<readonly ['Discovery' | 'Holdout', any]> = [
+                ['Discovery', discoveryHandle],
+                ['Holdout', holdoutHandle]
+            ];
+            for (const [splitTag, folderHandle] of splitTargets) {
+                for (const name of orderedNames) {
+                    const fileHandle = await folderHandle.getFileHandle(name);
+                    const diskFile: File = await fileHandle.getFile();
+                    const url = URL.createObjectURL(diskFile);
+                    const anchor = document.createElement('a');
+                    anchor.href = url;
+                    anchor.download = `${splitTag}__${name}`;
+                    document.body.appendChild(anchor);
+                    anchor.click();
+                    setTimeout(() => {
+                        if (anchor.parentNode) document.body.removeChild(anchor);
+                        URL.revokeObjectURL(url);
+                    }, 1500);
+                    await new Promise(resolve => setTimeout(resolve, 250));
                 }
             }
-            : undefined
-    });
+            setTimeout(() => {
+                if (typeof parentHandle?.removeEntry === 'function') {
+                    parentHandle.removeEntry(discoveryFolderName, { recursive: true }).catch(() => { });
+                    parentHandle.removeEntry(holdoutFolderName, { recursive: true }).catch(() => { });
+                }
+            }, 10_000);
+        }
+    } catch (err) {
+        if (typeof parentHandle?.removeEntry === 'function') {
+            await parentHandle.removeEntry(discoveryFolderName, { recursive: true }).catch(() => { });
+            await parentHandle.removeEntry(holdoutFolderName, { recursive: true }).catch(() => { });
+        }
+        throw err;
+    }
 
     return Object.freeze({
         result,
@@ -5171,7 +5223,9 @@ export class WorkspaceManager {
                         onProgress: onExportProgress
                     });
                     if (loadingDetail) {
-                        loadingDetail.textContent = `Discovery and Holdout exported. Holdout warm-up: ${splitResult.result.warmupCandleCount} candles (${splitResult.result.warmupContract}).`;
+                        loadingDetail.textContent = splitResult.destinationType === 'opfs'
+                            ? `Folder picker unavailable; Discovery__* & Holdout__* downloaded to browser Downloads (use Chrome/Edge folder picker for sub-folders). Holdout warm-up: ${splitResult.result.warmupCandleCount} candles (${splitResult.result.warmupContract}).`
+                            : `Exported '${splitResult.discoveryFolderName}' & '${splitResult.holdoutFolderName}'. Holdout warm-up: ${splitResult.result.warmupCandleCount} candles (${splitResult.result.warmupContract}).`;
                     }
                     console.info('V5.1 split export complete:', splitResult);
                 } else {

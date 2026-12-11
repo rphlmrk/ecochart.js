@@ -21,6 +21,57 @@ def _require(condition: bool, message: str) -> None:
         raise ValueError(message)
 
 
+def coerce_bool_series(
+    values: pd.Series,
+    name: str,
+    default: bool | None = None,
+) -> pd.Series:
+    """Strictly coerce TS CSV / pandas booleans ('true'/'false', 'True'/'False', '0'/'1', bool)."""
+    parsed: list[bool] = []
+    for value in values:
+        if isinstance(value, (bool, np.bool_)):
+            parsed.append(bool(value))
+            continue
+        if isinstance(value, (int, np.integer)):
+            if value == 1:
+                parsed.append(True)
+                continue
+            if value == 0:
+                parsed.append(False)
+                continue
+            raise ValueError(f"Invalid boolean value in {name}: {value!r}")
+        if isinstance(value, (float, np.floating)):
+            if np.isnan(value):
+                if default is None:
+                    raise ValueError(f"Missing boolean value in {name}")
+                parsed.append(default)
+                continue
+            if value == 1.0:
+                parsed.append(True)
+                continue
+            if value == 0.0:
+                parsed.append(False)
+                continue
+            raise ValueError(f"Invalid boolean value in {name}: {value!r}")
+        if value is None or pd.isna(value):
+            if default is None:
+                raise ValueError(f"Missing boolean value in {name}")
+            parsed.append(default)
+            continue
+        text = str(value).strip().lower()
+        if text in {"true", "1", "1.0"}:
+            parsed.append(True)
+        elif text in {"false", "0", "0.0"}:
+            parsed.append(False)
+        elif text in {"", "nan", "none", "<na>"}:
+            if default is None:
+                raise ValueError(f"Missing boolean value in {name}")
+            parsed.append(default)
+        else:
+            raise ValueError(f"Invalid boolean value in {name}: {value!r}")
+    return pd.Series(parsed, index=values.index, dtype=bool)
+
+
 ML1_CONFIG_D_KEYS = (
     "ATR14_to_ATR20", "ATR_14", "ATR_14_Normalized", "ATR_20",
     "ATR_20_Normalized", "BB_PctB_20", "BB_Width_20", "BodySize",
@@ -276,19 +327,27 @@ def audit_v51_folder(dataset_dir: str | Path, split_name: str = "Discovery",
         _require(not frame.columns.duplicated().any(), f"Duplicate headers in {name}")
 
     for key in ML1_CONFIG_D_KEYS:
+        raw_text = continuous[key].astype(str).str.strip()
         vals = pd.to_numeric(continuous[key], errors="coerce")
-        valid = continuous[f"valid_{key}"].astype(str).isin(("True", "False"))
-        _require(valid.all(), f"Invalid boolean validity mask at valid_{key}")
-        finite_valid = np.isfinite(vals[continuous[f"valid_{key}"].astype(str).eq("True")].astype(float))
-        _require(finite_valid.all(), f"Non-finite value marked valid for {key}")
-        invalid_mask = continuous[f"valid_{key}"].astype(str).eq("False")
-        bad_invalid = vals[invalid_mask].notna() & ~np.isfinite(vals[invalid_mask].astype(float))
-        _require(True, "Invalid-cell type validation is completed by preprocessing")
+        valid_mask = coerce_bool_series(continuous[f"valid_{key}"], f"valid_{key}", default=None)
+        valid_arr = valid_mask.to_numpy(dtype=bool)
+        vals_arr = vals.to_numpy(dtype=np.float64)
+        _require(
+            bool(np.all(np.isfinite(vals_arr[valid_arr]))),
+            f"Non-finite or empty value marked valid for {key}",
+        )
+        invalid_non_empty = (~valid_arr) & (raw_text.to_numpy() != "")
+        bad_invalid = invalid_non_empty & (~np.isfinite(vals_arr))
+        _require(
+            not bool(np.any(bad_invalid)),
+            f"Non-empty non-finite invalid cell for {key}",
+        )
 
     rep_ids = representation["v5_event_id"]
     ev_ids = strategy["v5_event_id"]
     _require(rep_ids.notna().all() and ev_ids.notna().all(), "Null v5_event_id")
     _require(rep_ids.astype(str).str.strip().ne("").all(), "Blank v5_event_id")
+    _require(ev_ids.astype(str).str.strip().ne("").all(), "Blank StrategyEvents v5_event_id")
     _require(rep_ids.is_unique and ev_ids.is_unique, "Duplicate v5_event_id")
     _require(set(rep_ids.astype(str)) == set(ev_ids.astype(str)),
              "Representation/Strategy v5_event_id set mismatch")
@@ -309,6 +368,7 @@ def audit_v51_folder(dataset_dir: str | Path, split_name: str = "Discovery",
     cutoff = pd.to_numeric(strategy["observation_cutoff_bar_index"], errors="raise").to_numpy(dtype=np.int64)
     _require(np.all(conf >= 0) and np.all(cutoff >= conf) and np.all(conf < len(continuous)),
              "Invalid confirmation/cutoff intervals")
+    strategy["v5_confirmation_bar_index"] = conf
     strategy = strategy.sort_values(["v5_confirmation_bar_index", "v5_event_id"], kind="mergesort").reset_index(drop=True)
     representation = representation.set_index("v5_event_id").loc[strategy["v5_event_id"]].reset_index()[list(V5_1_REPRESENTATION_COLUMNS)]
 
@@ -319,7 +379,6 @@ def audit_v51_folder(dataset_dir: str | Path, split_name: str = "Discovery",
     _require(not summary["zoneId"].isna().any() and summary["zoneId"].is_unique,
              "Missing or duplicate DtfxZoneSummary zoneId")
 
-    counts = summary["termination_reason"].value_counts(dropna=False).to_dict()
     reducer = accounting.get("dtfxReducerSummary", {})
     _require(int(len(summary)) == int(reducer.get("totalZonesCreated", len(summary))),
              "Summary row count != reducer totalZonesCreated")
@@ -337,21 +396,42 @@ def audit_v51_folder(dataset_dir: str | Path, split_name: str = "Discovery",
     holdout_warmup = manifest.get("v5PipelineSettings", {}).get("warmupCandleCount", 0)
     warmup_mode = manifest.get("v5PipelineSettings", {}).get("warmupMode", "NONE")
     if split_name.lower() == "holdout":
-        _require(warmup_mode == "FEATURE_MTF_ONLY" and 0 < holdout_warmup <= 1050,
-                 "Holdout positive warm-up contract is missing")
-        start_timestamp = manifest.get("startTimestamp")
-        warmup_mask = continuous["observation_timestamp"].astype(np.int64) < int(start_timestamp)
-        warmup_bars = continuous.loc[warmup_mask]
-        warmup_ids = set(strategy.loc[
-            strategy["v5_confirmation_timestamp"] < int(start_timestamp),
-            "v5_event_id",
-        ].astype(str))
-        _require(len(warmup_ids) == 0, "Warm-up bars produced scored Holdout candidates")
-        zone_ids = set(lifecycle.loc[
-            lifecycle["createdSourceTimestamp"] < int(start_timestamp),
-            "zoneId",
-        ].astype(str))
-        _require(len(zone_ids) == 0, "Warm-up bars produced Holdout teacher zones")
+        _require(
+            isinstance(holdout_warmup, (int, np.integer))
+            and not isinstance(holdout_warmup, bool)
+            and warmup_mode == "FEATURE_MTF_ONLY"
+            and 0 < int(holdout_warmup) <= 1050,
+            "Holdout positive warm-up contract is missing",
+        )
+        start_timestamp_raw = manifest.get("startTimestamp")
+        _require(start_timestamp_raw is not None, "Holdout manifest missing startTimestamp")
+        start_timestamp = int(start_timestamp_raw)
+        _require(not continuous.empty, "Holdout Continuous_Observations is empty")
+        cont_source_ts = pd.to_numeric(continuous["source_timestamp"], errors="raise")
+        _require(
+            int(cont_source_ts.min()) >= start_timestamp,
+            "Holdout Continuous_Observations contains pre-startTimestamp source rows",
+        )
+        if not strategy.empty:
+            strat_conf_ts = pd.to_numeric(strategy["v5_confirmation_timestamp"], errors="raise")
+            _require(
+                int(strat_conf_ts.min()) >= start_timestamp,
+                "Warm-up bars produced scored Holdout candidates",
+            )
+        if not lifecycle.empty:
+            life_src_ts = pd.to_numeric(lifecycle["createdSourceTimestamp"], errors="raise")
+            _require(
+                int(life_src_ts.min()) >= start_timestamp,
+                "Warm-up bars produced Holdout teacher zones",
+            )
+        if int(holdout_warmup) >= 14:
+            atr_valid = coerce_bool_series(continuous["valid_ATR_14"], "valid_ATR_14", default=None)
+            first_disc = pd.to_numeric(continuous["IsDiscontinuity"].iloc[0], errors="coerce")
+            if not np.isfinite(first_disc) or float(first_disc) == 0.0:
+                _require(
+                    bool(atr_valid.iloc[0]),
+                    "First Holdout continuous row is not ATR_14-warmed despite warmupCandleCount >= 14",
+                )
 
     return E2AuditResult(root, manifest, continuous, representation, strategy, lifecycle, summary)
 
@@ -404,9 +484,9 @@ def fit_train_scalers(frame: pd.DataFrame) -> TrainOnlyScaler:
     valid_counts: dict[str, int] = {}
     invalid_counts: dict[str, int] = {}
     for key in ML1_CONFIG_D_KEYS:
-        validity = frame[f"valid_{key}"].astype(str).eq("True")
+        validity = coerce_bool_series(frame[f"valid_{key}"], f"valid_{key}", default=None)
         raw = pd.to_numeric(frame[key], errors="coerce").to_numpy(dtype=np.float64, copy=True)
-        raw_valid = raw[validity.to_numpy()]
+        raw_valid = raw[validity.to_numpy(dtype=bool)]
         raw_valid = raw_valid[np.isfinite(raw_valid)]
         valid_counts[key] = int(len(raw_valid))
         invalid_counts[key] = int(len(frame) - len(raw_valid))
@@ -423,7 +503,7 @@ def transform_train_only(frame: pd.DataFrame, scaler: TrainOnlyScaler) -> np.nda
     values = np.zeros((len(frame), len(ML1_CONFIG_D_KEYS)), dtype=np.float64)
     valid_mask = np.zeros_like(values, dtype=bool)
     for col_idx, key in enumerate(ML1_CONFIG_D_KEYS):
-        valid = frame[f"valid_{key}"].astype(str).eq("True").to_numpy()
+        valid = coerce_bool_series(frame[f"valid_{key}"], f"valid_{key}", default=None).to_numpy(dtype=bool)
         raw = pd.to_numeric(frame[key], errors="coerce").to_numpy(dtype=np.float64, copy=True)
         raw[~np.isfinite(raw)] = np.nan
         raw[~valid] = np.nan
@@ -433,6 +513,311 @@ def transform_train_only(frame: pd.DataFrame, scaler: TrainOnlyScaler) -> np.nda
         values[:, col_idx] = mapped
         valid_mask[:, col_idx] = valid & np.isfinite(raw)
     return values
+
+
+def build_synthetic_v51_folder(
+    folder: str | Path,
+    symbol: str,
+    n_cont: int,
+    base_ts: int,
+    warmup_count: int,
+    ev_bars: Sequence[int],
+    zone_prefix: str | None = None,
+) -> Path:
+    """Create a TS-faithful 6-file V5.1 folder on disk for synthetic tests."""
+    root = Path(folder)
+    root.mkdir(parents=True, exist_ok=True)
+    prefix = zone_prefix or symbol
+    observation_ids = [f"OBS_{symbol}_{index}" for index in range(n_cont)]
+    continuous_rows = []
+    for index in range(n_cont):
+        timestamp = base_ts + index * 60_000
+        row = {column: "" for column in CONTINUOUS_COLUMNS}
+        row.update({
+            "observation_id": observation_ids[index],
+            "source_timestamp": timestamp,
+            "observation_timestamp": timestamp + 60_000,
+            "open": 100.0 + index * 0.1,
+            "high": 101.0 + index * 0.1,
+            "low": 99.0 + index * 0.1,
+            "close": 100.2 + index * 0.1,
+            "volume": 10.0 + index,
+            "symbol": symbol,
+            "timeframe": "1m",
+            "data_quality": "VALID",
+        })
+        for key in ML1_CONFIG_D_KEYS:
+            row[key] = 0.0 if key == "IsDiscontinuity" else float((index % 17) + 1) / 10.0
+            row[f"valid_{key}"] = "true"
+        for timeframe in ("3m", "5m"):
+            candle_open = 100.0 + index * 0.1
+            candle_close = candle_open + (0.25 if index % 2 == 0 else -0.25)
+            row[f"context{timeframe}"] = json.dumps({
+                "timeframe": timeframe,
+                "isAvailable": True,
+                "availabilityStatus": "AVAILABLE_VALID",
+                "contextAgeMs": 0,
+                "lastCompletedCandle": {
+                    "open": candle_open,
+                    "high": max(candle_open, candle_close) + 0.1,
+                    "low": min(candle_open, candle_close) - 0.1,
+                    "close": candle_close,
+                    "volume": 10.0 + index,
+                },
+            }, sort_keys=True)
+            row[f"htf{timeframe}Diagnostic"] = "{}"
+        continuous_rows.append(row)
+
+    representation_rows = []
+    strategy_rows = []
+    for event_index, confirmation_bar in enumerate(ev_bars):
+        direction = 1 if event_index % 2 == 0 else -1
+        conf_ts = base_ts + confirmation_bar * 60_000
+        representation = {column: "0" for column in V5_1_REPRESENTATION_COLUMNS}
+        representation.update({
+            "tierA_observation_id": observation_ids[confirmation_bar],
+            "tierA_atr_14": str(1.0 + event_index * 0.01),
+            "tierA_exhaustion_14": "0.1", "tierA_exhaustion_14_valid": "1",
+            "tierA_exhaustion_20": "0.1", "tierA_exhaustion_20_valid": "1",
+            "tierA_vcs_ratio_360": str(0.5 + event_index * 0.01),
+            "tierA_vcs_zscore_360": str(event_index * 0.1),
+            "tierA_vcs_regime_360": "1", "tierA_vcs_valid": "1",
+            "tierA_vam_center_dist_atr": str(direction * 0.2),
+            "tierA_vam_slope_3_atr": str(direction * 0.1),
+            "tierA_vam_efficiency": "0.5", "tierA_vam_adx_14": "20",
+            "tierA_vam_di_spread_14": str(direction * 5),
+            "tierA_vam_rsi_14": "55", "tierA_vam_trend": "1" if direction > 0 else "-1",
+            "tierA_vam_valid": "1",
+            "tierA_sma_20_dist_atr": str(direction * 0.2),
+            "tierA_sma_50_dist_atr": str(direction * 0.3),
+            "tierA_sma_200_dist_atr": str(direction * 0.4),
+            "tierA_sma_20_above_50": "1" if direction > 0 else "0",
+            "tierA_sma_50_above_200": "1" if direction > 0 else "0",
+            "tierA_sma_valid": "1",
+            "tierA_macd_line_atr": str(direction * 0.2),
+            "tierA_macd_signal_atr": "0",
+            "tierA_macd_hist_atr": str(direction * (0.1 + event_index * 0.01)),
+            "tierA_macd_valid": "1",
+            "tierA_bb_width_20": str(0.5 + event_index * 0.02),
+            "tierA_bb_pctb_20": str(0.35 + event_index * 0.01), "tierA_bb_valid": "1",
+            "tierA_context_3m_available": "1", "tierA_context_3m_status": "AVAILABLE_VALID",
+            "tierA_context_5m_available": "1", "tierA_context_5m_status": "AVAILABLE_VALID",
+            "v5_event_id": f"EV_{prefix}_{event_index}",
+            "v5_phl_zone_id": f"PHL_{prefix}_{event_index}",
+            "v5_phl_retest_episode_id": f"EP_{prefix}_{event_index}",
+            "v5_phl_timeframe": "1m",
+            "v5_phl_zone_side": "PHL_BUY_ZONE" if direction > 0 else "PHL_SELL_ZONE",
+            "v5_phl_direction": "bull" if direction > 0 else "bear",
+            "v5_phl_zone_top": "101", "v5_phl_zone_bot": "99",
+            "v5_phl_zone_width_atr": "2", "v5_phl_retest_count": "1",
+            "v5_phl_zone_age_base_bars": "10", "v5_phl_zone_age_native_bars": "10",
+            "v5_touch_depth_norm_raw": "0.2", "v5_touch_depth_norm_clamped": "0.2",
+            "v5_close_depth_norm_raw": "0.1", "v5_close_depth_norm_clamped": "0.1",
+            "v5_entry_confirmation": "1", "v5_entry_confirmation_score": "1",
+            "v5_confirmation_bar_index": str(confirmation_bar),
+            "v5_confirmation_timestamp": str(conf_ts),
+            "v5_best_overlap_ds_zone_id": "", "v5_best_overlap_ds_timeframe": "",
+        })
+        representation_rows.append(representation)
+        strategy = {
+            "symbol": symbol,
+            "timeframe": "1m",
+            "event_role": "TRADE_CANDIDATE",
+            "outcome_eligible": "true",
+            **representation,
+            "entry_bar_index": str(confirmation_bar + 1),
+            "entry_time": str(conf_ts + 60_000),
+            "entry_price": "100",
+            "atr_at_confirmation": "1",
+            "stop_price": "99",
+            "target_price": "102",
+            "phl_leg_terminal_bar_index": "",
+            "phl_leg_terminal_reason": "NONE",
+            "observation_cutoff_bar_index": str(confirmation_bar + 5),
+        }
+        for horizon in (60, 120, 180):
+            outcome = 0.4 if event_index % 2 == 0 else -0.3
+            strategy.update({
+                f"exit_price_{horizon}": "101" if outcome > 0 else "99",
+                f"net_r_{horizon}": str(outcome),
+                f"outcome_{horizon}": "TARGET_HIT" if outcome > 0 else "STOP_HIT",
+                f"resolved_bar_index_{horizon}": str(confirmation_bar + min(horizon, 5)),
+                f"censored_{horizon}": "0",
+                f"censor_reason_{horizon}": "NONE",
+            })
+        strategy_rows.append(strategy)
+
+    zone_id = f"DTFX_{prefix}_ZONE_0"
+    created_bar = max(1, (ev_bars[0] if ev_bars else 10) - 5)
+    created_ts = base_ts + created_bar * 60_000
+    terminal_bar = created_bar + 4
+    terminal_ts = base_ts + terminal_bar * 60_000
+    lifecycle_rows = [
+        {
+            "lifecycleId": f"LC_{prefix}_0",
+            "zoneId": zone_id,
+            "symbol": symbol,
+            "source": "DTFX_STRICTCBC",
+            "zoneTimeframe": "5m",
+            "zoneSide": "DEMAND",
+            "zoneDirection": "bull",
+            "eventType": "CREATED",
+            "eventDirection": "bull",
+            "zoneActivity": "ACTIVE",
+            "eventRole": "STRUCTURAL_CONTEXT",
+            "outcomeEligible": "false",
+            "retestCount": "0",
+            "retestEpisodeId": "",
+            "zoneTop": "101",
+            "zoneBot": "99",
+            "createdSourceTimestamp": str(created_ts),
+            "createdConfirmationTimestamp": str(created_ts),
+            "confirmationTimestamp": str(created_ts),
+            "createdBaseBarIndex": str(created_bar),
+            "confirmationBaseBarIndex": str(created_bar),
+            "createdNativeBarIndex": str(created_bar),
+            "confirmationNativeBarIndex": str(created_bar),
+            "zoneAgeBaseBars": "0",
+            "zoneAgeNativeBars": "0",
+            "touchDepthNormRaw": "0",
+            "touchDepthNormClamped": "0",
+            "closeDepthNormRaw": "0",
+            "closeDepthNormClamped": "0",
+            "atr14Valid": "true",
+            "zoneWidthAtr": "2",
+            "supersededByZoneId": "",
+            "phlLegId": "",
+            "mitigationStatus": "UNMITIGATED",
+            "isMitigated": "false",
+            "mitigatedBaseBarIndex": "",
+            "mitigatedTimestamp": "",
+            "mitigationDepthRaw": "",
+            "bodyMitigationPrice": "",
+            "mitigationThreshold": "0.5",
+        },
+        {
+            "lifecycleId": f"LC_{prefix}_1",
+            "zoneId": zone_id,
+            "symbol": symbol,
+            "source": "DTFX_STRICTCBC",
+            "zoneTimeframe": "5m",
+            "zoneSide": "DEMAND",
+            "zoneDirection": "bull",
+            "eventType": "MITIGATED",
+            "eventDirection": "bull",
+            "zoneActivity": "COMPLETED_MITIGATED",
+            "eventRole": "STRUCTURAL_CONTEXT",
+            "outcomeEligible": "false",
+            "retestCount": "0",
+            "retestEpisodeId": "",
+            "zoneTop": "101",
+            "zoneBot": "99",
+            "createdSourceTimestamp": str(created_ts),
+            "createdConfirmationTimestamp": str(created_ts),
+            "confirmationTimestamp": str(terminal_ts),
+            "createdBaseBarIndex": str(created_bar),
+            "confirmationBaseBarIndex": str(terminal_bar),
+            "createdNativeBarIndex": str(created_bar),
+            "confirmationNativeBarIndex": str(terminal_bar),
+            "zoneAgeBaseBars": str(terminal_bar - created_bar),
+            "zoneAgeNativeBars": str(terminal_bar - created_bar),
+            "touchDepthNormRaw": "0.6",
+            "touchDepthNormClamped": "0.6",
+            "closeDepthNormRaw": "0.6",
+            "closeDepthNormClamped": "0.6",
+            "atr14Valid": "true",
+            "zoneWidthAtr": "2",
+            "supersededByZoneId": "",
+            "phlLegId": "",
+            "mitigationStatus": "MITIGATED",
+            "isMitigated": "true",
+            "mitigatedBaseBarIndex": str(terminal_bar),
+            "mitigatedTimestamp": str(terminal_ts),
+            "mitigationDepthRaw": "0.6",
+            "bodyMitigationPrice": "99.8",
+            "mitigationThreshold": "0.5",
+        },
+    ]
+    summary_rows = [
+        {
+            "zoneId": zone_id,
+            "symbol": symbol,
+            "phlLegId": "",
+            "zoneTimeframe": "5m",
+            "zoneSide": "DEMAND",
+            "zoneDirection": "bull",
+            "zoneTop": "101",
+            "zoneBot": "99",
+            "fib05": "100",
+            "createdBaseBarIndex": str(created_bar),
+            "createdConfirmationTimestamp": str(created_ts),
+            "terminalBaseBarIndex": str(terminal_bar),
+            "terminalTimestamp": str(terminal_ts),
+            "retestCountWithinLeg": "0",
+            "mitigation_status": "MITIGATED",
+            "is_mitigated": "true",
+            "mitigated_base_bar_index": str(terminal_bar),
+            "mitigated_timestamp": str(terminal_ts),
+            "mitigation_depth_raw": "0.6",
+            "mitigation_threshold": "0.5",
+            "termination_reason": "COMPLETED_MITIGATED",
+        }
+    ]
+
+    continuous = pd.DataFrame(continuous_rows, columns=CONTINUOUS_COLUMNS)
+    lifecycle = pd.DataFrame(lifecycle_rows, columns=V5_1_ZONE_LIFECYCLE_COLUMNS)
+    summary = pd.DataFrame(summary_rows, columns=V5_1_DTFX_ZONE_SUMMARY_COLUMNS)
+    representation = pd.DataFrame(representation_rows, columns=V5_1_REPRESENTATION_COLUMNS)
+    strategy = pd.DataFrame(strategy_rows, columns=V5_1_STRATEGY_EVENT_COLUMNS)
+    file_frames = {
+        f"{symbol}_Continuous_Observations.csv": continuous,
+        f"{symbol}_ZoneLifecycle.csv": lifecycle,
+        f"{symbol}_DtfxZoneSummary.csv": summary,
+        f"{symbol}_Representation_Features.csv": representation,
+        f"{symbol}_StrategyEvents.csv": strategy,
+    }
+    for filename, frame in file_frames.items():
+        frame.to_csv(root / filename, index=False)
+    checksums = {filename: _sha256(root / filename) for filename in file_frames}
+    manifest = {
+        "datasetVersion": 5,
+        "representationSchemaVersion": "MLR1_REPRESENTATION_V5_1",
+        "modelInputSchemaVersion": "MLR1_MODEL_INPUT_V5_1",
+        "lifecycleSchemaVersion": "MLR1_LIFECYCLE_V5_1",
+        "zoneSummarySchemaVersion": "MLR1_DTFX_ZONE_SUMMARY_V5_1",
+        "v51MitigationConfig": {"triggerRule": "BODY_FIB05"},
+        "v5OutcomeAndCensoringAccounting": {
+            "candidateAccounting": {"crossLegOutcomeCount": 0},
+            "dtfxReducerSummary": {
+                "crossLegLifecycleOrOutcomeCount": 0,
+                "totalZonesCreated": 1,
+                "zonesCompletedBrokenBeforeBoundary": 0,
+                "zonesCompletedMitigated": 1,
+                "zonesCensoredByLegEnded": 0,
+                "zonesCensoredByGapReset": 0,
+                "zonesCensoredByEviction": 0,
+                "zonesCensoredByEndOfStream": 0,
+            },
+        },
+        "v5PipelineSettings": {
+            "warmupCandleCount": warmup_count,
+            "warmupMode": "FEATURE_MTF_ONLY" if warmup_count else "NONE",
+        },
+        "startTimestamp": base_ts,
+        "fileChecksums": checksums,
+    }
+    (root / f"{symbol}_Manifest.json").write_text(
+        json.dumps(manifest, indent=2), encoding="utf-8"
+    )
+    return root
+
+
+def _rehash_manifest(folder: Path, symbol: str) -> None:
+    manifest_path = folder / f"{symbol}_Manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for filename in list(manifest["fileChecksums"].keys()):
+        manifest["fileChecksums"][filename] = _sha256(folder / filename)
+    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
 
 def e2_synthetic_negative_tests() -> int:
@@ -447,44 +832,153 @@ def e2_synthetic_negative_tests() -> int:
         else:
             raise AssertionError(f"Negative test did not reject: {name}")
 
-    with tempfile.NamedTemporaryFile(delete=False) as handle:
-        handle.write(b"manifested-content")
-        checksum_path = Path(handle.name)
-    reject("checksum mismatch", lambda: _require(
-        _sha256(checksum_path) == "different-digest", "checksum mismatch"))
-    checksum_path.unlink(missing_ok=True)
+    with tempfile.TemporaryDirectory() as temporary_directory:
+        tmp = Path(temporary_directory)
 
-    reject("bad column order", lambda: _require(
-        tuple(["b", "a"]) == tuple(["a", "b"]), "bad column order"))
-    reject("bad column type", lambda: _require(
-        pd.to_numeric(pd.Series(["x"]), errors="coerce").notna().all(), "bad column type"))
-    reject("Tier-C/X leak", lambda: assert_three_category_separation(("net_r_60",)))
-    reject("mitigation/X leak", lambda: assert_three_category_separation(("mitigation_status",)))
-    reject("duplicate IDs", lambda: _require(
-        pd.Series(["e1", "e1"]).is_unique, "duplicate IDs"))
-    reject("missing IDs", lambda: _require(
-        pd.Series(["e1", None]).notna().all(), "missing IDs"))
-    reject("train/val overlap", lambda: assert_zero_interval_overlap(
-        pd.DataFrame({"observation_cutoff_bar_index": [300]}),
-        pd.DataFrame({"v5_confirmation_bar_index": [350]}),
-        seq_length=60,
-    ))
+        # Positive sanity baseline with lowercase TS booleans & numeric tierA_vam_trend
+        baseline_dir = build_synthetic_v51_folder(
+            tmp / "baseline", "SOLUSDT", n_cont=40, base_ts=1_700_000_100_000,
+            warmup_count=0, ev_bars=(10, 20),
+        )
+        baseline_res = audit_v51_folder(baseline_dir, split_name="Discovery")
+        scaler = fit_train_scalers(baseline_res.continuous)
+        scaled = transform_train_only(baseline_res.continuous, scaler)
+        _require(scaled.shape == (40, len(ML1_CONFIG_D_KEYS)), "Unexpected scaled matrix shape")
 
-    warmup = pd.DataFrame({
-        "v5_event_id": ["warmup-event"],
-        "v5_confirmation_timestamp": [100],
-    })
-    reject("warm-up scored candidate", lambda: _require(
-        not (warmup["v5_confirmation_timestamp"] < 200).any(),
-        "warm-up bar produced scored Holdout candidate",
-    ))
+        # 1. Manifest checksum mismatch on real 6-file folder
+        chk_dir = build_synthetic_v51_folder(
+            tmp / "bad_checksum", "SOLUSDT", n_cont=30, base_ts=1_700_000_100_000,
+            warmup_count=0, ev_bars=(10, 18),
+        )
+        cont_path = chk_dir / "SOLUSDT_Continuous_Observations.csv"
+        cont_path.write_text(cont_path.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+        reject("checksum mismatch", lambda: audit_v51_folder(chk_dir))
 
-    discovery_ids = {"zone-a", "zone-b"}
-    holdout_ids = {"zone-b", "zone-c"}
-    reject("Discovery/Holdout ID collision", lambda: _require(
-        not bool(discovery_ids & holdout_ids),
-        "Discovery/Holdout ID collision",
-    ))
+        # 2. Bad header / swapped column order on real 6-file folder
+        hdr_dir = build_synthetic_v51_folder(
+            tmp / "bad_header", "SOLUSDT", n_cont=30, base_ts=1_700_000_100_000,
+            warmup_count=0, ev_bars=(10, 18),
+        )
+        rep_path = hdr_dir / "SOLUSDT_Representation_Features.csv"
+        rep_df = pd.read_csv(rep_path, keep_default_na=False)
+        swapped = list(rep_df.columns)
+        swapped[0], swapped[1] = swapped[1], swapped[0]
+        rep_df[swapped].to_csv(rep_path, index=False)
+        _rehash_manifest(hdr_dir, "SOLUSDT")
+        reject("bad column order", lambda: audit_v51_folder(hdr_dir))
+
+        # 3. Bad boolean mask value on real 6-file folder
+        bool_dir = build_synthetic_v51_folder(
+            tmp / "bad_bool", "SOLUSDT", n_cont=30, base_ts=1_700_000_100_000,
+            warmup_count=0, ev_bars=(10, 18),
+        )
+        c_path = bool_dir / "SOLUSDT_Continuous_Observations.csv"
+        c_df = pd.read_csv(c_path, keep_default_na=False)
+        c_df.loc[0, "valid_ATR_14"] = "maybe"
+        c_df.to_csv(c_path, index=False)
+        _rehash_manifest(bool_dir, "SOLUSDT")
+        reject("bad boolean mask", lambda: audit_v51_folder(bool_dir))
+
+        # 4. Non-empty non-finite invalid cell (valid=false + "NaN")
+        inv_dir = build_synthetic_v51_folder(
+            tmp / "bad_invalid_cell", "SOLUSDT", n_cont=30, base_ts=1_700_000_100_000,
+            warmup_count=0, ev_bars=(10, 18),
+        )
+        inv_path = inv_dir / "SOLUSDT_Continuous_Observations.csv"
+        inv_df = pd.read_csv(inv_path, keep_default_na=False)
+        inv_df.loc[0, "valid_ATR_14"] = "false"
+        inv_df.loc[0, "ATR_14"] = "NaN"
+        inv_df.to_csv(inv_path, index=False)
+        _rehash_manifest(inv_dir, "SOLUSDT")
+        reject("bad invalid feature cell", lambda: audit_v51_folder(inv_dir))
+
+        # 5. Tier-C / mitigation leak in Representation schema
+        reject("Tier-C/X leak", lambda: assert_three_category_separation(("net_r_60",)))
+        reject("mitigation/X leak", lambda: assert_three_category_separation(("mitigation_status",)))
+
+        # 6. Duplicate v5_event_id on real 6-file folder
+        dup_dir = build_synthetic_v51_folder(
+            tmp / "dup_id", "SOLUSDT", n_cont=30, base_ts=1_700_000_100_000,
+            warmup_count=0, ev_bars=(10, 18),
+        )
+        for fname in ("SOLUSDT_Representation_Features.csv", "SOLUSDT_StrategyEvents.csv"):
+            fpath = dup_dir / fname
+            fdf = pd.read_csv(fpath, keep_default_na=False)
+            fdf.loc[1, "v5_event_id"] = fdf.loc[0, "v5_event_id"]
+            fdf.to_csv(fpath, index=False)
+        _rehash_manifest(dup_dir, "SOLUSDT")
+        reject("duplicate IDs", lambda: audit_v51_folder(dup_dir))
+
+        # 7. Missing/blank v5_event_id on real 6-file folder
+        miss_dir = build_synthetic_v51_folder(
+            tmp / "missing_id", "SOLUSDT", n_cont=30, base_ts=1_700_000_100_000,
+            warmup_count=0, ev_bars=(10, 18),
+        )
+        for fname in ("SOLUSDT_Representation_Features.csv", "SOLUSDT_StrategyEvents.csv"):
+            fpath = miss_dir / fname
+            fdf = pd.read_csv(fpath, keep_default_na=False)
+            fdf.loc[1, "v5_event_id"] = ""
+            fdf.to_csv(fpath, index=False)
+        _rehash_manifest(miss_dir, "SOLUSDT")
+        reject("missing IDs", lambda: audit_v51_folder(miss_dir))
+
+        # 8. Interval overlap rejection
+        reject("train/val overlap", lambda: assert_zero_interval_overlap(
+            pd.DataFrame({"observation_cutoff_bar_index": [300]}),
+            pd.DataFrame({"v5_confirmation_bar_index": [350]}),
+            seq_length=60,
+        ))
+
+        # 9. Holdout warm-up violations on real 6-file folders (missing/0 warmup & pre-start candidate)
+        cold_hold_dir = build_synthetic_v51_folder(
+            tmp / "cold_holdout", "SOLUSDT", n_cont=30, base_ts=1_700_008_000_000,
+            warmup_count=0, ev_bars=(10, 18),
+        )
+        reject("Holdout missing warm-up", lambda: audit_v51_folder(cold_hold_dir, split_name="Holdout"))
+
+        leak_hold_dir = build_synthetic_v51_folder(
+            tmp / "warmup_leak_holdout", "SOLUSDT", n_cont=30, base_ts=1_700_008_000_000,
+            warmup_count=15, ev_bars=(10, 18),
+        )
+        s_path = leak_hold_dir / "SOLUSDT_StrategyEvents.csv"
+        s_df = pd.read_csv(s_path, keep_default_na=False)
+        s_df.loc[0, "v5_confirmation_timestamp"] = str(1_700_008_000_000 - 60_000)
+        s_df.to_csv(s_path, index=False)
+        r_path = leak_hold_dir / "SOLUSDT_Representation_Features.csv"
+        r_df = pd.read_csv(r_path, keep_default_na=False)
+        r_df.loc[0, "v5_confirmation_timestamp"] = str(1_700_008_000_000 - 60_000)
+        r_df.to_csv(r_path, index=False)
+        _rehash_manifest(leak_hold_dir, "SOLUSDT")
+        reject("warm-up scored candidate", lambda: audit_v51_folder(leak_hold_dir, split_name="Holdout"))
+
+        # 10. Cold Holdout first row despite warmupCandleCount >= 14
+        cold_atr_dir = build_synthetic_v51_folder(
+            tmp / "cold_atr_holdout", "SOLUSDT", n_cont=30, base_ts=1_700_008_000_000,
+            warmup_count=15, ev_bars=(10, 18),
+        )
+        cold_atr_path = cold_atr_dir / "SOLUSDT_Continuous_Observations.csv"
+        cold_atr_df = pd.read_csv(cold_atr_path, keep_default_na=False)
+        cold_atr_df.loc[0, "valid_ATR_14"] = "false"
+        cold_atr_df.loc[0, "IsDiscontinuity"] = "0"
+        cold_atr_df.to_csv(cold_atr_path, index=False)
+        _rehash_manifest(cold_atr_dir, "SOLUSDT")
+        reject("cold Holdout ATR_14", lambda: audit_v51_folder(cold_atr_dir, split_name="Holdout"))
+
+        # 11. Discovery / Holdout zone ID collision across two real 6-file folders
+        disc_dir = build_synthetic_v51_folder(
+            tmp / "disc_col", "SOLUSDT", n_cont=30, base_ts=1_700_000_100_000,
+            warmup_count=0, ev_bars=(10, 18), zone_prefix="SHARED",
+        )
+        hold_dir = build_synthetic_v51_folder(
+            tmp / "hold_col", "SOLUSDT", n_cont=30, base_ts=1_700_008_000_000,
+            warmup_count=15, ev_bars=(10, 18), zone_prefix="SHARED",
+        )
+        disc_res = audit_v51_folder(disc_dir, split_name="Discovery")
+        hold_res = audit_v51_folder(hold_dir, split_name="Holdout")
+        reject("Discovery/Holdout ID collision", lambda: _require(
+            not (set(disc_res.lifecycle["zoneId"].astype(str)) & set(hold_res.lifecycle["zoneId"].astype(str))),
+            "Discovery/Holdout ID collision",
+        ))
     return checks
 
 
@@ -508,7 +1002,7 @@ def main() -> int:
 
     if args.run_synthetic_tests:
         count = e2_synthetic_negative_tests()
-        print(f"E2D synthetic negative tests passed: {count}/10")
+        print(f"E2D synthetic negative tests passed: {count}/13")
     if args.dataset_dir:
         result = audit_v51_folder(args.dataset_dir, args.split_name, args.seq_length)
         print(json.dumps({
