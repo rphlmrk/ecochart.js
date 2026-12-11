@@ -43,23 +43,93 @@ CENSOR_REASONS = (
     "GAP_RESET",
     "END_OF_STREAM",
 )
-LOGISTIC_L2 = 1.0
+LOGISTIC_L2 = 50.0
 LOGISTIC_STEPS = 1200
 LOGISTIC_LEARNING_RATE = 0.15
+R5C_EXCLUDED_BASE_KEYS = frozenset({
+    # Raw price / ATR / volume levels (non-stationary across price regimes)
+    "ATR_14", "ATR_20",
+    "BodySize", "CandleRange", "UpperWick", "LowerWick",
+    "RollingHighestHigh_5", "RollingHighestHigh_10",
+    "RollingHighestHigh_20", "RollingHighestHigh_50",
+    "RollingLowestLow_5", "RollingLowestLow_10",
+    "RollingLowestLow_20", "RollingLowestLow_50",
+    "RollingRangeWidth_5", "RollingRangeWidth_10",
+    "RollingRangeWidth_20", "RollingRangeWidth_50",
+    "Volume", "LogVolume", "SignedVolume_20",
+    # Clock-minute & raw un-encoded time features (keep Sin/Cos Hour & Day)
+    "MinuteOfHour", "SinMinuteOfHour", "CosMinuteOfHour",
+    "HourOfDay", "DayOfWeek",
+    # Constant / sparse source-quality flags
+    "IsSourceValid", "IsValidOHLCV", "IsDiscontinuity",
+    "IsDuplicateTimestamp", "IsOutOfOrder", "IsUnexpectedInterval",
+    "IsInvalidIndex", "IsSynthetic", "HasDataGap",
+    "HasExpectedPreviousTimestamp", "HasPreviousCandle", "TimeDeltaSeconds",
+})
+DIRECTIONAL_INTERACTION_KEYS = (
+    "EMA_9_Slope_3",
+    "SMA_50_Distance",
+    "SMA_200_Distance",
+    "VAM_Slope_3_ATR",
+    "VAM_DI_Spread_14",
+    "MACD_Hist_ATR",
+    "Momentum_10",
+    "Return_5",
+)
 MODEL_CATEGORICAL_COLUMNS = (
     "tierA_vam_trend", "tierA_vcs_regime_360", "tierA_context_3m_status",
     "tierA_context_5m_status", "v5_phl_timeframe", "v5_phl_zone_side",
     "v5_phl_direction",
 )
 MODEL_EXCLUDED_COLUMNS = {
+    # Identity / timestamp keys
     "tierA_observation_id", "v5_event_id", "v5_phl_zone_id",
     "v5_phl_retest_episode_id", "v5_confirmation_bar_index",
     "v5_confirmation_timestamp",
+    # Raw PHL price levels
+    "v5_phl_zone_top", "v5_phl_zone_bot",
+    # Monotonic cumulative since-start-of-export counters
+    "v5_historical_demand_break_count", "v5_historical_supply_break_count",
+    "v5_historical_dtfx_leg_ended_count",
+    "v5_historical_mitigated_demand_count", "v5_historical_mitigated_supply_count",
+    # Redundant numeric tierA_* copies already represented by ML1_CONFIG_D
+    "tierA_atr_14",
+    "tierA_exhaustion_14", "tierA_exhaustion_14_valid",
+    "tierA_exhaustion_20", "tierA_exhaustion_20_valid",
+    "tierA_vcs_ratio_360", "tierA_vcs_zscore_360", "tierA_vcs_valid",
+    "tierA_vam_center_dist_atr", "tierA_vam_slope_3_atr",
+    "tierA_vam_efficiency", "tierA_vam_adx_14",
+    "tierA_vam_di_spread_14", "tierA_vam_rsi_14", "tierA_vam_valid",
+    "tierA_sma_20_dist_atr", "tierA_sma_50_dist_atr", "tierA_sma_200_dist_atr",
+    "tierA_sma_20_above_50", "tierA_sma_50_above_200", "tierA_sma_valid",
+    "tierA_macd_line_atr", "tierA_macd_signal_atr",
+    "tierA_macd_hist_atr", "tierA_macd_valid",
+    "tierA_bb_width_20", "tierA_bb_pctb_20", "tierA_bb_valid",
 }
 CONTEXT_NUMERIC_KEYS = (
-    "isAvailable", "contextAgeMs", "lastCompletedCandle.open",
-    "lastCompletedCandle.high", "lastCompletedCandle.low",
-    "lastCompletedCandle.close", "lastCompletedCandle.volume",
+    "isAvailable",
+    "isWarmupComplete",
+    "contextAgeMs",
+    "features.ATR_14_Normalized",
+    "features.EMA_9_Distance",
+    "features.EMA_9_Slope_3",
+    "features.EMA_20_Distance",
+    "features.EMA_20_Slope_3",
+    "features.SMA_50_Distance",
+    "features.SMA_200_Distance",
+    "features.VAM_Center_Dist_ATR",
+    "features.VAM_Slope_3_ATR",
+    "features.VAM_ADX_14",
+    "features.VAM_DI_Spread_14",
+    "features.VAM_RSI_14",
+    "features.VAM_Trend",
+    "features.MACD_Hist_ATR",
+    "features.BB_PctB_20",
+    "features.BB_Width_20",
+    "features.Momentum_10",
+    "features.Return_5",
+    "features.CloseLocation",
+    "features.RelativeVolume_20",
 )
 TIER_A_RULE_FEATURES = (
     "tierA_atr_14", "tierA_vcs_ratio_360", "tierA_vcs_zscore_360",
@@ -245,6 +315,9 @@ def _nested_value(value: dict, path: str):
 
 def _make_model_feature_spec(train_events: pd.DataFrame,
                              train_continuous: pd.DataFrame) -> dict:
+    base_keys = [key for key in ML1_CONFIG_D_KEYS if key not in R5C_EXCLUDED_BASE_KEYS]
+    base_indices = [ML1_CONFIG_D_KEYS.index(key) for key in base_keys]
+
     numeric_columns = []
     for column in V5_1_REPRESENTATION_COLUMNS:
         if column in MODEL_EXCLUDED_COLUMNS or column in MODEL_CATEGORICAL_COLUMNS:
@@ -270,6 +343,8 @@ def _make_model_feature_spec(train_events: pd.DataFrame,
                 statuses.add(str(status))
         mtf_categories[timeframe] = sorted(statuses)
 
+    interaction_keys = list(DIRECTIONAL_INTERACTION_KEYS)
+
     extra_names = [f"representation:{column}" for column in numeric_columns]
     for column, values in categories.items():
         extra_names.extend(f"representation:{column}={value}" for value in values)
@@ -279,10 +354,14 @@ def _make_model_feature_spec(train_events: pd.DataFrame,
             f"context{timeframe}:availabilityStatus={value}"
             for value in mtf_categories[timeframe]
         )
+    extra_names.extend(f"interaction:dir_sign*{key}" for key in interaction_keys)
     return {
+        "base_feature_keys": base_keys,
+        "base_feature_indices": base_indices,
         "representation_numeric": numeric_columns,
         "representation_categories": categories,
         "mtf_categories": mtf_categories,
+        "directional_interactions": interaction_keys,
         "extra_feature_names": extra_names,
     }
 
@@ -292,6 +371,19 @@ def _extra_feature_matrix(events: pd.DataFrame, continuous: pd.DataFrame,
     obs_ids = continuous["observation_id"].astype(str)
     _require(obs_ids.is_unique, "Duplicate observation_id in model-input Continuous data")
     cont_by_id = continuous.set_index(obs_ids, drop=False)
+
+    interaction_keys = tuple(feature_spec.get("directional_interactions", ()))
+    interaction_vals: dict[str, dict[str, float]] = {}
+    for key in interaction_keys:
+        valid_col = coerce_bool_series(
+            continuous[f"valid_{key}"], f"valid_{key}", default=False
+        ).to_numpy(dtype=bool)
+        num_col = pd.to_numeric(continuous[key], errors="coerce").to_numpy(dtype=np.float64)
+        interaction_vals[key] = {
+            obs_id: float(val) if (is_valid and np.isfinite(val)) else np.nan
+            for obs_id, is_valid, val in zip(obs_ids, valid_col, num_col)
+        }
+
     output = np.zeros((len(events), len(feature_spec["extra_feature_names"])), dtype=np.float64)
     for row_index, (_, event) in enumerate(events.iterrows()):
         observation_id = str(event["tierA_observation_id"])
@@ -310,14 +402,31 @@ def _extra_feature_matrix(events: pd.DataFrame, continuous: pd.DataFrame,
         continuous_row = cont_by_id.loc[observation_id]
         for timeframe in ("3m", "5m"):
             context = _parse_context(continuous_row[f"context{timeframe}"])
+            validity_map = context.get("validity") if isinstance(context.get("validity"), dict) else {}
             for key in CONTEXT_NUMERIC_KEYS:
-                value = _nested_value(context, key)
+                if key.startswith("features."):
+                    feat_name = key.split(".", 1)[1]
+                    if feat_name in validity_map and validity_map.get(feat_name) is False:
+                        value = None
+                    else:
+                        value = _nested_value(context, key)
+                else:
+                    value = _nested_value(context, key)
                 output[row_index, cursor] = value if value is not None else np.nan
                 cursor += 1
             status = str(context.get("availabilityStatus", ""))
             for category in feature_spec["mtf_categories"][timeframe]:
                 output[row_index, cursor] = float(status == category)
                 cursor += 1
+        dir_sign = _direction_sign(event["v5_phl_direction"])
+        for key in interaction_keys:
+            base_val = interaction_vals[key][observation_id]
+            output[row_index, cursor] = (
+                float(dir_sign) * base_val
+                if (dir_sign != 0 and np.isfinite(base_val))
+                else np.nan
+            )
+            cursor += 1
         _require(cursor == output.shape[1], "Internal model feature layout mismatch")
     return output
 
@@ -326,7 +435,9 @@ def _model_matrix(events: pd.DataFrame, continuous: pd.DataFrame,
                   scaler: TrainOnlyScaler, model: dict) -> np.ndarray:
     continuous_ids = continuous["observation_id"].astype(str)
     _require(continuous_ids.is_unique, "Duplicate observation_id in model-input Continuous data")
-    base = transform_train_only(continuous, scaler)
+    base_full = transform_train_only(continuous, scaler)
+    base_indices = model["feature_spec"].get("base_feature_indices")
+    base = base_full[:, base_indices] if base_indices is not None else base_full
     base_by_id = {key: base[index] for index, key in enumerate(continuous_ids)}
     event_base = []
     for _, event in events.iterrows():
@@ -525,10 +636,16 @@ def fit_r5c_model(train_events: pd.DataFrame, validation_events: pd.DataFrame,
                   scaler: TrainOnlyScaler) -> dict:
     feature_spec = _make_model_feature_spec(train_events, train_continuous)
     train_extras = _extra_feature_matrix(train_events, train_continuous, feature_spec)
-    ex_mean = np.nanmean(train_extras, axis=0)
-    ex_mean = np.where(np.isfinite(ex_mean), ex_mean, 0.0)
-    ex_std = np.nanstd(train_extras, axis=0)
-    ex_std = np.where(np.isfinite(ex_std) & (ex_std >= 1e-12), ex_std, 1.0)
+    ex_mean = np.zeros(train_extras.shape[1], dtype=np.float64)
+    ex_std = np.ones(train_extras.shape[1], dtype=np.float64)
+    for col_idx in range(train_extras.shape[1]):
+        finite_col = train_extras[:, col_idx]
+        finite_col = finite_col[np.isfinite(finite_col)]
+        if len(finite_col) > 0:
+            ex_mean[col_idx] = float(np.mean(finite_col))
+            col_std = float(np.std(finite_col))
+            if np.isfinite(col_std) and col_std >= 1e-12:
+                ex_std[col_idx] = col_std
     model = {
         "feature_spec": feature_spec,
         "ex_mean": ex_mean.tolist(),
@@ -541,14 +658,15 @@ def fit_r5c_model(train_events: pd.DataFrame, validation_events: pd.DataFrame,
     validation_probabilities = _sigmoid(validation_features @ weights + bias)
     threshold = _select_validation_threshold(validation_events, validation_probabilities)
     train_probabilities = _sigmoid(train_features[train_mask] @ weights + bias)
+    base_feature_keys = feature_spec["base_feature_keys"]
     model.update({
-        "feature_names": list(ML1_CONFIG_D_KEYS) + feature_spec["extra_feature_names"],
+        "feature_names": list(base_feature_keys) + feature_spec["extra_feature_names"],
         "weights": weights.tolist(),
         "bias": float(bias),
         "q_low": float(np.quantile(train_probabilities, 0.20)),
         "q_high": float(np.quantile(train_probabilities, 0.80)),
         "threshold": float(threshold),
-        "extra_start": len(ML1_CONFIG_D_KEYS),
+        "extra_start": len(base_feature_keys),
         "rule_quantiles": _rule_quantiles(train_events, train_continuous),
         "regularization_l2": LOGISTIC_L2,
         "label_rule": "resolved H120 net_r_120 - friction_r > 0",
@@ -831,9 +949,33 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
         for timeframe in ("3m", "5m"):
             candle_open = 100.0 + index * 0.1
             candle_close = candle_open + (0.25 if index % 2 == 0 else -0.25)
+            mtf_sign = 1.0 if index % 2 == 0 else -1.0
+            mtf_features = {
+                "ATR_14_Normalized": 0.005 + (index % 7) * 0.001,
+                "EMA_9_Distance": mtf_sign * (0.1 + (index % 5) * 0.05),
+                "EMA_9_Slope_3": mtf_sign * (0.05 + (index % 4) * 0.02),
+                "EMA_20_Distance": mtf_sign * (0.15 + (index % 6) * 0.04),
+                "EMA_20_Slope_3": mtf_sign * (0.04 + (index % 3) * 0.02),
+                "SMA_50_Distance": mtf_sign * 0.2,
+                "SMA_200_Distance": mtf_sign * 0.3,
+                "VAM_Center_Dist_ATR": mtf_sign * 0.1,
+                "VAM_Slope_3_ATR": mtf_sign * 0.08,
+                "VAM_ADX_14": 22.0 + (index % 9),
+                "VAM_DI_Spread_14": mtf_sign * 4.0,
+                "VAM_RSI_14": 55.0 if mtf_sign > 0 else 45.0,
+                "VAM_Trend": mtf_sign,
+                "MACD_Hist_ATR": mtf_sign * 0.12,
+                "BB_PctB_20": 0.6 if mtf_sign > 0 else 0.4,
+                "BB_Width_20": 0.04 + (index % 5) * 0.005,
+                "Momentum_10": mtf_sign * 0.003,
+                "Return_5": mtf_sign * 0.002,
+                "CloseLocation": 0.75 if mtf_sign > 0 else 0.25,
+                "RelativeVolume_20": 1.1 + (index % 4) * 0.1,
+            }
             row[f"context{timeframe}"] = json.dumps({
                 "timeframe": timeframe,
                 "isAvailable": True,
+                "isWarmupComplete": True,
                 "availabilityStatus": "AVAILABLE_VALID",
                 "contextAgeMs": 0,
                 "lastCompletedCandle": {
@@ -843,6 +985,8 @@ def _build_synthetic_v51_folder(folder: Path, symbol: str, n_cont: int,
                     "close": candle_close,
                     "volume": 10.0 + index,
                 },
+                "features": mtf_features,
+                "validity": {key: True for key in mtf_features},
             }, sort_keys=True)
             row[f"htf{timeframe}Diagnostic"] = "{}"
         continuous_rows.append(row)
@@ -1075,6 +1219,38 @@ def main() -> int:
                 train_frac=0.5, seq_length=5,
             )
             _require(result["holdout_executed"], "Synthetic R5 Holdout flow did not execute")
+            freeze_doc = json.loads((output_dir / "r5_freeze.json").read_text(encoding="utf-8"))
+            feature_order = freeze_doc["feature_order"]
+            _require(
+                float(freeze_doc["model_config"]["l2"]) == 50.0,
+                "Synthetic R5 freeze expected LOGISTIC_L2 == 50.0",
+            )
+            _require(
+                len(freeze_doc["weights"]) == len(feature_order),
+                "Synthetic R5 weights / feature_order length mismatch",
+            )
+            for forbidden in (
+                "ATR_14", "Volume", "MinuteOfHour", "IsDiscontinuity",
+                "representation:v5_phl_zone_top", "representation:v5_phl_zone_bot",
+                "representation:v5_historical_mitigated_demand_count",
+                "representation:tierA_atr_14", "representation:tierA_sma_20_dist_atr",
+                "context3m:lastCompletedCandle.open", "context5m:lastCompletedCandle.close",
+            ):
+                _require(
+                    forbidden not in feature_order,
+                    f"Non-stationary / excluded feature leaked into R5C feature_order: {forbidden}",
+                )
+            for required in (
+                "interaction:dir_sign*EMA_9_Slope_3",
+                "interaction:dir_sign*Return_5",
+                "representation:v5_phl_zone_width_atr",
+                "context3m:features.EMA_20_Distance",
+                "context5m:features.VAM_RSI_14",
+            ):
+                _require(
+                    required in feature_order,
+                    f"Expected stationary R5C feature missing from feature_order: {required}",
+                )
         print(f"E2D synthetic negative tests passed: {count}/13")
         print("R5 full pipeline synthetic end-to-end dry-run: PASSED (no real metrics fabricated)")
         return 0
