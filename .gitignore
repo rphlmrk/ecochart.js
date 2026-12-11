@@ -77,3 +77,5 @@ android/gradle/wrapper/gradle-wrapper.jar
 android/gradle/wrapper/gradle-wrapper.properties
 _live_export_inspection.zip
 _live_export_current.zip
+__pycache__/chronos_v5_data.cpython-314.pyc
+__pycache__/chronos_v5_r5_phl_entry_zones.cpython-314.pyc

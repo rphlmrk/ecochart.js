@@ -42,22 +42,196 @@ import { resolveAiExportVersion } from './data/AIExportVersion';
 import {
     StreamingDatasetExporter,
     exportV51BrowserToFolderOrOpfs,
+    exportV51SplitToSinks,
     exportV51ToFolderOrOpfs,
     exportV5ToFolderOrOpfs,
     runV3StreamingExportParityTest,
     runV4StreamingExportParityTest
 } from './data/StreamingDatasetExporter';
+import type { StreamingSink } from './data/StreamingDatasetExporter';
 export {
     AIExporter,
     DatasetAuditor,
     StreamingDatasetExporter,
     createVerifiedV4DatasetArchive,
+    exportV51SplitToSinks,
     exportV51ToFolderOrOpfs,
     exportV5ToFolderOrOpfs,
     resolveAiExportVersion,
     runV3StreamingExportParityTest,
     runV4StreamingExportParityTest
 };
+
+export async function exportV51SplitToFolderOrOpfs(params: {
+    readonly rawCandleBuffer: Float64Array;
+    readonly symbol: string;
+    readonly interval: string;
+    readonly intervalMs: number;
+    readonly splitTimestampInclusive: number;
+    readonly rootDirHandle?: any;
+    readonly discoveryFolderName?: string;
+    readonly holdoutFolderName?: string;
+    readonly holdoutWarmupMode?: 'CAUSALLY_WARMED' | 'COLD_START';
+    readonly maxWarmupCandles?: number;
+    readonly include3m5mMtf?: boolean;
+    readonly requireContiguous?: boolean;
+    readonly requireFullAudit?: boolean;
+    readonly requirePositiveWarmup?: boolean;
+    readonly buildTimestamp?: number;
+}): Promise<{
+    readonly result: Awaited<ReturnType<typeof exportV51SplitToSinks>>;
+    readonly destinationType: 'directory_picker' | 'opfs';
+    readonly discoveryFolderName: string;
+    readonly holdoutFolderName: string;
+}> {
+    const requirePositiveWarmup = params.requirePositiveWarmup ?? true;
+    const executionId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+    const discoveryFolderName = params.discoveryFolderName ?? `MLR1_${params.symbol}_${params.interval}_V5_1_Discovery_${executionId}`;
+    const holdoutFolderName = params.holdoutFolderName ?? `MLR1_${params.symbol}_${params.interval}_V5_1_Holdout_${executionId}`;
+
+    let parentHandle: any;
+    let destinationType: 'directory_picker' | 'opfs';
+    if (params.rootDirHandle) {
+        parentHandle = params.rootDirHandle;
+        destinationType = 'directory_picker';
+    } else if (StreamingDatasetExporter.isOpfsSupported()) {
+        parentHandle = await navigator.storage.getDirectory();
+        destinationType = 'opfs';
+    } else {
+        throw new Error('Neither File System Access API nor OPFS is supported.');
+    }
+
+    const discoveryHandle = await parentHandle.getDirectoryHandle(discoveryFolderName, { create: true });
+    const holdoutHandle = await parentHandle.getDirectoryHandle(holdoutFolderName, { create: true });
+
+    const makeSink = (folderHandle: any, locationKey: string): StreamingSink => {
+        const writableMap = new Map<string, any>();
+        return {
+            getLocationKey: () => locationKey,
+            openFile: async (fileName: string) => {
+                const fileHandle = await folderHandle.getFileHandle(fileName, { create: true });
+                writableMap.set(fileName, await fileHandle.createWritable());
+            },
+            writeChunk: async (fileName: string, data: Uint8Array) => {
+                const writable = writableMap.get(fileName);
+                if (!writable) throw new Error(`V5.1 Sink Error: '${fileName}' is not open.`);
+                await writable.write(data);
+            },
+            closeFile: async (fileName: string) => {
+                const writable = writableMap.get(fileName);
+                if (!writable) return;
+                try {
+                    await writable.close();
+                } catch (closeErr) {
+                    try { await writable.abort(); } catch { }
+                    throw closeErr;
+                } finally {
+                    writableMap.delete(fileName);
+                }
+            },
+            readFile: async (fileName: string) => {
+                const fileHandle = await folderHandle.getFileHandle(fileName);
+                return await (await fileHandle.getFile()).text();
+            },
+            deleteFile: async (fileName: string) => {
+                const writable = writableMap.get(fileName);
+                if (writable) {
+                    writableMap.delete(fileName);
+                    try { await writable.abort(); } catch { }
+                }
+                try {
+                    await folderHandle.removeEntry(fileName);
+                } catch (e: any) {
+                    if (e?.name !== 'NotFoundError') throw e;
+                }
+            },
+            isSameDirectory: async (other: StreamingSink) => {
+                return typeof other.getLocationKey === 'function' &&
+                    other.getLocationKey() === locationKey;
+            }
+        } as StreamingSink;
+    };
+
+    const discoverySink = makeSink(
+        discoveryHandle,
+        `${destinationType}:${discoveryFolderName}`
+    );
+    const holdoutSink = makeSink(
+        holdoutHandle,
+        `${destinationType}:${holdoutFolderName}`
+    );
+
+    const includeMtf = params.include3m5mMtf ?? true;
+    const warmupMode = params.holdoutWarmupMode ?? 'CAUSALLY_WARMED';
+    const maxWarmup = params.maxWarmupCandles ?? 1050;
+    let discoveryEndIndex = -1;
+    for (let i = 0; i < params.rawCandleBuffer.length / 6; i++) {
+        const ts = params.rawCandleBuffer[i * 6];
+        if (ts <= params.splitTimestampInclusive) discoveryEndIndex = i;
+    }
+    if (discoveryEndIndex < 0) {
+        throw new Error('V5.1 Production Holdout Guard: splitTimestamp has no Discovery candle.');
+    }
+    let warmStartIndex = discoveryEndIndex + 1;
+    if (warmupMode === 'CAUSALLY_WARMED' && maxWarmup > 0) {
+        warmStartIndex = Math.max(0, discoveryEndIndex + 1 - maxWarmup);
+        if (includeMtf) {
+            let alignedIndex = warmStartIndex;
+            while (alignedIndex <= discoveryEndIndex &&
+                params.rawCandleBuffer[alignedIndex * 6] % 900_000 !== 0) {
+                alignedIndex++;
+            }
+            warmStartIndex = alignedIndex <= discoveryEndIndex ? alignedIndex : discoveryEndIndex + 1;
+        }
+    }
+    const warmupCandleCount = warmupMode === 'CAUSALLY_WARMED' && maxWarmup > 0
+        ? Math.max(0, discoveryEndIndex + 1 - warmStartIndex)
+        : 0;
+    const warmupContract = warmupCandleCount > 0 ? 'FEATURE_MTF_ONLY' : 'NONE';
+
+    const result = await exportV51SplitToSinks({
+        rawCandleBuffer: params.rawCandleBuffer,
+        symbol: params.symbol,
+        interval: params.interval,
+        intervalMs: params.intervalMs,
+        splitTimestampInclusive: params.splitTimestampInclusive,
+        discoverySink,
+        holdoutSink,
+        holdoutWarmupMode: params.holdoutWarmupMode,
+        maxWarmupCandles: params.maxWarmupCandles,
+        include3m5mMtf: params.include3m5mMtf,
+        requireContiguous: params.requireContiguous,
+        requireFullAudit: params.requireFullAudit,
+        buildTimestamp: params.buildTimestamp,
+        onBeforeCommit: requirePositiveWarmup
+            ? async () => {
+                if (warmupContract !== 'FEATURE_MTF_ONLY' ||
+                    warmupCandleCount <= 0 ||
+                    warmupCandleCount > 1050) {
+                    throw new Error(
+                        'V5.1 Production Holdout Guard: positive warm-up must be FEATURE_MTF_ONLY and contain 1..1050 candles.'
+                    );
+                }
+                const warmupStartTimestamp = params.rawCandleBuffer[warmStartIndex * 6];
+                if (warmupStartTimestamp % 900_000 !== 0) {
+                    throw new Error(
+                        'V5.1 Production Holdout Guard: warm-up start is not aligned to a 900_000 ms UTC boundary.'
+                    );
+                }
+            }
+            : undefined
+    });
+
+    return Object.freeze({
+        result,
+        destinationType,
+        discoveryFolderName,
+        holdoutFolderName
+    });
+}
 import { BackgroundDataMiner } from './data/BackgroundDataMiner';
 import type { V4DTFXStrictCBCTimeframe } from './indicators/mlr1/teachers/DTFXStrictCBCTeacher';
 import type { V5ZoneTimeframe } from './indicators/mlr1/pipeline/V5OutcomeContracts';
@@ -6280,5 +6454,6 @@ export class WorkspaceManager {
         (window as any).runPhaseEV51ExportAcceptanceTests = runPhaseEV51ExportAcceptanceTests;
         (window as any).runPhaseFV51IntegrationAcceptanceTests = runPhaseFV51IntegrationAcceptanceTests;
         (window as any).runAllChronosV5VerificationSuites = runAllChronosV5VerificationSuites;
+        (window as any).exportV51SplitToFolderOrOpfs = exportV51SplitToFolderOrOpfs;
     }
 }
