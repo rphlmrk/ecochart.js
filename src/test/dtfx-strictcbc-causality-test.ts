@@ -547,8 +547,9 @@ export function runDTFXStrictCBCCausalityTests(): boolean {
     return failed === 0;
 }
 
-const isDirectRun = typeof process !== 'undefined' && process.argv && process.argv[1]?.includes('dtfx-strictcbc-causality-test');
+const nodeProcess = (globalThis as typeof globalThis & { process?: { argv?: string[]; exit?: (code?: number) => never } }).process;
+const isDirectRun = nodeProcess?.argv?.[1]?.includes('dtfx-strictcbc-causality-test') ?? false;
 if (isDirectRun) {
     const success = runDTFXStrictCBCCausalityTests();
-    process.exit(success ? 0 : 1);
+    nodeProcess?.exit?.(success ? 0 : 1);
 }

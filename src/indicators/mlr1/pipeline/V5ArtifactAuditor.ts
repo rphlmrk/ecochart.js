@@ -3,8 +3,7 @@ import { extractDataQuality, generateObservationId, validateCandleOhlcv } from '
 import {
     HTF_DIAGNOSTIC_ALLOWLIST,
     MTF_COMPLETED_CANDLE_ALLOWLIST,
-    MTF_CONTEXT_ALLOWLIST,
-    TIER_C_V5_QUARANTINE_LIST
+    MTF_CONTEXT_ALLOWLIST
 } from '../dataset/DatasetSchema';
 import { ML1_CONFIG_D, ML1_CONFIG_D_3M, ML1_CONFIG_D_5M } from '../ML1FeatureConfigs';
 import { createInitialML1FeatureStateV6, stepML1FeaturesV6, validateML1ConfigV6 } from '../ML1FeatureEngine';
@@ -14,8 +13,7 @@ import { createInitialV4MTFState } from '../mtf/MTFState';
 import { stepV4MTFCombined } from '../mtf/MTFFeatureEngine';
 import { alignV4MTFContext } from '../mtf/MTFAligner';
 import type { V4HTFIncompleteDiagnostic, V4MTFState, V4MTFTimeframeContext } from '../mtf/MTFTypes';
-import { parseCsvDocumentCRLF } from './V3ArtifactAuditor';
-import type { V3HorizonOutcomeClass } from './MultiHorizonOutcomeEngine';
+import { parseCsvDocumentCRLF } from './CsvRecords';
 import {
     assertV51DtfxReducerSummary,
     assertV5CandidateAccountingEquations,
@@ -48,6 +46,7 @@ import {
 } from '../teachers/DTFXStrictCBCTeacher';
 import {
     assertV51RepresentationZeroTierCLeakage,
+    TIER_C_V5_QUARANTINE_LIST,
     assertV5RepresentationZeroTierCLeakage,
     computeV5DepthMetrics,
     computeV5PhlDsOverlapRatio,
@@ -1186,7 +1185,7 @@ export class V5ArtifactAuditor {
                         expNetR = grossR - V5_TRADE_COST_R;
                         expOutcome = hitWithinH
                             ? barrierKind
-                            : (expNetR > 0 ? 'timeout_net_gain' : 'timeout_net_loss') as V3HorizonOutcomeClass;
+                            : (expNetR > 0 ? 'timeout_net_gain' : 'timeout_net_loss') as V5HorizonOutcomeClass;
                     } else if (expTermReason !== 'GAP_RESET' && resolvedBarrier) {
                         expResBar = barrierHitBar;
                         const px = barrierExitPrice;
@@ -3121,7 +3120,7 @@ export class V51ArtifactAuditor {
                         expNetR = grossR - V5_TRADE_COST_R;
                         expOutcome = hitWithinH
                             ? barrierKind
-                            : (expNetR > 0 ? 'timeout_net_gain' : 'timeout_net_loss') as V3HorizonOutcomeClass;
+                            : (expNetR > 0 ? 'timeout_net_gain' : 'timeout_net_loss') as V5HorizonOutcomeClass;
                     } else if (expTermReason !== 'GAP_RESET' && resolvedBarrier) {
                         expResBar = barrierHitBar;
                         const px = barrierExitPrice;

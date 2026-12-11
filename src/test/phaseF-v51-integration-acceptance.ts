@@ -21,7 +21,7 @@ import {
 } from '../indicators/mlr1/teachers/DTFXStrictCBCTeacher';
 import { createV51PipelineConfig, V5PipelineRunner } from '../indicators/mlr1/pipeline/V5PipelineEngine';
 import { createInitialML1FeatureStateV6, stepML1FeaturesV6 } from '../indicators/mlr1/ML1FeatureEngine';
-import { parseCsvDocumentCRLF } from '../indicators/mlr1/pipeline/V3ArtifactAuditor';
+import { parseCsvDocumentCRLF } from '../indicators/mlr1/pipeline/CsvRecords';
 import { V5_1_ZONE_LIFECYCLE_COLUMNS, validateV5DatasetManifest } from '../indicators/mlr1/pipeline/V5CsvSerializer';
 import { createML1ZipExportRequest, validateML1ExportRequest } from '../indicators/mlr1/integration/ML1IntegrationTypes';
 import {

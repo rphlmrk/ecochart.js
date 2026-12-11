@@ -38,8 +38,8 @@ import {
     type V5ZoneLifecycleAccountingSummary,
     type V5ZoneLifecycleRecord
 } from './V5OutcomeContracts';
-import { MTFV4SerializerCache, v4CsvEscape } from './V4CsvSerializer';
-import { serializeCsvRecord } from './V3ArtifactAuditor';
+import { escapeCsvCell, serializeCsvRecord } from './CsvRecords';
+import type { V4HTFIncompleteDiagnostic, V4MTFTimeframeContext } from '../mtf/MTFTypes';
 import { serializeV5ZoneLifecycleCsv, V5_ZONE_LIFECYCLE_COLUMNS } from './V5LifecycleArtifact';
 import {
     V5_3M5M_MTF_VERSION,
@@ -48,7 +48,50 @@ import {
     type V5PipelineRunner
 } from './V5PipelineEngine';
 
-export { MTFV4SerializerCache as MTFV5SerializerCache, v4CsvEscape as v5CsvEscape, serializeV5ZoneLifecycleCsv };
+export { escapeCsvCell as v5CsvEscape, serializeV5ZoneLifecycleCsv };
+
+class SingleMtfV5SerializerCache {
+    private lastCandleRef: unknown = Symbol();
+    private lastFeaturesRef: unknown = Symbol();
+    private lastValidityRef: unknown = Symbol();
+    private lastDiagRef: unknown = Symbol();
+    private candleJson = 'null';
+    private featuresJson = '{}';
+    private validityJson = '{}';
+    private diagJson = 'null';
+
+    public serializeContext(ctx: V4MTFTimeframeContext): string {
+        if (ctx.lastCompletedCandle === null) {
+            return `{"timeframe":"${ctx.timeframe}","lastCompletedCandle":null,"lastCompletedOpenTimestamp":null,"lastCompletedCloseTimestamp":null,"contextAgeMs":null,"isAvailable":false,"availabilityStatus":"UNAVAILABLE","isWarmupComplete":false,"features":{},"validity":{}}`;
+        }
+        if (ctx.lastCompletedCandle !== this.lastCandleRef) {
+            this.lastCandleRef = ctx.lastCompletedCandle;
+            this.candleJson = JSON.stringify(ctx.lastCompletedCandle);
+        }
+        if (ctx.features !== this.lastFeaturesRef) {
+            this.lastFeaturesRef = ctx.features;
+            this.featuresJson = JSON.stringify(ctx.features);
+        }
+        if (ctx.validity !== this.lastValidityRef) {
+            this.lastValidityRef = ctx.validity;
+            this.validityJson = JSON.stringify(ctx.validity);
+        }
+        return `{"timeframe":"${ctx.timeframe}","lastCompletedCandle":${this.candleJson},"lastCompletedOpenTimestamp":${ctx.lastCompletedOpenTimestamp},"lastCompletedCloseTimestamp":${ctx.lastCompletedCloseTimestamp},"contextAgeMs":${ctx.contextAgeMs},"isAvailable":${ctx.isAvailable},"availabilityStatus":"${ctx.availabilityStatus}","isWarmupComplete":${ctx.isWarmupComplete},"features":${this.featuresJson},"validity":${this.validityJson}}`;
+    }
+
+    public serializeDiagnostic(diag: V4HTFIncompleteDiagnostic | null): string {
+        if (diag !== this.lastDiagRef) {
+            this.lastDiagRef = diag;
+            this.diagJson = JSON.stringify(diag);
+        }
+        return this.diagJson;
+    }
+}
+
+export class MTFV5SerializerCache {
+    public readonly cache3m = new SingleMtfV5SerializerCache();
+    public readonly cache5m = new SingleMtfV5SerializerCache();
+}
 
 export interface V5FileNames {
     readonly continuousFileName: string;
@@ -240,18 +283,18 @@ export function buildV5ContinuousHeader(
     featureKeys: readonly string[],
     include3m5mMtf: boolean
 ): string {
-    return getV5ContinuousColumns(featureKeys, include3m5mMtf).map(v4CsvEscape).join(',');
+    return getV5ContinuousColumns(featureKeys, include3m5mMtf).map(escapeCsvCell).join(',');
 }
 
 export function formatV5ContinuousRow(
     stepOut: V5PipelineBarStepOutput,
     featureKeys: readonly string[],
-    mtfCache: MTFV4SerializerCache,
+    mtfCache: MTFV5SerializerCache,
     include3m5mMtf: boolean
 ): string {
     const { observation, candle, dataQuality } = stepOut;
     const vals: string[] = [
-        v4CsvEscape(stepOut.observationId),
+        escapeCsvCell(stepOut.observationId),
         String(stepOut.sourceTimestamp),
         String(stepOut.observationTimestamp),
         String(candle.open),
@@ -259,9 +302,9 @@ export function formatV5ContinuousRow(
         String(candle.low),
         String(candle.close),
         String(candle.volume),
-        v4CsvEscape(observation.symbol),
-        v4CsvEscape(observation.timeframe),
-        v4CsvEscape(JSON.stringify(dataQuality)),
+        escapeCsvCell(observation.symbol),
+        escapeCsvCell(observation.timeframe),
+        escapeCsvCell(JSON.stringify(dataQuality)),
         ...featureKeys.map(k => {
             const v = observation.features[k];
             if (!Number.isFinite(v)) {
@@ -282,10 +325,10 @@ export function formatV5ContinuousRow(
         if (!stepOut.context3m || !stepOut.context5m) {
             throw new Error(`V5 Serialization Error: missing context3m/context5m at bar ${stepOut.acceptedBarIndex}.`);
         }
-        vals.push(v4CsvEscape(mtfCache.cache3m.serializeContext(stepOut.context3m)));
-        vals.push(v4CsvEscape(mtfCache.cache3m.serializeDiagnostic(stepOut.htf3mDiagnostic)));
-        vals.push(v4CsvEscape(mtfCache.cache5m.serializeContext(stepOut.context5m)));
-        vals.push(v4CsvEscape(mtfCache.cache5m.serializeDiagnostic(stepOut.htf5mDiagnostic)));
+        vals.push(escapeCsvCell(mtfCache.cache3m.serializeContext(stepOut.context3m)));
+        vals.push(escapeCsvCell(mtfCache.cache3m.serializeDiagnostic(stepOut.htf3mDiagnostic)));
+        vals.push(escapeCsvCell(mtfCache.cache5m.serializeContext(stepOut.context5m)));
+        vals.push(escapeCsvCell(mtfCache.cache5m.serializeDiagnostic(stepOut.htf5mDiagnostic)));
     }
 
     return vals.join(',');
@@ -296,7 +339,7 @@ export function serializeV5ContinuousCsv(
     featureKeys: readonly string[] = V5_CANONICAL_1M_FEATURE_KEYS,
     include3m5mMtf = true
 ): string {
-    const cache = new MTFV4SerializerCache();
+    const cache = new MTFV5SerializerCache();
     const lines: string[] = [buildV5ContinuousHeader(featureKeys, include3m5mMtf)];
     for (const step of steps) {
         lines.push(formatV5ContinuousRow(step, featureKeys, cache, include3m5mMtf));
@@ -380,7 +423,7 @@ export function buildV5RepresentationRowFromOutcome(row: V5CandidateOutcomeRow):
 
 export function buildV5RepresentationHeader(): string {
     assertV5RepresentationZeroTierCLeakage(V5_REPRESENTATION_COLUMNS as readonly string[]);
-    return (V5_REPRESENTATION_COLUMNS as readonly string[]).map(v4CsvEscape).join(',');
+    return (V5_REPRESENTATION_COLUMNS as readonly string[]).map(escapeCsvCell).join(',');
 }
 
 function formatV5CellValue(val: unknown, colName: string, rowId: string): string {
@@ -391,7 +434,7 @@ function formatV5CellValue(val: unknown, colName: string, rowId: string): string
         }
         return String(val);
     }
-    return v4CsvEscape(val);
+    return escapeCsvCell(val);
 }
 
 export function formatV5RepresentationRow(
@@ -413,7 +456,7 @@ export function serializeV5RepresentationCsv(rows: readonly V5CandidateOutcomeRo
 }
 
 export function buildV5StrategyEventHeader(): string {
-    return (V5_STRATEGY_EVENT_COLUMNS as readonly string[]).map(v4CsvEscape).join(',');
+    return (V5_STRATEGY_EVENT_COLUMNS as readonly string[]).map(escapeCsvCell).join(',');
 }
 
 function assertV5CandidateOutcomeRowInvariants(row: V5CandidateOutcomeRow): void {

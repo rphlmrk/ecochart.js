@@ -14,7 +14,7 @@ import {
 } from '../indicators/mlr1/pipeline/V5CsvSerializer';
 import { V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
 import { buildCompletedNativeIndexTimeline } from '../indicators/mlr1/pipeline/V5LifecycleArtifact';
-import { parseCsvDocumentCRLF, serializeCsvRecord } from '../indicators/mlr1/pipeline/V3ArtifactAuditor';
+import { parseCsvDocumentCRLF, serializeCsvRecord } from '../indicators/mlr1/pipeline/CsvRecords';
 import { computeV5DepthMetrics, type V5CandidateOutcomeRow, type V5ZoneLifecycleRecord } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
 
 function assert(condition: boolean, msg: string): asserts condition {

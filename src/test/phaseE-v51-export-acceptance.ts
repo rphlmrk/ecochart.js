@@ -11,14 +11,13 @@ import {
     validateML1ExportRequest,
     validateML1ExportRequestAgainstManifest
 } from '../indicators/mlr1/integration/ML1IntegrationTypes';
-import { buildV4ExportArtifacts, buildV51ExportArtifacts, buildV5ExportArtifacts } from '../data/AIExporter';
+import { buildV51ExportArtifacts, buildV5ExportArtifacts } from '../data/AIExporter';
 import {
     exportV51ToFolderOrOpfs,
     exportV5ToFolderOrOpfs,
     type StreamingSink
 } from '../data/StreamingDatasetExporter';
-import { resolveAiExportVersion } from '../data/AIExportVersion';
-import { parseCsvDocumentCRLF, serializeCsvRecord } from '../indicators/mlr1/pipeline/V3ArtifactAuditor';
+import { parseCsvDocumentCRLF, serializeCsvRecord } from '../indicators/mlr1/pipeline/CsvRecords';
 import { V51ArtifactAuditor, V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
 import {
     assertUniqueColumns,
@@ -1528,10 +1527,17 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
             crossThrew = true;
         }
         assert(crossThrew, 'Mismatched schemaVersion vs MODEL_INPUTS profile must fail validation');
-        assert(resolveAiExportVersion('5') === 5 && resolveAiExportVersion('4') === 4, 'AIExportVersion routing check');
+        if (typeof document !== 'undefined') {
+            const mode = document.getElementById('select-ai-export-mode') as HTMLSelectElement | null;
+            const strategy = document.getElementById('select-ai-split-strategy') as HTMLSelectElement | null;
+            const strictContiguous = document.getElementById('check-ai-strict-contiguous') as HTMLInputElement | null;
+            assert(mode?.value === 'split' && strategy?.value === 'auto', 'V5.1 split export must be the UI default');
+            assert(strictContiguous?.checked === false, 'Strict Contiguous must default off');
+            assert(!document.getElementById('select-ai-dataset-version'), 'Legacy version selector must be absent');
+        }
     });
 
-    await runTest('14. Regression guard: V5.0 batch/streaming & V4 batch artifacts remain intact and pass audits', async () => {
+    await runTest('14. Regression guard: V5.0 batch/streaming artifacts remain intact and pass audits', async () => {
         const subWave = wave.slice(0, 400);
         const subBuf = toFloat64Buffer(subWave);
         const v50Batch = await buildV5ExportArtifacts({
@@ -1568,14 +1574,6 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
         });
         assert(v50Explicit.passed, 'V5.0 auditor regression failed');
 
-        const v4Batch = await buildV4ExportArtifacts({
-            rawCandleBuffer: subBuf,
-            symbol: 'SOLUSDT',
-            interval: '1m',
-            intervalMs: dt,
-            buildTimestamp: 1_700_000_000_000
-        });
-        assert(v4Batch.manifest.datasetVersion === 4 && v4Batch.auditResult.passed, 'V4 batch regression failed');
     });
 
     await runTest('15. Post-retest wasOutside contract (creation breakout + R1, wick penetration rejection, subsequent full-outside R2 pass)', async () => {

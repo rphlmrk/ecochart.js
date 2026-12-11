@@ -3,7 +3,6 @@ import { exportV5ToFolderOrOpfs, type StreamingSink } from '../data/StreamingDat
 import { V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
 import { createV5PipelineConfig } from '../indicators/mlr1/pipeline/V5PipelineEngine';
 import { createML1ZipExportRequest } from '../indicators/mlr1/integration/ML1IntegrationTypes';
-import { resolveAiExportVersion } from '../data/AIExportVersion';
 import type { ML1Candle } from '../indicators/mlr1/ML1FeatureTypes';
 
 function assert(condition: boolean, msg: string): asserts condition {
@@ -389,19 +388,17 @@ export async function runPhaseEV5ExportAcceptanceTests(): Promise<boolean> {
         );
     });
 
-    await runTest('6. Pure AIExportVersion routing (V5 default, V4 preserved, zero index.ts import)', async () => {
-        assert(resolveAiExportVersion('5') === 5, '5 must route to V5');
-        assert(resolveAiExportVersion('4') === 4, '4 must route to V4');
-        assert(resolveAiExportVersion(undefined) === 5 && resolveAiExportVersion(null) === 5 && resolveAiExportVersion('invalid') === 5,
-            'Missing/invalid values must route to V5');
+    await runTest('6. V5.1 split export is the default UI mode', async () => {
         if (typeof document !== 'undefined') {
-            const sel = document.getElementById('select-ai-dataset-version') as HTMLSelectElement | null;
-            const mtfChk = document.getElementById('check-ai-v4-3m5m-mtf');
-            const dtfxChks = document.querySelectorAll('.ai-v4-dtfx-tf');
-            if (sel) {
-                assert(resolveAiExportVersion(sel.value) === 5 && mtfChk !== null && dtfxChks.length === 3,
-                    'UI DOM controls mismatch');
-            }
+            const mode = document.getElementById('select-ai-export-mode') as HTMLSelectElement | null;
+            const splitStrategy = document.getElementById('select-ai-split-strategy') as HTMLSelectElement | null;
+            const splitDate = document.getElementById('ai-split-date');
+            const strictContiguous = document.getElementById('check-ai-strict-contiguous') as HTMLInputElement | null;
+            assert(!document.getElementById('select-ai-dataset-version'), 'Legacy dataset version selector must be absent');
+            assert(!document.getElementById('check-ai-v4-3m5m-mtf') && !document.querySelector('.ai-v4-dtfx-tf'),
+                'Legacy V4 controls must be absent');
+            assert(mode?.value === 'split' && splitStrategy?.value === 'auto' && !!splitDate && strictContiguous?.checked === false,
+                'V5.1 split mode, auto-split, manual date, or default gap handling is incorrect');
         }
     });
 

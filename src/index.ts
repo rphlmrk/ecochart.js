@@ -36,30 +36,21 @@ import { TimeAxisRenderer } from './renderer/TimeAxisRenderer';
 import { favoritesManager } from './data/FavoritesManager';
 import { DataWorkerClient } from './workers/DataWorkerClient';
 import { TimeframeResampler } from './data/TimeframeResampler';
+import type { RawSourceTimestampBounds } from './indicators/mlr1/dataset/ObservationBackbone';
 export { alertManager } from './alerts/AlertManager';
-import { AIExporter, createVerifiedV4DatasetArchive, DatasetAuditor } from './data/AIExporter';
-import { resolveAiExportVersion } from './data/AIExportVersion';
+import { AIExporter } from './data/AIExporter';
 import {
     StreamingDatasetExporter,
     exportV51BrowserToFolderOrOpfs,
     exportV51SplitToSinks,
-    exportV51ToFolderOrOpfs,
-    exportV5ToFolderOrOpfs,
-    runV3StreamingExportParityTest,
-    runV4StreamingExportParityTest
+    exportV51ToFolderOrOpfs
 } from './data/StreamingDatasetExporter';
 import type { StreamingSink } from './data/StreamingDatasetExporter';
 export {
     AIExporter,
-    DatasetAuditor,
     StreamingDatasetExporter,
-    createVerifiedV4DatasetArchive,
     exportV51SplitToSinks,
-    exportV51ToFolderOrOpfs,
-    exportV5ToFolderOrOpfs,
-    resolveAiExportVersion,
-    runV3StreamingExportParityTest,
-    runV4StreamingExportParityTest
+    exportV51ToFolderOrOpfs
 };
 
 export async function exportV51SplitToFolderOrOpfs(params: {
@@ -78,6 +69,9 @@ export async function exportV51SplitToFolderOrOpfs(params: {
     readonly requireFullAudit?: boolean;
     readonly requirePositiveWarmup?: boolean;
     readonly buildTimestamp?: number;
+    readonly onProgress?: (pct: number, detail: string) => void;
+    readonly sourceTimestampBounds?: RawSourceTimestampBounds;
+    readonly signal?: AbortSignal;
 }): Promise<{
     readonly result: Awaited<ReturnType<typeof exportV51SplitToSinks>>;
     readonly destinationType: 'directory_picker' | 'opfs';
@@ -206,6 +200,9 @@ export async function exportV51SplitToFolderOrOpfs(params: {
         requireContiguous: params.requireContiguous,
         requireFullAudit: params.requireFullAudit,
         buildTimestamp: params.buildTimestamp,
+        onProgress: params.onProgress,
+        sourceTimestampBounds: params.sourceTimestampBounds,
+        signal: params.signal,
         onBeforeCommit: requirePositiveWarmup
             ? async () => {
                 if (warmupContract !== 'FEATURE_MTF_ONLY' ||
@@ -216,7 +213,7 @@ export async function exportV51SplitToFolderOrOpfs(params: {
                     );
                 }
                 const warmupStartTimestamp = params.rawCandleBuffer[warmStartIndex * 6];
-                if (warmupStartTimestamp % 900_000 !== 0) {
+                if (includeMtf && warmupStartTimestamp % 900_000 !== 0) {
                     throw new Error(
                         'V5.1 Production Holdout Guard: warm-up start is not aligned to a 900_000 ms UTC boundary.'
                     );
@@ -233,8 +230,6 @@ export async function exportV51SplitToFolderOrOpfs(params: {
     });
 }
 import { BackgroundDataMiner } from './data/BackgroundDataMiner';
-import type { V4DTFXStrictCBCTimeframe } from './indicators/mlr1/teachers/DTFXStrictCBCTeacher';
-import type { V5ZoneTimeframe } from './indicators/mlr1/pipeline/V5OutcomeContracts';
 import { AlertUI } from './alerts/AlertUI';
 import { runMilestone1AcceptanceSuite } from './test/milestone1-acceptance';
 export { runMilestone1AcceptanceSuite };
@@ -246,14 +241,12 @@ import { runPhase3CTests } from './test/milestone3c-acceptance';
 import { runPhase3DTests } from './test/milestone3d-acceptance';
 import { runPhase3ETests } from './test/milestone3e-acceptance';
 import { runPhase5CAcceptanceSuite } from './test/milestone5c-acceptance';
-import { runPhase5BAcceptanceSuite } from './test/milestone5b-acceptance';
 export {
     runPhase3ATests,
     runPhase3BTests,
     runPhase3CTests,
     runPhase3DTests,
     runPhase3ETests,
-    runPhase5BAcceptanceSuite,
     runPhase5CAcceptanceSuite
 };
 export * from './indicators/mlr1/mtf/MTFTypes';
@@ -277,11 +270,9 @@ export * from './indicators/mlr1/dataset/ObservationBackbone';
 export * from './indicators/mlr1/integration/ML1IntegrationTypes';
 export * from './indicators/mlr1/integration/ML1DatasetProcessor';
 import { runPhase4BTests } from './test/milestone4b-acceptance';
-import { runProductionExporterAcceptanceSuite } from './test/production-exporter-acceptance';
 
 import { runPhase2JTests } from './test/milestone2j-acceptance';
 import { generatePhase2JReports } from './analysis/ML1FeatureAuditGenerator';
-import type { ML1Candle } from './indicators/mlr1/ML1FeatureTypes';
 import { runMilestone2AcceptanceSuite } from './test/run-milestone2';
 export { runMilestone2AcceptanceSuite };
 export { runPhase2JTests, generatePhase2JReports };
@@ -289,18 +280,11 @@ import { runPhase5DPhase1Tests } from './test/milestone5d-phase1-acceptance';
 export { runPhase5DPhase1Tests };
 import { runPhase5DPhase2Gate1Tests, runPhase5DPhase2Tests } from './test/milestone5d-phase2-acceptance';
 export { runPhase5DPhase2Gate1Tests, runPhase5DPhase2Tests };
-import { runPhase5DPhase3Tests } from './test/milestone5d-phase3-acceptance';
-export { runPhase5DPhase3Tests };
-import { runPhase5DPhase4Tests } from './test/milestone5d-phase4-acceptance';
-export { runPhase5DPhase4Tests };
 import { runPhase5DPhase5Tests } from './test/milestone5d-phase5-acceptance';
 export { runPhase5DPhase5Tests };
-import { runDTFXStrictCBCExportIntegrationTests } from './test/dtfx-strictcbc-export-integration-test';
-export { runDTFXStrictCBCExportIntegrationTests };
 import { runPhase1V6AcceptanceTests } from './test/phase1-v6-acceptance';
 import { runPhase2V4MTFAcceptanceTests } from './test/phase2-v4-mtf-acceptance';
 import { runPhase3V4TeachersAcceptanceTests } from './test/phase3-v4-teachers-acceptance';
-import { runPhase4V4ExportAcceptanceTests } from './test/phase4-v4-export-acceptance';
 import { runPhaseAV5DtfxAcceptanceTests } from './test/phaseA-v5-dtfx-acceptance';
 import { runPhaseBV5PhlAcceptanceTests } from './test/phaseB-v5-phl-acceptance';
 import { runPhaseCV5ChartAcceptanceTests } from './test/phaseC-v5-chart-acceptance';
@@ -316,7 +300,6 @@ export {
     runPhase1V6AcceptanceTests,
     runPhase2V4MTFAcceptanceTests,
     runPhase3V4TeachersAcceptanceTests,
-    runPhase4V4ExportAcceptanceTests,
     runPhaseAV5DtfxAcceptanceTests,
     runPhaseBV5PhlAcceptanceTests,
     runPhaseCV5ChartAcceptanceTests,
@@ -333,10 +316,9 @@ export async function runAllChronosV5VerificationSuites(
     suitesOverride?: ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>
 ): Promise<boolean> {
     const suites: ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]> = suitesOverride ?? [
-        ['V4 Phase 1', runPhase1V6AcceptanceTests],
-        ['V4 Phase 2', runPhase2V4MTFAcceptanceTests],
-        ['V4 Phase 3', runPhase3V4TeachersAcceptanceTests],
-        ['V4 Phase 4', runPhase4V4ExportAcceptanceTests],
+        ['Shared ML1_CONFIG_D features', runPhase1V6AcceptanceTests],
+        ['Shared 3m/5m MTF', runPhase2V4MTFAcceptanceTests],
+        ['Shared PHL/DTFX teachers', runPhase3V4TeachersAcceptanceTests],
         ['V5 Phase A', runPhaseAV5DtfxAcceptanceTests],
         ['V5 Phase B', runPhaseBV5PhlAcceptanceTests],
         ['V5 Step 3A', runPhaseDV5Step3AAcceptanceTests],
@@ -353,26 +335,6 @@ export async function runAllChronosV5VerificationSuites(
 }
 
 const auditBoundButtons = new WeakSet<HTMLElement>();
-
-function candlesFromFlatBuffer(buffer: Float64Array): ML1Candle[] {
-    if (buffer.length % 6 !== 0) {
-        throw new Error(`Candle data buffer length (${buffer.length}) is not divisible by six.`);
-    }
-
-    const candles: ML1Candle[] = [];
-    for (let offset = 0; offset < buffer.length; offset += 6) {
-        candles.push({
-            time: buffer[offset],
-            open: buffer[offset + 1],
-            high: buffer[offset + 2],
-            low: buffer[offset + 3],
-            close: buffer[offset + 4],
-            volume: buffer[offset + 5],
-            isSynthetic: false
-        });
-    }
-    return candles;
-}
 
 export interface SavedPaneState {
     symbol: string;
@@ -3539,6 +3501,7 @@ export class WorkspaceManager {
     }
 
     private static setupGlobalControls() {
+        let activeExportAbortController: AbortController | null = null;
 
         const dt = document.getElementById('drawing-toolbar');
         const dtHandle = document.getElementById('dt-drag-handle');
@@ -4901,6 +4864,25 @@ export class WorkspaceManager {
         const customDateBox = document.getElementById('ai-custom-date-container');
         const customStartDate = document.getElementById('ai-custom-start-date') as HTMLInputElement | null;
         const customEndDate = document.getElementById('ai-custom-end-date') as HTMLInputElement | null;
+        const exportModeSelect = document.getElementById('select-ai-export-mode') as HTMLSelectElement | null;
+        const splitSettings = document.getElementById('ai-split-settings');
+        const splitStrategySelect = document.getElementById('select-ai-split-strategy') as HTMLSelectElement | null;
+        const splitDateInput = document.getElementById('ai-split-date') as HTMLInputElement | null;
+        const autoSplitNote = document.getElementById('ai-split-auto-note');
+        const exportStartLabel = document.getElementById('btn-ai-export-start');
+        const updateExportModeControls = () => {
+            const splitMode = (exportModeSelect?.value ?? 'split') === 'split';
+            const manualSplit = (splitStrategySelect?.value ?? 'auto') === 'manual';
+            if (splitSettings) splitSettings.style.display = splitMode ? 'grid' : 'none';
+            if (splitDateInput) splitDateInput.style.display = splitMode && manualSplit ? 'block' : 'none';
+            if (autoSplitNote) autoSplitNote.style.display = splitMode && !manualSplit ? 'block' : 'none';
+            if (exportStartLabel) {
+                exportStartLabel.textContent = splitMode ? 'Export Discovery + Holdout' : 'Export Single V5.1 Folder';
+            }
+        };
+        exportModeSelect?.addEventListener('change', updateExportModeControls);
+        splitStrategySelect?.addEventListener('change', updateExportModeControls);
+        updateExportModeControls();
 
         // Initialize default dates (today & 30 days prior)
         const nowIso = new Date().toISOString().split('T')[0];
@@ -4969,305 +4951,34 @@ export class WorkspaceManager {
 
         btnAiExportAbort?.addEventListener('click', () => {
             BackgroundDataMiner.abort();
+            activeExportAbortController?.abort();
             resetTopbarButton();
             if (loadingOverlay) loadingOverlay.style.display = 'none';
         });
 
-        // Unified on-demand test runner for Milestones 1 through 4
+        // On-demand V5.1 verification runner
         const btnAiExportAudit = document.getElementById('btn-ai-export-audit');
         const runAiExportAudit = async () => {
             if (loadingOverlay) loadingOverlay.style.display = 'flex';
-            if (loadingTitle) loadingTitle.textContent = 'Running Milestones 1 to 4 Test Suites...';
-            if (loadingDetail) loadingDetail.textContent = 'Fetching real provenance data from Binance...';
-            await new Promise(resolve => setTimeout(resolve, 50));
-
+            if (loadingTitle) loadingTitle.textContent = 'Running V5.1 Verification...';
+            if (loadingDetail) loadingDetail.textContent = 'Executing shared feature, MTF, teacher, chart, and V5.1 export suites.';
             try {
-                const chart = WorkspaceManager.activeChart || WorkspaceManager.charts[0];
-                if (!chart) {
-                    throw new Error('Historical provenance audit requires an active chart.');
+                const suitesPassed = await runAllChronosV5VerificationSuites();
+                const chartPassed = runPhaseCV5ChartAcceptanceTests();
+                if (!suitesPassed || !chartPassed) {
+                    throw new Error('One or more V5.1 verification suites failed.');
                 }
-                if (chart.currentSymbol !== 'SOLUSDT' || chart.currentInterval !== '1m') {
-                    throw new Error(
-                        `Provenance Gate requires SOLUSDT 1m. Currently active: ${chart.currentSymbol} ${chart.currentInterval}`
-                    );
-                }
-                const intervalMs = 60_000;
-                const expectedSevenDayCandles = 7 * 24 * 60;
-                const expectedLastOpenTime =
-                    Math.floor(Date.now() / intervalMs) * intervalMs - intervalMs;
-                const expectedFirstOpenTime =
-                    expectedLastOpenTime - (expectedSevenDayCandles - 1) * intervalMs;
-                const realCandlesRaw = await BackgroundDataMiner.mineHistoricalCandles(
-                    chart.currentSymbol,
-                    chart.currentInterval,
-                    expectedSevenDayCandles * intervalMs,
-                    (progress) => {
-                        if (loadingDetail) {
-                            loadingDetail.textContent = `Fetching real provenance data: ${progress.percent}%`;
-                        }
-                    },
-                    expectedFirstOpenTime,
-                    expectedLastOpenTime
-                );
-                if (realCandlesRaw.length === 0 || realCandlesRaw.length % 6 !== 0) {
-                    throw new Error('Historical fetch returned empty or malformed data (not divisible by 6).');
-                }
-                const realCandles = candlesFromFlatBuffer(realCandlesRaw);
-                let lastTime = -1;
-                let firstTime = -1;
-                let expectedNextTime = -1;
-                for (let index = 0; index < realCandles.length; index++) {
-                    const candle = realCandles[index];
-                    if (candle.time < 1e12) {
-                        throw new Error(
-                            `Timestamp ${candle.time} appears to be in seconds; milliseconds are required.`
-                        );
-                    }
-                    if (!Number.isSafeInteger(candle.time) ||
-                        !Number.isFinite(candle.open) || !Number.isFinite(candle.high) ||
-                        !Number.isFinite(candle.low) || !Number.isFinite(candle.close) ||
-                        !Number.isFinite(candle.volume)) {
-                        throw new Error(`Non-finite or unsafe OHLCV value at candle index ${index}.`);
-                    }
-                    if (candle.open <= 0 || candle.high <= 0 || candle.low <= 0 || candle.close <= 0) {
-                        throw new Error(`Non-positive OHLC price at candle index ${index}.`);
-                    }
-                    if (candle.time % intervalMs !== 0) {
-                        throw new Error(
-                            `Timestamp ${candle.time} is not aligned to the ${chart.currentInterval} interval.`
-                        );
-                    }
-                    if (candle.high < candle.low ||
-                        candle.high < Math.max(candle.open, candle.close) ||
-                        candle.low > Math.min(candle.open, candle.close) ||
-                        candle.volume < 0) {
-                        throw new Error(`Structurally invalid OHLCV geometry at candle index ${index}.`);
-                    }
-                    if (index === 0) {
-                        firstTime = candle.time;
-                        if (candle.time !== expectedFirstOpenTime) {
-                            throw new Error(
-                                `Historical first candle mismatch: expected ${expectedFirstOpenTime}, got ${candle.time}.`
-                            );
-                        }
-                    } else {
-                        if (candle.time <= lastTime) {
-                            throw new Error(
-                                `Chronological anomaly detected in fetched data at index ${index}: ${candle.time} <= ${lastTime}`
-                            );
-                        }
-                        if (expectedNextTime !== -1 && candle.time !== expectedNextTime) {
-                            throw new Error(
-                                `Missing 1m candle detected. Expected ${expectedNextTime}, got ${candle.time}. ` +
-                                `Delta: ${candle.time - expectedNextTime}ms`
-                            );
-                        }
-                    }
-                    const expectedTime = expectedFirstOpenTime + index * intervalMs;
-                    if (candle.time !== expectedTime) {
-                        throw new Error(
-                            `Historical candle boundary mismatch at index ${index}: expected ${expectedTime}, got ${candle.time}.`
-                        );
-                    }
-                    lastTime = candle.time;
-                    expectedNextTime = candle.time + intervalMs;
-                }
-                if (realCandles.length !== expectedSevenDayCandles) {
-                    throw new Error(
-                        `Expected exactly ${expectedSevenDayCandles} contiguous 1m candles for provenance, got ${realCandles.length}.`
-                    );
-                }
-                if (lastTime !== expectedLastOpenTime ||
-                    lastTime - firstTime !== (expectedSevenDayCandles - 1) * intervalMs) {
-                    throw new Error(
-                        'Historical data does not span the exact seven-day candle-open range.'
-                    );
-                }
-                console.log(
-                    `Provenance Data Verified: ${realCandles.length} contiguous candles from ` +
-                    `${new Date(firstTime).toISOString()} to ${new Date(lastTime).toISOString()}`
-                );
-
-                console.log('\n======================================================');
-                console.log('🚀 EXECUTING COMPLETE ML-R1 SUITE: MILESTONES 1 TO 4');
-                console.log('======================================================');
-                if (loadingDetail) {
-                    loadingDetail.textContent = 'Executing full M1, M2 (2A-2H, 2J), M3 (3A-3E), and M4B pipelines...';
-                }
-                await new Promise(resolve => setTimeout(resolve, 50));
-
-                // Milestone 1 (Causal StrictCBC Teacher)
-                if (!runMilestone1AcceptanceSuite()) throw new Error('Milestone 1 suite failed');
-                console.log('✅ Milestone 1: Passed (Causal StrictCBC Teacher)');
-
-                // Milestone 2 (2A–2H core, 2J schema, quantitative audit, and real provenance)
-                if (!runMilestone2AcceptanceSuite(realCandles, chart.currentSymbol, chart.currentInterval)) {
-                    throw new Error('Milestone 2 complete suite or historical provenance validation failed');
-                }
-                console.log('✅ Milestone 2: Passed (Complete 2A–2H, 2J, Quantitative Audit & Historical Provenance)');
-
-                // Milestone 3 (All 77 Multi-Timeframe Integration Tests)
-                if (!runPhase3ATests()) throw new Error('Milestone 3A suite failed');
-                if (!runPhase3BTests()) throw new Error('Milestone 3B suite failed');
-                if (!runPhase3CTests()) throw new Error('Milestone 3C suite failed');
-                if (!runPhase3DTests()) throw new Error('Milestone 3D suite failed');
-                if (!runPhase3ETests()) throw new Error('Milestone 3E suite failed');
-                console.log('✅ Milestone 3: Passed (77/77 MTF Integration Tests)');
-
-                // Milestone 4B (Source Integrity & Observation Backbone)
-                if (!runPhase4BTests()) {
-                    throw new Error('Milestone 4B suite failed');
-                }
-                console.log('✅ Milestone 4B: Passed');
-
-                // V3 Production Exporter Regression
-                // Its 10 backend tests are verified separately in Node CLI.
-                // The browser-only V3 DOM assertion is superseded by V4 DOM acceptance.
-                // Do not execute the legacy V3 browser suite against the V4 interface.
-                if (typeof document === 'undefined') {
-                    if (!await runProductionExporterAcceptanceSuite()) {
-                        throw new Error('Production exporter integrity suite failed');
-                    }
-                    console.log('✅ Production V3 Exporter backend regression passed');
-                } else {
-                    console.log(
-                        'ℹ️ V3 Production Exporter: backend regression verified separately in Node CLI; ' +
-                        'legacy V3 DOM assertion superseded by V4 browser acceptance'
-                    );
-                }
-
-                // Milestone 5B (Export request contract & pre-ZIP enforcement)
-                if (!await runPhase5BAcceptanceSuite()) {
-                    throw new Error('Milestone 5B suite failed');
-                }
-                console.log('✅ Milestone 5B: Passed');
-
-                // Milestone 5C (BackgroundDataMiner & Job Processor Integration)
-                if (!await runPhase5CAcceptanceSuite()) {
-                    throw new Error('Milestone 5C suite failed');
-                }
-                console.log('✅ Milestone 5C: Passed (18/18 Acceptance Tests)');
-
-                // Phase 5D (V3 Multi-Teacher, 134-Feature CONFIG_C, Replay, Auditor & Chart Parity)
-                if (loadingDetail) {
-                    loadingDetail.textContent = 'Executing Phase 5D (V3 Phases 1–5 & 650-Candle Streaming Parity)...';
-                }
-                await new Promise(resolve => setTimeout(resolve, 50));
-
-                const phase5dGates: Array<{ name: string; passed: boolean }> = [];
-                const recordGate = (name: string, passed: boolean) => {
-                    phase5dGates.push({ name, passed });
-                    if (!passed) throw new Error(`${name} failed`);
-                    console.log(`✅ ${name}: Passed`);
-                };
-
-                recordGate('Phase 5D Phase 1 (Exhaustion, VCS 360, VAM, ML1_CONFIG_C)', runPhase5DPhase1Tests());
-                recordGate('Phase 5D Phase 2 (Gate 1 + All 4 Teachers)', runPhase5DPhase2Tests());
-                recordGate('Phase 5D Phase 3 (Shared V3 Pipeline & 60/120/180 Replay)', runPhase5DPhase3Tests());
-                recordGate('Phase 5D Phase 4 (V3 Exporters & Artifact Auditor)', await runPhase5DPhase4Tests());
-                recordGate('Phase 5D Phase 5 (Chart Plugins & Engine Parity)', runPhase5DPhase5Tests());
-                recordGate('V3 Streaming Parity (Synthetic 650-Candle CSV/SHA-256/Manifest)', await runV3StreamingExportParityTest(650));
-
-                // Dedicated V4 Stage Gates (properly awaited with independent accounting)
-                const v4Gates: Array<{ name: string; passed: boolean }> = [];
-                const recordV4Gate = (name: string, passed: boolean) => {
-                    v4Gates.push({ name, passed });
-                    if (!passed) throw new Error(`${name} failed`);
-                    console.log(`✅ ${name}: Passed`);
-                };
-
-                recordV4Gate('V4 Phase 1 (V6 / ML1_CONFIG_D)', runPhase1V6AcceptanceTests());
-                recordV4Gate('V4 Phase 2 (3m & 5m MTF)', runPhase2V4MTFAcceptanceTests());
-                recordV4Gate('V4 Phase 3 (Teachers & Plugins)', runPhase3V4TeachersAcceptanceTests());
-                recordV4Gate('V4 Phase 4 (Pipeline, Auditor & Parity)', await runPhase4V4ExportAcceptanceTests());
-                recordV4Gate('V4 Streaming Parity (Synthetic 900-Candle CSV/SHA-256/Manifest)', await runV4StreamingExportParityTest(900));
-
-                // V3 Deterministic Reconstruction Verification
-                if (loadingDetail) loadingDetail.textContent = 'Verifying V3 Deterministic Reconstruction parity...';
-                await new Promise(resolve => setTimeout(resolve, 50));
-
-                const testSlice = realCandlesRaw.subarray(0, 650 * 6);
-                if (testSlice.length !== 650 * 6) {
-                    throw new Error('V3 Deterministic Reconstruction requires exactly 650 candles.');
-                }
-                const deterministicFixedTimestamp = 1_700_000_000_000;
-                const runV3PipelinePass = () => AIExporter.buildV3ExportArtifacts({
-                    rawCandleBuffer: testSlice,
-                    symbol: 'SOLUSDT',
-                    interval: '1m',
-                    intervalMs: 60_000,
-                    include15mMtf: true,
-                    buildTimestamp: deterministicFixedTimestamp
-                });
-                const pass1 = await runV3PipelinePass();
-                const pass2 = await runV3PipelinePass();
-                if (pass1.strategyEventRows.length === 0 || pass1.outcomeAccounting.eligibleEvents === 0) {
-                    throw new Error(
-                        'V3 Deterministic Reconstruction requires at least one eligible event with a complete 180-bar horizon.'
-                    );
-                }
-                if (pass1.manifest.buildTimestamp !== deterministicFixedTimestamp ||
-                    pass2.manifest.buildTimestamp !== deterministicFixedTimestamp) {
-                    throw new Error('V3 Deterministic Reconstruction did not use the fixed build timestamp.');
-                }
-                const pass1EventIds = pass1.strategyEventRows.map(event => event.event_id);
-                const pass2EventIds = pass2.strategyEventRows.map(event => event.event_id);
-                const pass1Archive = await AIExporter.createVerifiedV3DatasetArchive(pass1, testSlice);
-                const pass2Archive = await AIExporter.createVerifiedV3DatasetArchive(pass2, testSlice);
-                const archiveBytesMatch = pass1Archive.length === pass2Archive.length &&
-                    pass1Archive.every((byte, index) => byte === pass2Archive[index]);
-                if (pass1.continuousCsv !== pass2.continuousCsv ||
-                    pass1.representationCsv !== pass2.representationCsv ||
-                    pass1.strategyEventsCsv !== pass2.strategyEventsCsv ||
-                    pass1.strategyEventRows.length !== pass2.strategyEventRows.length ||
-                    JSON.stringify(pass1EventIds) !== JSON.stringify(pass2EventIds) ||
-                    JSON.stringify(pass1.manifest) !== JSON.stringify(pass2.manifest) ||
-                    JSON.stringify(pass1.outcomeAccounting) !== JSON.stringify(pass2.outcomeAccounting) ||
-                    JSON.stringify(pass1.auditResult) !== JSON.stringify(pass2.auditResult) ||
-                    !archiveBytesMatch) {
-                    throw new Error(
-                        'V3 Deterministic Reconstruction Failure: shared V3 pipeline produced divergent artifacts or manifest metrics.'
-                    );
-                }
-                console.log(
-                    '✅ V3 Deterministic Reconstruction: shared V3 pipeline achieved bitwise parity ' +
-                    'across CSV artifacts, audit results, and manifest metrics.'
-                );
-
-                const phase5dFailed = phase5dGates.filter(g => !g.passed).length;
-                if (phase5dFailed > 0 || phase5dGates.length !== 6) {
-                    throw new Error(`Stage 1 incomplete: ${phase5dFailed} Phase 5D gates failed.`);
-                }
-                const v4Failed = v4Gates.filter(g => !g.passed).length;
-                if (v4Failed > 0 || v4Gates.length !== 5) {
-                    throw new Error(`V4 Gate incomplete: ${v4Failed} V4 gates failed.`);
-                }
-
-                console.log('\n======================================================');
-                console.log('🏆 STAGE 1 GATE VERIFIED: M1–M5C + PHASE 5D (1–5) + V3 PARITY');
-                console.log(`   ↳ Timestamp UTC:      ${new Date().toISOString()}`);
-                console.log(`   ↳ Browser Runtime:    ${navigator.userAgent}`);
-                console.log(`   ↳ Active Feed:        ${chart.currentSymbol} ${chart.currentInterval} (${realCandles.length} candles verified)`);
-                console.log('   ↳ Core Gates:         M1, M2, M3A–3E, M4B, ProdExporter, M5B, M5C, V3-Deterministic-Recon (all reached without throw)');
-                console.log(`   ↳ Phase 5D + V3 Gate: ${phase5dGates.length}/${phase5dGates.length} passed, ${phase5dFailed} failed`);
-                console.log('======================================================\n');
-
-                if (loadingDetail) {
-                    loadingDetail.textContent = '✅ Stage 1 Complete (All M1–5C & Phase 5D Suites Passed)! Check console.';
-                }
-
-                setTimeout(() => {
-                    if (loadingOverlay) loadingOverlay.style.display = 'none';
-                    modalAiExport?.close();
-                }, 1400);
+                if (loadingDetail) loadingDetail.textContent = 'V5.1 verification passed.';
+                console.info('V5.1 verification: all suites passed.');
             } catch (error) {
                 const message = error instanceof Error ? error.message : String(error);
                 console.error('[AI Export] Test suite execution error:', error);
-                if (loadingDetail) loadingDetail.textContent = `❌ ${message}. Check DevTools console.`;
+                if (loadingDetail) loadingDetail.textContent = `Verification failed: ${message}`;
+                alert(`V5.1 verification failed: ${message}`);
+            } finally {
                 setTimeout(() => {
                     if (loadingOverlay) loadingOverlay.style.display = 'none';
-                }, 2000);
-                alert(`Test Suite failed: ${message}`);
+                }, 1400);
             }
         };
         if (btnAiExportAudit && !auditBoundButtons.has(btnAiExportAudit)) {
@@ -5308,30 +5019,20 @@ export class WorkspaceManager {
                 alert(`Unsupported chart interval for export: ${exportInterval}`);
                 return;
             }
-            const versionSelect = document.getElementById('select-ai-dataset-version') as HTMLSelectElement | null;
-            const exportVersion = resolveAiExportVersion(versionSelect?.value);
             if (exportInterval !== '1m') {
-                alert(`V${exportVersion} Dataset export requires a 1m base chart.`);
+                alert('V5.1 Dataset export requires a 1m base chart.');
                 return;
             }
-            const VALID_V4_DTFX_TFS = new Set<V4DTFXStrictCBCTimeframe>(['1m', '3m', '5m']);
-            const rawV4DtfxTfs = Array.from(document.querySelectorAll('.ai-v4-dtfx-tf:checked'))
-                .map(el => (el as HTMLInputElement).value);
-            if (rawV4DtfxTfs.length === 0) {
-                alert('Select at least one DTFX StrictCBC timeframe (1m, 3m, 5m).');
+            const exportMode = (exportModeSelect?.value ?? 'split') === 'single' ? 'single' : 'split';
+            const splitStrategy = splitStrategySelect?.value ?? 'auto';
+            if (exportMode === 'split' && splitStrategy === 'manual' && !splitDateInput?.value) {
+                alert('Select a Split Date (UTC) or choose Auto-Split.');
                 return;
             }
-            for (const tf of rawV4DtfxTfs) {
-                if (!VALID_V4_DTFX_TFS.has(tf as V4DTFXStrictCBCTimeframe)) {
-                    alert(`Unsupported DTFX StrictCBC timeframe: '${tf}'.`);
-                    return;
-                }
-            }
-            if (new Set(rawV4DtfxTfs).size !== rawV4DtfxTfs.length) {
-                alert('Duplicate DTFX StrictCBC timeframe entries are not permitted.');
-                return;
-            }
-            const selectedV4DtfxTfs = rawV4DtfxTfs as V4DTFXStrictCBCTimeframe[];
+            const include3m5mMtf =
+                (document.getElementById('check-ai-3m5m-mtf') as HTMLInputElement | null)?.checked ?? true;
+            const requireContiguous =
+                (document.getElementById('check-ai-strict-contiguous') as HTMLInputElement | null)?.checked ?? false;
             const expectedCandleCount = Math.max(1, Math.ceil(durationMs / intervalMs));
             const expectedEndOpenTimestamp = Math.floor(Date.now() / intervalMs) * intervalMs - intervalMs;
             const expectedStartOpenTimestamp =
@@ -5348,6 +5049,7 @@ export class WorkspaceManager {
             }
 
             const exportAbortController = new AbortController();
+            activeExportAbortController = exportAbortController;
 
             // 1. NON-BLOCKING: Close modal immediately so the chart is 100% usable!
             modalAiExport?.close();
@@ -5391,83 +5093,108 @@ export class WorkspaceManager {
                         endTimestamp: customEndMs
                     });
                 } else {
-                    AIExporter.assertCandleBufferMatchesExactRange(
-                        rawCandleBuffer,
-                        intervalMs,
-                        expectedStartOpenTimestamp,
-                        expectedEndOpenTimestamp,
-                        expectedCandleCount
-                    );
+                    if (requireContiguous) {
+                        AIExporter.assertCandleBufferMatchesExactRange(
+                            rawCandleBuffer,
+                            intervalMs,
+                            expectedStartOpenTimestamp,
+                            expectedEndOpenTimestamp,
+                            expectedCandleCount
+                        );
+                    } else {
+                        AIExporter.assertCandleBufferWithinBounds(rawCandleBuffer, {
+                            startTimestamp: expectedStartOpenTimestamp,
+                            endTimestamp: expectedEndOpenTimestamp
+                        });
+                    }
                 }
-                const mtfV4Check = document.getElementById('check-ai-v4-3m5m-mtf') as HTMLInputElement | null;
-                const include3m5mMtf = exportInterval === '1m' && (mtfV4Check?.checked ?? true);
                 const sourceBounds = customStartMs !== undefined && customEndMs !== undefined
                     ? { startTimestamp: customStartMs, endTimestamp: customEndMs }
                     : undefined;
-
-                if (exportVersion === 5) {
-                    if (!selectedDirHandle && !StreamingDatasetExporter.isOpfsSupported()) {
-                        rawCandleBuffer = null;
-                        throw new Error(
-                            'V5.1 Dataset streaming export requires File System Access API (folder picker) or OPFS support in this browser.'
-                        );
-                    }
-                    if (loadingTitle) {
-                        loadingTitle.textContent = 'Streaming 6-File V5.1 PHL+DTFX Dataset...';
-                    }
-                    if (loadingDetail) loadingDetail.textContent = 'Processing V5.1 1m/3m/5m PHL + DTFX body-fib05 mitigation & zone summaries...';
-
-                    const streamV51Result = await exportV51BrowserToFolderOrOpfs({
-                        rawCandleBuffer,
-                        symbol: exportSymbol,
-                        interval: exportInterval,
-                        intervalMs,
-                        include3m5mMtf,
-                        timeframes: selectedV4DtfxTfs as readonly V5ZoneTimeframe[],
-                        requireContiguous: false,
-                        rootDirHandle: selectedDirHandle,
-                        sourceTimestampBounds: sourceBounds,
-                        signal: exportAbortController.signal,
-                        onProgress: (pct: number, detail: string) => {
-                            if (progressFill) progressFill.style.width = `${pct}%`;
-                            if (progressPct) progressPct.textContent = `${pct}%`;
-                            if (loadingDetail) loadingDetail.textContent = detail;
-                        }
-                    });
+                if (!selectedDirHandle && !StreamingDatasetExporter.isOpfsSupported()) {
                     rawCandleBuffer = null;
-                    console.log('✅ Streaming V5.1 Export Complete:', streamV51Result);
-                    if (loadingDetail) {
-                        loadingDetail.textContent = `Exported V5.1 ${streamV51Result.telemetry.totalEvents} candidates (${streamV51Result.telemetry.durationMs}ms, peak heap ${streamV51Result.telemetry.peakHeapMB ?? 'N/A'} MB).`;
-                    }
-                } else {
-                    if (loadingTitle) {
-                        loadingTitle.textContent = 'Streaming 4-File V4 Multi-Teacher Dataset...';
-                    }
-                    if (loadingDetail) loadingDetail.textContent = 'Processing V4 1m/3m/5m features & writing chunks...';
-
-                    const streamResult = await StreamingDatasetExporter.exportV4ToFolderOrOpfs({
-                        rawCandleBuffer,
-                        symbol: exportSymbol,
-                        interval: exportInterval,
-                        intervalMs,
-                        include3m5mMtf,
-                        phlTimeframes: ['1m', '3m', '5m'] as const, // Contract: PHL is fixed at 1m, 3m, 5m (ps=8)
-                        dtfxStrictCbcTimeframes: selectedV4DtfxTfs,
-                        rootDirHandle: selectedDirHandle,
-                        sourceTimestampBounds: sourceBounds,
-                        signal: exportAbortController.signal,
-                        onProgress: (pct: number, detail: string) => {
-                            if (progressFill) progressFill.style.width = `${pct}%`;
-                            if (progressPct) progressPct.textContent = `${pct}%`;
-                            if (loadingDetail) loadingDetail.textContent = detail;
-                        }
-                    });
-                    rawCandleBuffer = null;
-                    console.log('✅ Streaming V4 Export Complete:', streamResult);
-                    if (loadingDetail) {
-                        loadingDetail.textContent = `Exported ${streamResult.telemetry.totalEvents} events (${streamResult.telemetry.durationMs}ms, peak heap ${streamResult.telemetry.peakHeapMB ?? 'N/A'} MB).`;
-                    }
+                    throw new Error('V5.1 export needs a folder picker or OPFS support in this browser.');
                 }
+                const onExportProgress = (pct: number, detail: string) => {
+                    if (progressFill) progressFill.style.width = `${pct}%`;
+                    if (progressPct) progressPct.textContent = `${pct}%`;
+                    if (loadingDetail) loadingDetail.textContent = detail;
+                };
+                if (exportMode === 'split') {
+                    const candleCount = rawCandleBuffer.length / 6;
+                    if (candleCount < 2) throw new Error('Split export requires at least two candles.');
+                    const firstTimestamp = rawCandleBuffer[0];
+                    const lastTimestamp = rawCandleBuffer[(candleCount - 1) * 6];
+                    let splitIndex: number;
+                    if (splitStrategy === 'manual') {
+                        const splitEnd = Date.parse(`${splitDateInput!.value}T23:59:59.999Z`);
+                        if (!Number.isSafeInteger(splitEnd)) throw new Error('Invalid Split Date (UTC).');
+                        let low = 0;
+                        let high = candleCount;
+                        while (low < high) {
+                            const mid = Math.floor((low + high) / 2);
+                            if (rawCandleBuffer[mid * 6] <= splitEnd) low = mid + 1;
+                            else high = mid;
+                        }
+                        splitIndex = low - 1;
+                    } else if (lastTimestamp - firstTimestamp > 45 * 86_400_000) {
+                        const holdoutStartTarget = lastTimestamp - 30 * 86_400_000;
+                        let low = 0;
+                        let high = candleCount;
+                        while (low < high) {
+                            const mid = Math.floor((low + high) / 2);
+                            if (rawCandleBuffer[mid * 6] <= holdoutStartTarget) low = mid + 1;
+                            else high = mid;
+                        }
+                        splitIndex = low - 1;
+                    } else {
+                        splitIndex = Math.floor(candleCount * 0.75) - 1;
+                    }
+                    if (splitIndex < 0 || splitIndex >= candleCount - 1) {
+                        throw new Error('Split Date must leave at least one candle in Discovery and Holdout.');
+                    }
+                    const splitTimestampInclusive = rawCandleBuffer[splitIndex * 6];
+                    if (loadingTitle) loadingTitle.textContent = 'Streaming V5.1 Discovery + Holdout';
+                    const splitResult = await exportV51SplitToFolderOrOpfs({
+                        rawCandleBuffer,
+                        symbol: exportSymbol,
+                        interval: exportInterval,
+                        intervalMs,
+                        splitTimestampInclusive,
+                        include3m5mMtf,
+                        requireContiguous,
+                        requirePositiveWarmup: true,
+                        rootDirHandle: selectedDirHandle,
+                        sourceTimestampBounds: sourceBounds,
+                        signal: exportAbortController.signal,
+                        buildTimestamp: Date.now(),
+                        onProgress: onExportProgress
+                    });
+                    if (loadingDetail) {
+                        loadingDetail.textContent = `Discovery and Holdout exported. Holdout warm-up: ${splitResult.result.warmupCandleCount} candles (${splitResult.result.warmupContract}).`;
+                    }
+                    console.info('V5.1 split export complete:', splitResult);
+                } else {
+                    if (loadingTitle) loadingTitle.textContent = 'Streaming V5.1 Single Folder';
+                    const streamResult = await exportV51BrowserToFolderOrOpfs({
+                        rawCandleBuffer,
+                        symbol: exportSymbol,
+                        interval: exportInterval,
+                        intervalMs,
+                        include3m5mMtf,
+                        timeframes: ['1m', '3m', '5m'] as const,
+                        requireContiguous,
+                        rootDirHandle: selectedDirHandle,
+                        sourceTimestampBounds: sourceBounds,
+                        signal: exportAbortController.signal,
+                        onProgress: onExportProgress
+                    });
+                    if (loadingDetail) {
+                        loadingDetail.textContent = `V5.1 exported ${streamResult.telemetry.totalEvents} candidates in ${streamResult.telemetry.durationMs}ms.`;
+                    }
+                    console.info('V5.1 single-folder export complete:', streamResult);
+                }
+                rawCandleBuffer = null;
                 resetTopbarButton();
                 setTimeout(() => {
                     if (loadingOverlay) loadingOverlay.style.display = 'none';
@@ -5484,6 +5211,10 @@ export class WorkspaceManager {
                     alert(`Mining stopped: ${err.message}`);
                 }
                 if (loadingOverlay) loadingOverlay.style.display = 'none';
+            } finally {
+                if (activeExportAbortController === exportAbortController) {
+                    activeExportAbortController = null;
+                }
             }
         });
         // --- END PHASE 5: CHUNK A ---
@@ -6426,7 +6157,6 @@ export class WorkspaceManager {
         (window as any).runPhase3CTests = runPhase3CTests;
         (window as any).runPhase3DTests = runPhase3DTests;
         (window as any).runPhase3ETests = runPhase3ETests;
-        (window as any).runPhase5BAcceptanceSuite = runPhase5BAcceptanceSuite;
         (window as any).runPhase4BTests = runPhase4BTests;
         (window as any).runPhase2JTests = runPhase2JTests;
         (window as any).generatePhase2JReports = generatePhase2JReports;
@@ -6434,15 +6164,10 @@ export class WorkspaceManager {
         (window as any).runPhase5DPhase1Tests = runPhase5DPhase1Tests;
         (window as any).runPhase5DPhase2Gate1Tests = runPhase5DPhase2Gate1Tests;
         (window as any).runPhase5DPhase2Tests = runPhase5DPhase2Tests;
-        (window as any).runPhase5DPhase3Tests = runPhase5DPhase3Tests;
-        (window as any).runPhase5DPhase4Tests = runPhase5DPhase4Tests;
         (window as any).runPhase5DPhase5Tests = runPhase5DPhase5Tests;
-        (window as any).runV3StreamingExportParityTest = runV3StreamingExportParityTest;
-        (window as any).runV4StreamingExportParityTest = runV4StreamingExportParityTest;
         (window as any).runPhase1V6AcceptanceTests = runPhase1V6AcceptanceTests;
         (window as any).runPhase2V4MTFAcceptanceTests = runPhase2V4MTFAcceptanceTests;
         (window as any).runPhase3V4TeachersAcceptanceTests = runPhase3V4TeachersAcceptanceTests;
-        (window as any).runPhase4V4ExportAcceptanceTests = runPhase4V4ExportAcceptanceTests;
         (window as any).runPhaseAV5DtfxAcceptanceTests = runPhaseAV5DtfxAcceptanceTests;
         (window as any).runPhaseBV5PhlAcceptanceTests = runPhaseBV5PhlAcceptanceTests;
         (window as any).runPhaseCV5ChartAcceptanceTests = runPhaseCV5ChartAcceptanceTests;

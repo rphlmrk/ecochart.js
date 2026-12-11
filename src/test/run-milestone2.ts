@@ -68,8 +68,9 @@ export function runMilestone2AcceptanceSuite(
     return true;
 }
 
-const isDirectRun = typeof process !== 'undefined' && process.argv && process.argv[1]?.includes('run-milestone2');
+const nodeProcess = (globalThis as typeof globalThis & { process?: { argv?: string[]; exit?: (code?: number) => never } }).process;
+const isDirectRun = nodeProcess?.argv?.[1]?.includes('run-milestone2') ?? false;
 if (isDirectRun) {
     const success = runMilestone2AcceptanceSuite();
-    process.exit(success ? 0 : 1);
+    nodeProcess?.exit?.(success ? 0 : 1);
 }

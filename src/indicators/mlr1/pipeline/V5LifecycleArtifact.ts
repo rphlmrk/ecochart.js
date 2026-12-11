@@ -25,7 +25,7 @@ import {
     type V5ZoneSource,
     type V5ZoneTimeframe
 } from './V5OutcomeContracts';
-import { parseCsvDocumentCRLF, serializeCsvRecord } from './V3ArtifactAuditor';
+import { parseCsvDocumentCRLF, serializeCsvRecord } from './CsvRecords';
 
 export const V5_ZONE_LIFECYCLE_COLUMNS: readonly (keyof V5ZoneLifecycleRecord)[] = Object.freeze([
     'lifecycleId',

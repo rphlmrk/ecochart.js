@@ -391,13 +391,18 @@ def _select_validation_threshold(events: pd.DataFrame,
     net = pd.to_numeric(events["net_r_120"], errors="coerce").to_numpy(dtype=np.float64)
     valid_indices = np.flatnonzero(resolved_mask)
     _require(len(valid_indices) > 0, "Validation has no resolved H120 outcomes for threshold selection")
-    candidates = np.unique(probabilities[valid_indices])
+    candidate_probabilities = probabilities[valid_indices]
+    candidates = np.unique(np.quantile(candidate_probabilities, np.linspace(0.0, 1.0, 101)))
+    min_selected = (
+        1 if len(valid_indices) < 10
+        else max(10, int(0.10 * len(valid_indices)))
+    )
     best_threshold = float(candidates[0])
     best_expectancy = -np.inf
     best_count = -1
     for threshold in candidates:
         selected = valid_indices[probabilities[valid_indices] >= threshold]
-        if not len(selected):
+        if len(selected) < min_selected:
             continue
         expectancy = float(np.mean(net[selected] - FRICTION_R))
         if expectancy > best_expectancy or (

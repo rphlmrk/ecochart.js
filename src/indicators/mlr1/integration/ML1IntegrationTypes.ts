@@ -1,10 +1,6 @@
 import type { DatasetDateRange } from '../dataset/DatasetConfig';
 import type { DatasetManifest } from '../dataset/DatasetManifest';
 import {
-    MLR1_V3_MODEL_INPUT_SCHEMA_VERSION,
-    MLR1_V3_REPRESENTATION_SCHEMA_VERSION,
-    MLR1_V4_MODEL_INPUT_SCHEMA_VERSION,
-    MLR1_V4_REPRESENTATION_SCHEMA_VERSION,
     MLR1_V5_MODEL_INPUT_SCHEMA_VERSION,
     MLR1_V5_REPRESENTATION_SCHEMA_VERSION,
     MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION,
@@ -113,17 +109,7 @@ const DATASET_REFERENCE_KEYS = [
     'integrityStatus'
 ] as const;
 const DATE_RANGE_KEYS = ['startTimestamp', 'endTimestamp'] as const;
-const PROFILE_SCHEMA_VERSIONS_BY_DATASET_VERSION: Readonly<Record<3 | 4 | 5, Readonly<Record<ML1ExportProfile, string>>>> = {
-    3: {
-        MODEL_INPUTS: MLR1_V3_MODEL_INPUT_SCHEMA_VERSION,
-        STRUCTURAL_TEACHER: MLR1_V3_REPRESENTATION_SCHEMA_VERSION,
-        FORWARD_OUTCOMES: MLR1_V3_REPRESENTATION_SCHEMA_VERSION
-    },
-    4: {
-        MODEL_INPUTS: MLR1_V4_MODEL_INPUT_SCHEMA_VERSION,
-        STRUCTURAL_TEACHER: MLR1_V4_REPRESENTATION_SCHEMA_VERSION,
-        FORWARD_OUTCOMES: MLR1_V4_REPRESENTATION_SCHEMA_VERSION
-    },
+const PROFILE_SCHEMA_VERSIONS_BY_DATASET_VERSION: Readonly<Record<5, Readonly<Record<ML1ExportProfile, string>>>> = {
     5: {
         MODEL_INPUTS: MLR1_V5_MODEL_INPUT_SCHEMA_VERSION,
         STRUCTURAL_TEACHER: MLR1_V5_REPRESENTATION_SCHEMA_VERSION,
@@ -189,8 +175,8 @@ function validateDatasetReference(datasetRef: unknown): asserts datasetRef is ML
     ] as const) {
         assertNonEmptyString(datasetRef[key], `datasetRef.${key}`);
     }
-    if (datasetRef.datasetVersion !== 3 && datasetRef.datasetVersion !== 4 && datasetRef.datasetVersion !== 5) {
-        throw new Error('ML1 Export Request Error: datasetRef.datasetVersion must be 3, 4, or 5.');
+    if (datasetRef.datasetVersion !== 5) {
+        throw new Error('ML1 Export Request Error: datasetRef.datasetVersion must be 5.');
     }
     if (datasetRef.integrityStatus !== 'VALIDATED') {
         throw new Error("ML1 Export Request Error: datasetRef.integrityStatus must be 'VALIDATED'.");
@@ -237,7 +223,7 @@ export function validateML1ExportRequest(request: unknown): asserts request is M
     }
     const profile = request.exportProfile as ML1ExportProfile;
     const expectedSchema =
-        PROFILE_SCHEMA_VERSIONS_BY_DATASET_VERSION[request.datasetRef.datasetVersion as 3 | 4 | 5]?.[profile];
+        PROFILE_SCHEMA_VERSIONS_BY_DATASET_VERSION[request.datasetRef.datasetVersion as 5]?.[profile];
     const validV5Schemas: Readonly<Record<ML1ExportProfile, readonly string[]>> = {
         MODEL_INPUTS: [MLR1_V5_MODEL_INPUT_SCHEMA_VERSION, MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION],
         STRUCTURAL_TEACHER: [MLR1_V5_REPRESENTATION_SCHEMA_VERSION, MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION],
@@ -250,7 +236,7 @@ export function validateML1ExportRequest(request: unknown): asserts request is M
         request.schemaVersion === MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION;
     const expectedFeatureSchema = isV5Allowed
         ? (isV51Schema ? MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION : MLR1_V5_MODEL_INPUT_SCHEMA_VERSION)
-        : PROFILE_SCHEMA_VERSIONS_BY_DATASET_VERSION[request.datasetRef.datasetVersion as 3 | 4 | 5]?.MODEL_INPUTS;
+        : PROFILE_SCHEMA_VERSIONS_BY_DATASET_VERSION[request.datasetRef.datasetVersion as 5]?.MODEL_INPUTS;
     const isFeatureSchemaMatch =
         request.datasetRef.featureSchemaVersion === request.schemaVersion ||
         (profile !== 'MODEL_INPUTS' && request.datasetRef.featureSchemaVersion === expectedFeatureSchema);
@@ -325,7 +311,7 @@ export function createML1ZipExportRequest(
         !manifest.auditResults.inputOutcomeSeparationValid) {
         throw new Error('ML1 Export Request Error: Cannot reference a dataset that has not passed its integrity audit.');
     }
-    if ((manifest.datasetVersion !== 3 && manifest.datasetVersion !== 4 && manifest.datasetVersion !== 5) ||
+    if (manifest.datasetVersion !== 5 ||
         manifest.datasetVersion !== manifest.buildConfig.datasetVersion ||
         manifest.representationSchemaVersion !== manifest.buildConfig.representationSchemaVersion ||
         manifest.modelInputSchemaVersion !== manifest.buildConfig.modelInputSchemaVersion ||

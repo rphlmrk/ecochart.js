@@ -5,32 +5,38 @@ import {
     MLR1_V5_1_ZONE_SUMMARY_SCHEMA_VERSION,
     MLR1_V5_MODEL_INPUT_SCHEMA_VERSION,
     MLR1_V5_REPRESENTATION_SCHEMA_VERSION,
-    TIER_C_V5_1_QUARANTINE_LIST,
-    TIER_C_V5_QUARANTINE_LIST
+    TIER_C_QUARANTINE_LIST
 } from '../dataset/DatasetSchema';
 import type { DatasetManifest } from '../dataset/DatasetManifest';
-import type { V3HorizonOutcomeClass } from './MultiHorizonOutcomeEngine';
-import {
-    V4_HORIZONS,
-    V4_MAX_HORIZON_BARS,
-    V4_STOP_ATR_MULT,
-    V4_TARGET_R_MULT,
-    V4_TRADE_COST_R,
-    type V4TierAAtConfirmation
-} from './V4OutcomeContracts';
 
 export const V5_DATASET_VERSION = 5 as const;
 export const V5_REPRESENTATION_SCHEMA_VERSION = MLR1_V5_REPRESENTATION_SCHEMA_VERSION;
 export const V5_MODEL_INPUT_SCHEMA_VERSION = MLR1_V5_MODEL_INPUT_SCHEMA_VERSION;
 export const V5_TEACHER_VERSION = 'CHRONOS_V5_PHL_ENTRY_ZONES_AND_DTFX_DS_v1';
 
-// Inherit pinned counterfactual execution economics without modifying V4
-export const V5_HORIZONS = V4_HORIZONS;
-export const V5_MAX_HORIZON_BARS = V4_MAX_HORIZON_BARS;
-export const V5_STOP_ATR_MULT = V4_STOP_ATR_MULT;
-export const V5_TARGET_R_MULT = V4_TARGET_R_MULT;
-export const V5_TRADE_COST_R = V4_TRADE_COST_R;
+export const V5_HORIZONS = Object.freeze([60, 120, 180] as const);
+export const V5_MAX_HORIZON_BARS = 180;
+export const V5_STOP_ATR_MULT = 1.5;
+export const V5_TARGET_R_MULT = 2.0;
+export const V5_TRADE_COST_R = 0.05;
 export const V5_OUTCOME_CONFIG_VERSION = 'MLR1_V5_H60_120_180_SL1.5ATR_RR2.0_COST0.05R';
+export const TIER_A_V5_CONTINUOUS_MTF_COLUMNS = Object.freeze([
+    'context3m', 'htf3mDiagnostic', 'context5m', 'htf5mDiagnostic'
+] as const);
+export const TIER_C_V5_QUARANTINE_LIST = Object.freeze([
+    ...TIER_C_QUARANTINE_LIST,
+    'long_exit_price_60', 'long_net_r_60', 'long_outcome_60',
+    'short_exit_price_60', 'short_net_r_60', 'short_outcome_60',
+    'long_exit_price_120', 'long_net_r_120', 'long_outcome_120',
+    'short_exit_price_120', 'short_net_r_120', 'short_outcome_120',
+    'long_exit_price_180', 'long_net_r_180', 'long_outcome_180',
+    'short_exit_price_180', 'short_net_r_180', 'short_outcome_180'
+] as const);
+export const TIER_C_V5_1_QUARANTINE_LIST = Object.freeze([
+    ...TIER_C_V5_QUARANTINE_LIST,
+    'mitigation_status', 'is_mitigated', 'mitigated_base_bar_index',
+    'mitigated_timestamp', 'mitigation_depth_raw', 'termination_reason'
+] as const);
 
 // Phase 0 Decision 1: Timeframe evaluation rules
 export const V5_TIMEFRAME_EVALUATION_CONTRACT = Object.freeze({
@@ -74,8 +80,45 @@ export type V5ZoneActivityState =
     | 'LEG_ENDED'
     | 'MITIGATED';
 
-// Re-export V4 Tier A confirmation type without altering its fields
-export type V5TierAConfirmationBaseline = V4TierAAtConfirmation;
+export interface V5TierAAtConfirmation {
+    readonly tierAObservationId: string;
+    readonly atr14: number;
+    readonly exhaustion14: number;
+    readonly exhaustion14Valid: boolean;
+    readonly exhaustion20: number;
+    readonly exhaustion20Valid: boolean;
+    readonly vcsRatio360: number;
+    readonly vcsZScore360: number;
+    readonly vcsRegime360: number;
+    readonly vcsValid: boolean;
+    readonly vamCenterDistAtr: number;
+    readonly vamSlope3Atr: number;
+    readonly vamEfficiency: number;
+    readonly vamAdx14: number;
+    readonly vamDiSpread14: number;
+    readonly vamRsi14: number;
+    readonly vamTrend: number;
+    readonly vamValid: boolean;
+    readonly sma20DistAtr: number;
+    readonly sma50DistAtr: number;
+    readonly sma200DistAtr: number;
+    readonly sma20Above50: number;
+    readonly sma50Above200: number;
+    readonly smaValid: boolean;
+    readonly macdLineAtr: number;
+    readonly macdSignalAtr: number;
+    readonly macdHistAtr: number;
+    readonly macdValid: boolean;
+    readonly bbWidth20: number;
+    readonly bbPctB20: number;
+    readonly bbValid: boolean;
+    readonly context3mAvailable: boolean;
+    readonly context3mStatus: string;
+    readonly context5mAvailable: boolean;
+    readonly context5mStatus: string;
+}
+
+export type V5TierAConfirmationBaseline = V5TierAAtConfirmation;
 
 // Phase 0 Safeguard A: Deterministic IDs linking Zone -> Episode -> Candidate
 export function buildV5ZoneId(params: {
@@ -495,7 +538,12 @@ export function assertV5ZoneLifecycleManifestReconciliation(
 // Step 3A: V5 Outcome Censoring, Lifecycle Reduction & Representation Contracts
 // =========================================================================
 
-export type V5HorizonOutcomeClass = V3HorizonOutcomeClass | 'censored';
+export type V5HorizonOutcomeClass =
+    | 'full_target'
+    | 'hard_stop'
+    | 'timeout_net_gain'
+    | 'timeout_net_loss'
+    | 'censored';
 
 export type V5CensorReason =
     | 'NONE'
