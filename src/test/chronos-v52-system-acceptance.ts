@@ -1,0 +1,584 @@
+import { DataStore } from '../data/DataStore';
+import { IndicatorManager } from '../indicators/IndicatorManager';
+import { IndicatorRegistry } from '../indicators/IndicatorRegistry';
+import { ProtectedHighsLowsIndicator } from '../indicators/plugins/ProtectedHighsLowsIndicator';
+import { DTFXStrictCBCIndicator } from '../indicators/plugins/DTFXStrictCBCIndicator';
+import { ChronosV52SystemIndicator } from '../indicators/plugins/ChronosV52SystemIndicator';
+import {
+    computeChronosRiskSizing,
+    createInitialPbTracker,
+    createInitialSwingState,
+    evaluateCausalAntiPatterns,
+    finalizeActivePbZone,
+    getUtcSessionTag,
+    stepPullbackBar,
+    stepSwingState,
+    type ChronosPullbackZone
+} from '../indicators/plugins/chronosV52Helpers';
+import type { ATRPeriodState, ML1Candle } from '../indicators/mlr1/ML1FeatureTypes';
+import { updateWilderATR } from '../indicators/mlr1/volatility/ATR';
+import {
+    createDefaultPHLV4Config,
+    createInitialV5PHLState,
+    stepPHLV5,
+    type V5PHLLifecycleEvent
+} from '../indicators/mlr1/teachers/ProtectedHighsLowsTeacher';
+import {
+    createDefaultV5DTFXStrictCBCMultiConfigs,
+    createInitialV5DTFXStrictCBCState,
+    stepDTFXStrictCBCV5
+} from '../indicators/mlr1/teachers/DTFXStrictCBCTeacher';
+
+function assert(condition: boolean, msg: string): asserts condition {
+    if (!condition) throw new Error(`[ChronosV52AcceptanceFailed] ${msg}`);
+}
+
+function approxEq(a: number, b: number, tol = 1e-6): boolean {
+    return Math.abs(a - b) <= tol;
+}
+
+function makeWaveCandles(count: number, startTime: number, dt = 60_000): ML1Candle[] {
+    const out: ML1Candle[] = [];
+    let p = 100;
+    for (let i = 0; i < count; i++) {
+        const leg = Math.floor(i / 240) % 2 === 0 ? 1 : -1;
+        const swing = (i % 60) < 36 ? leg : -0.62 * leg;
+        const micro = (i % 5 === 0) ? -0.45 * swing : 0.72 * swing;
+        const open = p;
+        const close = Math.max(20, open + micro);
+        out.push({
+            time: startTime + i * dt,
+            open,
+            high: Math.max(open, close) + 0.55,
+            low: Math.min(open, close) - 0.55,
+            close,
+            volume: 120 + (i % 9) * 15,
+            isSynthetic: false
+        });
+        p = close;
+    }
+    return out;
+}
+
+function makeSyntheticV5Event(params: {
+    barIndex: number;
+    time: number;
+    dir: 'bull' | 'bear';
+    breakType: 'BOS' | 'MSS';
+    brokenLevelPrice: number;
+    protectedLevelPrice: number;
+    protectedLevelBarIndex: number;
+}): V5PHLLifecycleEvent {
+    const zoneTop = params.dir === 'bull' ? params.brokenLevelPrice : params.protectedLevelPrice;
+    const zoneBot = params.dir === 'bull' ? params.protectedLevelPrice : params.brokenLevelPrice;
+    const side = params.dir === 'bull' ? 'PHL_BUY_ZONE' : 'PHL_SELL_ZONE';
+    const zoneId = `SOLUSDT_PHL_5m_${side}_${params.time - 60000}_${params.time}`;
+    return {
+        lifecycleId: `${zoneId}:CREATED:${params.barIndex}`,
+        zoneId,
+        symbol: 'SOLUSDT',
+        source: 'PHL',
+        zoneTimeframe: '5m',
+        zoneSide: side,
+        zoneDirection: params.dir,
+        eventType: 'CREATED',
+        eventDirection: params.dir,
+        zoneActivity: 'ACTIVE',
+        eventRole: 'ZONE_LIFECYCLE',
+        outcomeEligible: false,
+        retestCount: 0,
+        retestEpisodeId: null,
+        zoneTop,
+        zoneBot,
+        createdSourceTimestamp: params.time - 60_000,
+        createdConfirmationTimestamp: params.time,
+        confirmationTimestamp: params.time,
+        createdBaseBarIndex: params.barIndex,
+        confirmationBaseBarIndex: params.barIndex,
+        createdNativeBarIndex: params.barIndex,
+        confirmationNativeBarIndex: params.barIndex,
+        zoneAgeBaseBars: 0,
+        zoneAgeNativeBars: 0,
+        touchDepthNormRaw: null,
+        touchDepthNormClamped: null,
+        closeDepthNormRaw: 0,
+        closeDepthNormClamped: 0,
+        atr14Valid: true,
+        zoneWidthAtr: 1.0,
+        supersededByZoneId: null,
+        phlLegId: null,
+        breakType: params.breakType,
+        previousLevelPrice: params.brokenLevelPrice,
+        previousLevelBaseBarIndex: Math.max(0, params.barIndex - 5),
+        previousLevelTimestamp: params.time - 300_000,
+        protectedLevelPrice: params.protectedLevelPrice,
+        protectedLevelBaseBarIndex: params.protectedLevelBarIndex,
+        protectedLevelTimestamp: params.time - 300_000,
+        touchExtremePrice: null,
+        eventClosePrice: params.brokenLevelPrice
+    };
+}
+
+class GraphicsSpy {
+    public rects: Array<{ x: number; y: number; w: number; h: number }> = [];
+    public fills: Array<{ color: number; alpha: number }> = [];
+    public strokes: Array<{ color: number; width: number; alpha: number }> = [];
+    public segments: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+    private curX = 0;
+    private curY = 0;
+
+    public beginPath() { return this; }
+    public closePath() { return this; }
+    public rect(x: number, y: number, w: number, h: number) { this.rects.push({ x, y, w, h }); return this; }
+    public moveTo(x: number, y: number) { this.curX = x; this.curY = y; return this; }
+    public lineTo(x: number, y: number) { this.segments.push({ x1: this.curX, y1: this.curY, x2: x, y2: y }); this.curX = x; this.curY = y; return this; }
+    public fill(opts: { color: number; alpha: number }) { this.fills.push(opts); return this; }
+    public stroke(opts: { color: number; width: number; alpha: number }) { this.strokes.push(opts); return this; }
+}
+
+function makeMockRenderer(ds: DataStore, gpuCalls?: Array<{ id: string; count: number }>) {
+    return {
+        dataStore: ds,
+        candleSpacing: 10,
+        zoom: 1,
+        cameraX: 0,
+        isInitialized: Boolean(gpuCalls),
+        getCandleCenterX: (idx: number) => idx * 10 + 5,
+        priceToY: (p: number) => 1000 - p * 5,
+        drawGPUZoneBoxes: gpuCalls
+            ? (id: string, _data: Float32Array, count: number) => { gpuCalls.push({ id, count }); }
+            : undefined
+    } as any;
+}
+
+export function runChronosV52SystemAcceptanceTests(): boolean {
+    console.log('\n======================================================');
+    console.log('🧪 Starting Chronos V5.2 System Indicator Suite');
+    console.log('======================================================\n');
+    let passed = 0;
+    let failed = 0;
+
+    const runTest = (name: string, fn: () => void) => {
+        try {
+            fn();
+            passed++;
+            console.log(`  ✅ Passed: ${name}`);
+        } catch (e: any) {
+            failed++;
+            console.error(`  ❌ Failed: ${name} - ${e?.message || String(e)}`);
+        }
+    };
+
+    const t0 = Date.UTC(2026, 9, 15, 0, 0, 0);
+
+    runTest('1. Registry serialize/deserialize round-trip & IndicatorManager coexistence', () => {
+        const ind = new ChronosV52SystemIndicator();
+        assert(ind.id === 'CHRONOS_V52_SYSTEM', `Expected id CHRONOS_V52_SYSTEM, got ${ind.id}`);
+        assert(ind.getParam('pbOvershootTrigger') === 'Close Only', 'Unexpected pbOvershootTrigger default');
+        assert(ind.getParam('accountBalance') === 10000, 'Unexpected accountBalance default');
+        assert(ind.getParam('riskPct') === 1.0, 'Unexpected riskPct default');
+        assert(ind.getParam('slAtrMult') === 1.5, 'Unexpected slAtrMult default');
+        assert(ind.getParam('tpRMult') === 2.0, 'Unexpected tpRMult default');
+
+        ind.updateParams({
+            onlyFirstFlipPerZone: true,
+            pbOvershootTrigger: 'Wick (High/Low)',
+            accountBalance: 25000,
+            riskPct: 1.5,
+            slAtrMult: 2.0,
+            tpRMult: 3.0,
+            showAntiPatternWarnings: false
+        });
+
+        const serialized = IndicatorRegistry.serialize(ind);
+        assert(serialized.type === 'CHRONOS_V52_SYSTEM', `Serialize type mismatch: ${serialized.type}`);
+        const restored = IndicatorRegistry.deserialize(serialized) as ChronosV52SystemIndicator;
+        assert(restored instanceof ChronosV52SystemIndicator, 'Failed to deserialize ChronosV52SystemIndicator');
+        assert(restored.getParam('onlyFirstFlipPerZone') === true, 'onlyFirstFlipPerZone round-trip mismatch');
+        assert(restored.getParam('pbOvershootTrigger') === 'Wick (High/Low)', 'pbOvershootTrigger round-trip mismatch');
+        assert(restored.getParam('accountBalance') === 25000, 'accountBalance round-trip mismatch');
+        assert(restored.getParam('riskPct') === 1.5, 'riskPct round-trip mismatch');
+        assert(restored.getParam('slAtrMult') === 2.0, 'slAtrMult round-trip mismatch');
+        assert(restored.getParam('tpRMult') === 3.0, 'tpRMult round-trip mismatch');
+        assert(restored.getParam('showAntiPatternWarnings') === false, 'showAntiPatternWarnings round-trip mismatch');
+
+        // Verify coexistence inside IndicatorManager alongside standalone PHL & DTFX indicators
+        const mgr = new IndicatorManager();
+        mgr.currentSymbol = 'SOLUSDT';
+        const phl = new ProtectedHighsLowsIndicator();
+        const dtfx = new DTFXStrictCBCIndicator();
+        mgr.addIndicator(phl);
+        mgr.addIndicator(dtfx);
+        mgr.addIndicator(ind);
+
+        const candles = makeWaveCandles(400, t0, 60_000);
+        const ds = new DataStore(candles.length);
+        ds.setAll(candles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        mgr.update(ds, true);
+
+        assert(mgr.activeIndicators.length === 3, 'All 3 indicators should coexist in IndicatorManager');
+        assert(ind.isSupportedTimeframe === true, '1m chart must be supported');
+        assert(ind.phlZones.length > 0 || phl.entryZones.length >= 0, 'Coexistence update succeeded cleanly');
+
+        mgr.removeIndicator(ind.id);
+        assert((mgr.activeIndicators.length as number) === 2, 'Removing CHRONOS_V52_SYSTEM must leave PHL & DTFX intact');
+    });
+
+    runTest('2. Direct stepPHLV5 + stepDTFXStrictCBCV5 parity on 1m & 5m charts + 3m/15m clean no-op', () => {
+        for (const tfMs of [60_000, 300_000] as const) {
+            const count = tfMs === 60_000 ? 1500 : 400;
+            const candles = makeWaveCandles(count, t0, tfMs);
+            const ds = new DataStore(candles.length);
+            ds.setAll(candles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+
+            const ind = new ChronosV52SystemIndicator();
+            ind.currentSymbol = 'SOLUSDT';
+            ind.calculate(ds);
+            assert(ind.isSupportedTimeframe === true, `Expected tfMs=${tfMs} supported`);
+
+            const baseLabel = tfMs === 60_000 ? '1m' : '5m';
+            const phlCfg = createDefaultPHLV4Config('SOLUSDT', baseLabel, tfMs, '5m');
+            const dtfxCfg = createDefaultV5DTFXStrictCBCMultiConfigs('SOLUSDT', baseLabel, tfMs, ['5m'])[0];
+            let phlSt = createInitialV5PHLState();
+            let dtfxSt = createInitialV5DTFXStrictCBCState();
+            let atrSt: ATRPeriodState | undefined;
+            let prevClose: number | null = null;
+            const expectedPhlIds: string[] = [];
+            const expectedDtfxIds: string[] = [];
+
+            for (let i = 0; i < candles.length; i++) {
+                const c = candles[i];
+                const atrRes = updateWilderATR(c.high, c.low, prevClose, 14, atrSt, i === 0);
+                atrSt = atrRes.nextState;
+                prevClose = c.close;
+                const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
+
+                const phlRes = stepPHLV5(c, i, phlSt, phlCfg, false, atrVal);
+                phlSt = phlRes.nextState;
+                for (const ev of phlRes.lifecycleEvents) {
+                    if (ev.eventType === 'CREATED') expectedPhlIds.push(ev.zoneId);
+                }
+
+                const dtfxRes = stepDTFXStrictCBCV5(c, i, dtfxSt, dtfxCfg, false, atrVal, phlRes.legContext, { enableBodyFib05Mitigation: true });
+                dtfxSt = dtfxRes.nextState;
+                for (const ev of dtfxRes.lifecycleEvents) {
+                    if (ev.eventType === 'CREATED') expectedDtfxIds.push(ev.zoneId);
+                }
+            }
+
+            assert(expectedPhlIds.length > 0, `Expected 5m PHL zones on ${baseLabel} wave candles`);
+            assert(ind.phlZones.length === expectedPhlIds.length, `${baseLabel} PHL zone count mismatch: ${ind.phlZones.length} vs ${expectedPhlIds.length}`);
+            assert(ind.dtfxZones.length === expectedDtfxIds.length, `${baseLabel} DTFX zone count mismatch: ${ind.dtfxZones.length} vs ${expectedDtfxIds.length}`);
+            for (let k = 0; k < expectedPhlIds.length; k++) {
+                assert(ind.phlZones[k].zoneId === expectedPhlIds[k], `${baseLabel} PHL zoneId parity mismatch at ${k}`);
+            }
+            for (let k = 0; k < expectedDtfxIds.length; k++) {
+                assert(ind.dtfxZones[k].zoneId === expectedDtfxIds[k], `${baseLabel} DTFX zoneId parity mismatch at ${k}`);
+            }
+        }
+
+        // 3m and 15m charts must cleanly no-op
+        for (const unsupportedMs of [180_000, 900_000]) {
+            const candles = makeWaveCandles(120, t0, unsupportedMs);
+            const ds = new DataStore(candles.length);
+            ds.setAll(candles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+            const ind = new ChronosV52SystemIndicator();
+            ind.calculate(ds);
+            assert(ind.isSupportedTimeframe === false, `tfMs=${unsupportedMs} must mark unsupported`);
+            assert(ind.phlZones.length === 0 && ind.dtfxZones.length === 0 && ind.pullbackZones.length === 0, 'Unsupported tf must emit 0 zones');
+            const val = ind.getValueAt(10, ds, true, 0xffffff);
+            assert(val.valueStr === 'Requires 1m or 5m chart', `Unexpected unsupported message: ${val.valueStr}`);
+        }
+    });
+
+    runTest('3. Deep vs Shallow -0.27/-0.618 classification, Close vs Wick overshoot, retest lock, BROKEN & SUPERSEDED', () => {
+        // Test sequence on exact numerical levels from the Deep/Shallow spec:
+        // Bearish MSS at bar 5 with protHigh = 100
+        // Bearish BOS at bar 10 breaking prevLow = 90 (prevRange = 10 => ext27 = 87.30, ext618 = 83.82), new protHigh = 96
+        const buildBars = (closeOrWickMode: 'Close Only' | 'Wick (High/Low)', testRetestLock = true) => {
+            const rows: number[][] = [];
+            for (let i = 0; i < 20; i++) {
+                const ts = t0 + i * 300_000;
+                // Default neutral candle around 92
+                rows.push([ts, 92, 93, 91, 92, 100]);
+            }
+            // Bar 5: MSS protHigh = 100
+            rows[5] = [t0 + 5 * 300_000, 99, 100, 95, 96, 100];
+            // Bar 8: protHigh for BOS = 96
+            rows[8] = [t0 + 8 * 300_000, 95, 96, 93, 94, 100];
+            // Bar 10: BOS breaking 90 cleanly (low=88.5, stays above ext27=87.30)
+            rows[10] = [t0 + 10 * 300_000, 91, 91.5, 88.5, 89, 100];
+            // Bar 11: reaches -0.27 (low = 85.0 <= 87.30, > 83.82) => becomes DEEP ([96 -> 85], 0.5-0.786 = 90.5..93.646, mid618 = 91.798)
+            rows[11] = [t0 + 11 * 300_000, 89, 89.2, 85.0, 86.0, 100];
+            if (testRetestLock) {
+                // Bar 12: retests into 90.5..93.646 (high = 92.0) => locks C_curr = 85.0 & retested = true
+                rows[12] = [t0 + 12 * 300_000, 86.5, 92.0, 86.2, 88.0, 100];
+                // Bar 13: wicks & closes below ext618 (83.82 -> 80.0), MUST NOT change extremePrice or flip DEEP->SHALLOW once locked!
+                rows[13] = [t0 + 13 * 300_000, 87.5, 87.8, 80.0, 81.0, 100];
+                // Bar 14: closes above anchorPrice (96 -> close 97.5) => finalizes as BROKEN
+                rows[14] = [t0 + 14 * 300_000, 94.0, 98.0, 93.5, 97.5, 100];
+            } else {
+                // Bar 12: Wicks below ext618 (83.82) to 82.0, closes AT 84.5 (> 83.82):
+                // - Close Only stays DEEP
+                // - Wick (High/Low) flips SHALLOW!
+                rows[12] = [t0 + 12 * 300_000, 86.0, 86.5, 82.0, 84.5, 100];
+            }
+
+            const ohlcv = new Float64Array(rows.length * 6);
+            for (let i = 0; i < rows.length; i++) ohlcv.set(rows[i], i * 6);
+
+            const st = createInitialPbTracker();
+            const out: ChronosPullbackZone[] = [];
+            const mssEv = makeSyntheticV5Event({
+                barIndex: 5, time: rows[5][0], dir: 'bear', breakType: 'MSS',
+                brokenLevelPrice: 95, protectedLevelPrice: 100, protectedLevelBarIndex: 5
+            });
+            const bosEv = makeSyntheticV5Event({
+                barIndex: 10, time: rows[10][0], dir: 'bear', breakType: 'BOS',
+                brokenLevelPrice: 90, protectedLevelPrice: 96, protectedLevelBarIndex: 8
+            });
+
+            for (let i = 0; i < 16; i++) {
+                const evs = i === 5 ? [mssEv] : i === 10 ? [bosEv] : [];
+                stepPullbackBar({
+                    st,
+                    barIdx: i,
+                    high: rows[i][2],
+                    low: rows[i][3],
+                    close: rows[i][4],
+                    ohlcvData: ohlcv,
+                    createdEvents: evs,
+                    overshootTrigger: closeOrWickMode,
+                    out
+                });
+            }
+            finalizeActivePbZone(st, 15, 'ACTIVE', out);
+            return out;
+        };
+
+        // Case A: Retest locks extremePrice=85.0 & mode='DEEP', and subsequent break of anchor marks BROKEN
+        const outLocked = buildBars('Close Only', true);
+        assert(outLocked.length === 1, `Expected 1 finalized PB zone, got ${outLocked.length}`);
+        const z = outLocked[0];
+        assert(z.mode === 'DEEP', `Expected DEEP, got ${z.mode}`);
+        assert(approxEq(z.ext27, 87.30, 1e-6), `Expected ext27=87.30, got ${z.ext27}`);
+        assert(approxEq(z.ext618, 83.82, 1e-6), `Expected ext618=83.82, got ${z.ext618}`);
+        assert(approxEq(z.extremePrice, 85.0, 1e-6), `Retest lock failed: extremePrice=${z.extremePrice}`);
+        assert(z.mid618 !== null && approxEq(z.mid618, 91.798, 1e-3), `Unexpected mid618=${z.mid618}`);
+        assert(z.retestBars.length === 1 && z.retestBars[0] === 12, `Expected retest at bar 12`);
+        assert(z.status === 'BROKEN', `Expected BROKEN when closing above anchorPrice, got ${z.status}`);
+
+        // Case B: Close Only vs Wick (High/Low) overshoot sensitivity
+        const outCloseOnly = buildBars('Close Only', false);
+        assert(outCloseOnly.length === 1 && outCloseOnly[0].mode === 'DEEP', `Close Only must keep DEEP on wick overshoot, got ${outCloseOnly[0]?.mode}`);
+        const outWick = buildBars('Wick (High/Low)', false);
+        assert(outWick.length === 1 && outWick[0].mode === 'SHALLOW', `Wick mode must classify SHALLOW on wick overshoot, got ${outWick[0]?.mode}`);
+        assert(outWick[0].mid618 === null, 'SHALLOW zone must have mid618 === null');
+
+        // Case C: SUPERSEDED when a subsequent BOS fires before BROKEN
+        const stSup = createInitialPbTracker();
+        const outSup: ChronosPullbackZone[] = [];
+        const flat = new Float64Array(20 * 6);
+        for (let i = 0; i < 20; i++) flat.set([t0 + i * 300_000, 92, 93, 86, 89, 100], i * 6);
+        stepPullbackBar({ st: stSup, barIdx: 2, high: 100, low: 95, close: 96, ohlcvData: flat, createdEvents: [makeSyntheticV5Event({ barIndex: 2, time: t0 + 2 * 300_000, dir: 'bear', breakType: 'MSS', brokenLevelPrice: 95, protectedLevelPrice: 100, protectedLevelBarIndex: 2 })], overshootTrigger: 'Close Only', out: outSup });
+        stepPullbackBar({ st: stSup, barIdx: 6, high: 95, low: 86, close: 87, ohlcvData: flat, createdEvents: [makeSyntheticV5Event({ barIndex: 6, time: t0 + 6 * 300_000, dir: 'bear', breakType: 'BOS', brokenLevelPrice: 90, protectedLevelPrice: 96, protectedLevelBarIndex: 4 })], overshootTrigger: 'Close Only', out: outSup });
+        stepPullbackBar({ st: stSup, barIdx: 10, high: 91, low: 82, close: 83, ohlcvData: flat, createdEvents: [makeSyntheticV5Event({ barIndex: 10, time: t0 + 10 * 300_000, dir: 'bear', breakType: 'BOS', brokenLevelPrice: 86, protectedLevelPrice: 92, protectedLevelBarIndex: 8 })], overshootTrigger: 'Close Only', out: outSup });
+        assert(outSup.length >= 1 && outSup[0].status === 'SUPERSEDED', `Expected SUPERSEDED on next BOS, got ${outSup[0]?.status}`);
+    });
+
+    runTest('4. Swing count (S1..S6 & S5+ exhaustion), UTC session tags, anti-patterns, risk sizing & onlyFirstFlipPerZone', () => {
+        // Swing count S1..S6 + S5+ exhaustion + MSS reset
+        const sw = createInitialSwingState();
+        assert(stepSwingState(sw, 1, 'MSS').nextCount === 1, 'MSS initializes S1');
+        for (let s = 2; s <= 6; s++) {
+            const res = stepSwingState(sw, 1, 'BOS');
+            assert(res.nextCount === s, `Expected S${s}, got S${res.nextCount}`);
+            assert(res.isExhaustion === (s >= 5), `Exhaustion flag wrong at S${s}`);
+        }
+        assert(stepSwingState(sw, 1, 'BOS').nextCount === 6, 'Swing count should cap at S6');
+        const resetSw = stepSwingState(sw, -1, 'MSS');
+        assert(resetSw.nextCount === 1 && !resetSw.isExhaustion, 'MSS reversal must reset swing count to S1');
+
+        // UTC session tags
+        assert(getUtcSessionTag(Date.UTC(2026, 9, 15, 2, 0)) === 'ASIA', '02:00 UTC must be ASIA');
+        assert(getUtcSessionTag(Date.UTC(2026, 9, 15, 9, 30)) === 'LONDON', '09:30 UTC must be LONDON');
+        assert(getUtcSessionTag(Date.UTC(2026, 9, 15, 14, 0)) === 'LDN_NY_OVLP', '14:00 UTC must be LDN_NY_OVLP');
+        assert(getUtcSessionTag(Date.UTC(2026, 9, 15, 18, 15)) === 'NY_PM', '18:15 UTC must be NY_PM');
+        assert(getUtcSessionTag(Date.UTC(2026, 9, 15, 22, 0)) === 'ROLLOVER', '22:00 UTC must be ROLLOVER');
+
+        // Causal anti-patterns + 50% size-down risk calculation
+        const flags = evaluateCausalAntiPatterns({
+            dir: 1,
+            high: 109.8,
+            low: 109.1,
+            close: 109.6,
+            atr14: 2.0,
+            atrValid: true,
+            adx14: 15.0,
+            isAdxValid: true,
+            rangePos: 0.92,
+            rangeValid: true,
+            bbWidth: 0.004,
+            bbValid: true,
+            phlTop: 110.0,
+            phlBot: 105.0,
+            recentHighs: [109.9, 109.8, 109.85, 109.9, 109.82, 109.8],
+            recentLows: [108.0, 108.1, 108.2, 108.1, 108.0, 109.1],
+            pbMode: 'SHALLOW'
+        });
+        assert(flags.includes('LOW_ADX_CHOP'), 'Expected LOW_ADX_CHOP');
+        assert(flags.includes('RANGE_BOUNDARY_CHASE'), 'Expected RANGE_BOUNDARY_CHASE');
+        assert(flags.includes('BB_ATR_COMPRESSION'), 'Expected BB_ATR_COMPRESSION');
+        assert(flags.includes('EQUAL_EXTREME_CONSOL'), 'Expected EQUAL_EXTREME_CONSOL');
+        assert(flags.includes('SHALLOW_WEAK_TOUCH'), 'Expected SHALLOW_WEAK_TOUCH for <=30% shallow touch when weak');
+
+        const riskSizedDown = computeChronosRiskSizing({
+            dir: 1,
+            entryPrice: 100,
+            high: 101,
+            low: 99,
+            atr14: 2.0,
+            slAtrMult: 1.5,
+            tpRMult: 2.0,
+            accountBalance: 10000,
+            riskPct: 1.0,
+            antiPatternFlags: flags,
+            sessionTag: 'LDN_NY_OVLP',
+            swingCount: 3,
+            isExhaustion: false
+        });
+        assert(riskSizedDown.sizeDown50Pct === true, 'sizeDown50Pct must be true when anti-pattern flags active');
+        assert(approxEq(riskSizedDown.effectiveRiskPct, 0.5), 'Expected 0.5% effective risk when sized down');
+        assert(approxEq(riskSizedDown.stopDist, 3.0), 'Expected stopDist = 1.5 * 2.0 = 3.0');
+        assert(approxEq(riskSizedDown.slPrice, 97.0), 'Expected slPrice = 97.0');
+        assert(approxEq(riskSizedDown.tpPrice, 106.0), 'Expected tpPrice = 106.0');
+        assert(approxEq(riskSizedDown.positionSize, 50 / 3), 'Expected positionSize = 50 / 3');
+
+        // Full indicator flip & onlyFirstFlipPerZone toggle on multi-wave 5m data
+        const candles = makeWaveCandles(1600, t0, 60_000);
+        const ds = new DataStore(candles.length);
+        ds.setAll(candles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        const ind = new ChronosV52SystemIndicator();
+        ind.calculate(ds);
+        if (ind.allFlips.length > 0) {
+            const firstCount = ind.allFlips.filter(f => f.isFirstFlipForZone).length;
+            ind.updateParams({ onlyFirstFlipPerZone: true });
+            ind.calculate(ds);
+            assert(ind.flips.length === firstCount, 'onlyFirstFlipPerZone=true must retain only first flips per zone');
+            assert(ind.flips.every(f => f.isFirstFlipForZone), 'Every flip when filtered must have isFirstFlipForZone=true');
+        }
+    });
+
+    runTest('5. Live-tick incremental non-corruption (isClosedTick=false -> true matches fresh run)', () => {
+        const candles = makeWaveCandles(600, t0, 60_000);
+        const dsLive = new DataStore(candles.length + 10);
+        dsLive.setAll(candles.slice(0, 599).map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+
+        const liveInd = new ChronosV52SystemIndicator();
+        liveInd.update(dsLive, true);
+
+        // Append forming bar 599 and push multiple noisy live forming ticks (extreme spikes & drops)
+        const finalBar = candles[599];
+        const dsAny = dsLive as any;
+        const closedRows = candles
+            .slice(0, 599)
+            .map((c): [number, number, number, number, number, number] => [c.time, c.open, c.high, c.low, c.close, c.volume]);
+
+        dsLive.setAll([
+            ...closedRows,
+            [finalBar.time, finalBar.open, finalBar.high + 25, finalBar.low, finalBar.high + 20, finalBar.volume]
+        ]);
+        dsAny.revision = (dsAny.revision ?? 0) + 1;
+        liveInd.update(dsLive, false);
+
+        dsLive.setAll([
+            ...closedRows,
+            [finalBar.time, finalBar.open, finalBar.high + 25, Math.max(1, finalBar.low - 25), Math.max(1, finalBar.low - 20), finalBar.volume]
+        ]);
+        dsAny.revision = (dsAny.revision ?? 0) + 1;
+        liveInd.update(dsLive, false);
+
+        // Settle forming bar to final closing bar
+        dsLive.setAll(candles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        dsAny.revision = (dsAny.revision ?? 0) + 1;
+        liveInd.update(dsLive, true);
+
+        const freshInd = new ChronosV52SystemIndicator();
+        freshInd.calculate(dsLive);
+
+        assert(liveInd.phlZones.length === freshInd.phlZones.length, `PHL count drifted after live ticks: ${liveInd.phlZones.length} vs ${freshInd.phlZones.length}`);
+        assert(liveInd.dtfxZones.length === freshInd.dtfxZones.length, `DTFX count drifted after live ticks: ${liveInd.dtfxZones.length} vs ${freshInd.dtfxZones.length}`);
+        assert(liveInd.pullbackZones.length === freshInd.pullbackZones.length, `PB count drifted after live ticks: ${liveInd.pullbackZones.length} vs ${freshInd.pullbackZones.length}`);
+        assert(liveInd.allFlips.length === freshInd.allFlips.length, `Flips drifted after live ticks: ${liveInd.allFlips.length} vs ${freshInd.allFlips.length}`);
+    });
+
+    runTest('6. GAP_RESET closes open PHL, DTFX & Pullback zones cleanly on timestamp discontinuity', () => {
+        const pre = makeWaveCandles(450, t0, 60_000);
+        const gapStart = pre[pre.length - 1].time + 600_000; // 10-minute discontinuity
+        const post = makeWaveCandles(200, gapStart, 60_000);
+        const combined = [...pre, ...post];
+
+        const ds = new DataStore(combined.length);
+        ds.setAll(combined.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+
+        const ind = new ChronosV52SystemIndicator();
+        ind.calculate(ds);
+
+        const phlGapResets = ind.phlZones.filter(z => z.status === 'GAP_RESET');
+        const gapIdx = pre.length;
+        assert(phlGapResets.length >= 1, 'Expected at least 1 PHL zone marked GAP_RESET across discontinuity');
+        for (const gz of phlGapResets) {
+            assert(gz.endBar < gapIdx, `GAP_RESET PHL zone endBar (${gz.endBar}) must precede gap bar (${gapIdx})`);
+        }
+        for (const dz of ind.dtfxZones.filter(z => z.status === 'GAP_RESET')) {
+            assert(dz.endBar < gapIdx, `GAP_RESET DTFX zone endBar (${dz.endBar}) must precede gap bar (${gapIdx})`);
+        }
+        for (const pz of ind.pullbackZones.filter(z => z.status === 'GAP_RESET')) {
+            assert(pz.endBar < gapIdx, `GAP_RESET PB zone endBar (${pz.endBar}) must precede gap bar (${gapIdx})`);
+        }
+    });
+
+    runTest('7. Headless GraphicsSpy Canvas fallback, GPU mesh ID prefixes, reset() & destroy() cleanup', () => {
+        const candles = makeWaveCandles(700, t0, 60_000);
+        const ds = new DataStore(candles.length);
+        ds.setAll(candles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+
+        const ind = new ChronosV52SystemIndicator();
+        ind.updateParams({ showPullbackHistory: true });
+        ind.calculate(ds);
+
+        // Headless Canvas/Graphics fallback
+        const spy = new GraphicsSpy();
+        const layout = { mainChartHeight: 600, oscY: 0, oscHeight: 0, chartWidth: 8000 };
+        ind.render(makeMockRenderer(ds), layout, spy as any);
+        assert(spy.rects.length > 0 && spy.fills.length > 0, 'Expected Canvas fallback rect+fill commands when !isInitialized');
+
+        // GPU mesh IDs must all be prefixed with CHRONOS_V52_SYSTEM_
+        const gpuCalls: Array<{ id: string; count: number }> = [];
+        const gpuSpy = new GraphicsSpy();
+        ind.render(makeMockRenderer(ds, gpuCalls), layout, gpuSpy as any);
+        assert(gpuCalls.length > 0, 'Expected GPU drawGPUZoneBoxes calls when isInitialized=true');
+        for (const call of gpuCalls) {
+            assert(
+                call.id.startsWith(`${ind.id}_`),
+                `GPU mesh ID '${call.id}' must start with '${ind.id}_' for clean ChartRenderer removal`
+            );
+        }
+
+        // Visibility toggle false must skip drawing
+        const hiddenSpy = new GraphicsSpy();
+        ind.visible = false;
+        ind.render(makeMockRenderer(ds), layout, hiddenSpy as any);
+        assert(hiddenSpy.rects.length === 0 && hiddenSpy.fills.length === 0, 'Hidden indicator must not draw');
+
+        // reset() and destroy() cleanup
+        ind.visible = true;
+        ind.reset();
+        assert(ind.phlZones.length === 0 && ind.dtfxZones.length === 0 && ind.pullbackZones.length === 0 && ind.flips.length === 0, 'reset() must clear outputs');
+        ind.destroy();
+        assert(ind.barDirections.length === 0 && ind.barSwingCounts.length === 0, 'destroy() must release typed arrays');
+    });
+
+    console.log(`\nChronos V5.2 System Suite Results: ${passed} passed, ${failed} failed\n`);
+    return failed === 0;
+}

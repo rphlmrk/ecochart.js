@@ -26,7 +26,8 @@ import {
     VolumeCandleSizeIndicator,
     VolatilityAdjustedMeanIndicator,
     ProtectedHighsLowsIndicator,
-    DTFXStrictCBCIndicator
+    DTFXStrictCBCIndicator,
+    ChronosV52SystemIndicator
 } from './indicators/plugins';
 
 import { DrawingManager, type ToolType } from './tools/DrawingManager';
@@ -348,6 +349,7 @@ import { runPhaseAV51MitigationAcceptanceTests } from './test/phaseA-v51-mitigat
 import { runPhaseEV51ExportAcceptanceTests } from './test/phaseE-v51-export-acceptance';
 import { runSequentialVerificationSuites } from './data/VerificationRunner';
 import { runPhaseFV51IntegrationAcceptanceTests } from './test/phaseF-v51-integration-acceptance';
+import { runChronosV52SystemAcceptanceTests } from './test/chronos-v52-system-acceptance';
 export {
     runPhase1V6AcceptanceTests,
     runPhase2V4MTFAcceptanceTests,
@@ -361,7 +363,8 @@ export {
     runPhaseEV51StageAContractAcceptanceTests,
     runPhaseAV51MitigationAcceptanceTests,
     runPhaseEV51ExportAcceptanceTests,
-    runPhaseFV51IntegrationAcceptanceTests
+    runPhaseFV51IntegrationAcceptanceTests,
+    runChronosV52SystemAcceptanceTests
 };
 
 export async function runAllChronosV5VerificationSuites(
@@ -5701,6 +5704,7 @@ export class WorkspaceManager {
             { type: 'VAM', name: 'Volatility Adjusted Mean (VAM)', factory: () => new VolatilityAdjustedMeanIndicator() },
             { type: 'PHL_BOS_MSS', name: 'Protected Highs/Lows (BOS/MSS)', factory: () => new ProtectedHighsLowsIndicator() },
             { type: 'DTFX_STRICTCBC_ZONES', name: 'DTFX Algo Zones (StrictCBC)', factory: () => new DTFXStrictCBCIndicator() },
+            { type: 'CHRONOS_V52_SYSTEM', name: 'Chronos V5.2 System [5m]', factory: () => new ChronosV52SystemIndicator() },
             { type: 'HTF_BOX', name: 'HTF Box', factory: () => new HTFBoxIndicator(60) },
             { type: 'HTF_BIAS', name: 'HTF Bias', factory: () => new HTFBiasIndicator(60) },
             { type: 'HTF_PROJ', name: 'HTF Projections', factory: () => new HTFProjectionsIndicator('Custom', 21) },
@@ -5914,6 +5918,9 @@ export class WorkspaceManager {
                     }
                     if (cat.type === 'DTFX_STRICTCBC_ZONES') {
                         return i instanceof DTFXStrictCBCIndicator || i.id === 'DTFX_STRICTCBC_ZONES';
+                    }
+                    if (cat.type === 'CHRONOS_V52_SYSTEM') {
+                        return i instanceof ChronosV52SystemIndicator || i.id === 'CHRONOS_V52_SYSTEM';
                     }
                     return i.id === cat.type || i.id.startsWith(cat.type);
                 });
@@ -6233,6 +6240,7 @@ export class WorkspaceManager {
         (window as any).runPhaseEV51ExportAcceptanceTests = runPhaseEV51ExportAcceptanceTests;
         (window as any).runPhaseFV51IntegrationAcceptanceTests = runPhaseFV51IntegrationAcceptanceTests;
         (window as any).runAllChronosV5VerificationSuites = runAllChronosV5VerificationSuites;
+        (window as any).runChronosV52SystemAcceptanceTests = runChronosV52SystemAcceptanceTests;
         (window as any).exportV51SplitToFolderOrOpfs = exportV51SplitToFolderOrOpfs;
     }
 }

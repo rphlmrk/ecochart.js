@@ -1,0 +1,1104 @@
+here's the original deep and shallow explanation 
+here's the implementation example 
+ Mapping the Video's Rules to PHL Structure
+Using the bearish example from the video (and symmetrically inverted for bullish):
+Seed the Reference Anchor on MSS / BOS:
+When a PHL_MSS_BEAR (or first PHL_BOS_BEAR) occurs, record its protected high 
+A
+prev
+A 
+prev
+​
+ 
+ (protectedLevelPrice).
+On the next same-direction continuation break (PHL_BOS_BEAR), PHL gives you:
+Previous Leg 
+[
+A
+prev
+,
+B
+prev
+]
+[A 
+prev
+​
+ ,B 
+prev
+​
+ ]
+: from the prior protected high 
+A
+prev
+A 
+prev
+​
+ 
+ to the newly broken low 
+B
+prev
+B 
+prev
+​
+ 
+ (brokenLevelPrice).
+Current Leg Anchor 
+A
+curr
+A 
+curr
+​
+ 
+: the current protectedLevelPrice (at protectedLevelBarIndex).
+Evaluate the Previous Leg's Extension Targets (-0.27 to -0.618):
+For Bearish (
+A
+prev
+>
+B
+prev
+A 
+prev
+​
+ >B 
+prev
+​
+ 
+, range 
+R
+=
+A
+prev
+−
+B
+prev
+R=A 
+prev
+​
+ −B 
+prev
+​
+ 
+):
+ext
+27
+=
+B
+prev
+−
+0.27
+⋅
+R
+ext 
+27
+​
+ =B 
+prev
+​
+ −0.27⋅R
+ext
+618
+=
+B
+prev
+−
+0.618
+⋅
+R
+ext 
+618
+​
+ =B 
+prev
+​
+ −0.618⋅R
+For Bullish (
+A
+prev
+<
+B
+prev
+A 
+prev
+​
+ <B 
+prev
+​
+ 
+, range 
+R
+=
+B
+prev
+−
+A
+prev
+R=B 
+prev
+​
+ −A 
+prev
+​
+ 
+):
+ext
+27
+=
+B
+prev
++
+0.27
+⋅
+R
+ext 
+27
+​
+ =B 
+prev
+​
+ +0.27⋅R
+ext
+618
+=
+B
+prev
++
+0.618
+⋅
+R
+ext 
+618
+​
+ =B 
+prev
+​
+ +0.618⋅R
+Classify the Pullback Pocket on the Current Impulse 
+[
+A
+curr
+,
+C
+curr
+]
+[A 
+curr
+​
+ ,C 
+curr
+​
+ ]
+:
+Track 
+C
+curr
+C 
+curr
+​
+ 
+ dynamically as the running extreme from 
+A
+curr
+A 
+curr
+​
+ 
+ forward (min(low) for bearish, max(high) for bullish) until price retests the active pullback pocket, at which point 
+C
+curr
+C 
+curr
+​
+ 
+ locks (so subsequent continuation drops/rallies don't distort the zone).
+Case A — Overshot (SHALLOW): If price breaches 
+ext
+618
+ext 
+618
+​
+ 
+ (configurable via Close Only or Wick), classify as SHALLOW 
+→
+→
+ pullback pocket is 0.382 – 0.50 of 
+[
+A
+curr
+,
+C
+curr
+]
+[A 
+curr
+​
+ ,C 
+curr
+​
+ ]
+.
+Case B — Respected (DEEP): If price reaches 
+ext
+27
+ext 
+27
+​
+ 
+ without overshooting 
+ext
+618
+ext 
+618
+​
+ 
+, classify as DEEP 
+→
+→
+ pullback pocket is 0.50 – 0.786 (with a 0.618 golden-ratio line inside).
+(If price hasn't reached 
+ext
+27
+ext 
+27
+​
+ 
+ yet, keep it PENDING—it transitions to DEEP once 
+ext
+27
+ext 
+27
+​
+ 
+ is touched, and flips to SHALLOW if 
+ext
+618
+ext 
+618
+​
+ 
+ is later overshot before a retest.)
+Lifecycle Termination:
+BROKEN: Close beyond 
+A
+curr
+A 
+curr
+​
+ 
+ (invalidates the leg).
+SUPERSEDED: Next BOS/MSS occurs.
+GAP_RESET: Data discontinuity.
+2. Implementation in ProtectedHighsLowsIndicator.ts
+A. Add Types & Fields to ProtectedHighsLowsIndicator
+Ts
+export type PHLPullbackMode = 'PENDING' | 'DEEP' | 'SHALLOW';
+
+export interface PHLPullbackZone {
+    readonly dir: 1 | -1;
+    readonly mode: PHLPullbackMode;
+    readonly anchorPrice: number;       // A_curr (protected high/low)
+    readonly anchorBar: number;
+    readonly extremePrice: number;      // C_curr (locked once retested)
+    readonly top: number;               // Pullback zone top
+    readonly bot: number;               // Pullback zone bottom
+    readonly mid618: number | null;     // 0.618 line when mode === 'DEEP'
+    readonly ext27: number;             // Prior leg -0.27 target
+    readonly ext618: number;            // Prior leg -0.618 target
+    readonly startBar: number;          // Confirmation bar of the BOS
+    readonly endBar: number;
+    readonly status: 'ACTIVE' | 'BROKEN' | 'SUPERSEDED' | 'GAP_RESET';
+    readonly retestBars: readonly number[];
+}
+
+interface PullbackTrackerState {
+    priorBullProt: { price: number; barIndex: number } | null;
+    priorBearProt: { price: number; barIndex: number } | null;
+    active: {
+        dir: 1 | -1;
+        mode: PHLPullbackMode;
+        anchorPrice: number;
+        anchorBar: number;
+        extremePrice: number;
+        ext27: number;
+        ext618: number;
+        reached27: boolean;
+        overshot618: boolean;
+        top: number;
+        bot: number;
+        mid618: number | null;
+        startBar: number;
+        retested: boolean;
+        retestBars: number[];
+    } | null;
+}
+Add the arrays/GPU buffers and label pool to the class fields of ProtectedHighsLowsIndicator:
+Ts
+public pullbackZones: PHLPullbackZone[] = [];
+
+private gpuPbZoneData = new Float32Array(0);
+private gpuPbZoneCount = 0;
+private gpuPbZoneKey = '';
+private pbLabelContainer: Container | null = null;
+private pbLabelPool: BitmapText[] = [];
+B. Add Parameters in constructor()
+Ts
+{ id: 'showPullbackZones', name: 'Show Deep/Short Pullback Zones', type: 'boolean', value: true },
+{ id: 'showPullbackHistory', name: 'Show Pullback Zone History', type: 'boolean', value: false },
+{ id: 'showFibTargets', name: 'Show -0.27 / -0.618 Target Box', type: 'boolean', value: true },
+{ id: 'pbOvershootTrigger', name: 'Fib Overshoot Trigger', type: 'select', value: 'Close Only', options: ['Close Only', 'Wick (High/Low)'] },
+{ id: 'deepPbColor', name: 'Deep Pullback Color (0.5-0.786)', type: 'color', value: '#2962FF' },
+{ id: 'shallowPbColor', name: 'Shallow Pullback Color (0.382-0.5)', type: 'color', value: '#FF9800' },
+{ id: 'pbZoneAlpha', name: 'Pullback Zone Opacity', type: 'number', value: 0.14, min: 0.02, max: 0.6, step: 0.02 }
+Reset this.pullbackZones = [] and this.gpuPbZoneKey = '' inside onParamsUpdated() and reset(), and include the new params in hash (and v4Key if pbOvershootTrigger changes) inside calculate().
+C. Pure Helper Methods for Tracking & Classification
+Add these private static helpers to ProtectedHighsLowsIndicator:
+Ts
+private static createInitialPbTracker(): PullbackTrackerState {
+    return { priorBullProt: null, priorBearProt: null, active: null };
+}
+
+private static clonePbTracker(st: PullbackTrackerState): PullbackTrackerState {
+    return {
+        priorBullProt: st.priorBullProt ? { ...st.priorBullProt } : null,
+        priorBearProt: st.priorBearProt ? { ...st.priorBearProt } : null,
+        active: st.active ? { ...st.active, retestBars: [...st.active.retestBars] } : null
+    };
+}
+
+private static computePullbackBounds(
+    dir: 1 | -1,
+    mode: PHLPullbackMode,
+    anchorPrice: number,
+    extremePrice: number
+): { top: number; bot: number; mid618: number | null } {
+    const range = Math.abs(extremePrice - anchorPrice);
+    // Retracement ratio r from extreme toward anchor
+    const fib = (r: number) => (dir === 1 ? extremePrice - r * range : extremePrice + r * range);
+
+    if (mode === 'SHALLOW') {
+        const p382 = fib(0.382);
+        const p500 = fib(0.5);
+        return { top: Math.max(p382, p500), bot: Math.min(p382, p500), mid618: null };
+    }
+    const p500 = fib(0.5);
+    const p618 = fib(0.618);
+    const p786 = fib(0.786);
+    return { top: Math.max(p500, p786), bot: Math.min(p500, p786), mid618: p618 };
+}
+
+private static finalizeActivePbZone(
+    st: PullbackTrackerState,
+    endBar: number,
+    status: 'ACTIVE' | 'BROKEN' | 'SUPERSEDED' | 'GAP_RESET',
+    out: PHLPullbackZone[]
+): void {
+    const a = st.active;
+    if (!a) return;
+    if (a.mode !== 'PENDING') {
+        out.push({
+            dir: a.dir,
+            mode: a.mode,
+            anchorPrice: a.anchorPrice,
+            anchorBar: a.anchorBar,
+            extremePrice: a.extremePrice,
+            top: a.top,
+            bot: a.bot,
+            mid618: a.mid618,
+            ext27: a.ext27,
+            ext618: a.ext618,
+            startBar: a.startBar,
+            endBar: Math.max(a.startBar, endBar),
+            status,
+            retestBars: [...a.retestBars]
+        });
+    }
+    st.active = null;
+}
+
+private static stepPullbackBar(params: {
+    st: PullbackTrackerState;
+    barIdx: number;
+    high: number;
+    low: number;
+    close: number;
+    ds: DataStore;
+    events: readonly StrategyEvent[];
+    overshootTrigger: string;
+    out: PHLPullbackZone[];
+}): void {
+    const { st, barIdx, high, low, close, ds, events, overshootTrigger, out } = params;
+    const useClose = overshootTrigger === 'Close Only';
+
+    // 1. Update active pullback leg before any new structure break on this bar
+    if (st.active && events.length === 0) {
+        const a = st.active;
+
+        // Structural invalidation: close past anchorPrice
+        const broken = a.dir === 1 ? close < a.anchorPrice : close > a.anchorPrice;
+        if (broken) {
+            this.finalizeActivePbZone(st, barIdx, 'BROKEN', out);
+        } else {
+            // Update running extreme only while not yet retested
+            if (!a.retested) {
+                const newExt = a.dir === 1 ? Math.max(a.extremePrice, high) : Math.min(a.extremePrice, low);
+                if (newExt !== a.extremePrice) {
+                    a.extremePrice = newExt;
+                }
+            }
+
+            // Evaluate -0.27 reached & -0.618 overshot
+            const hit27 = a.dir === 1 ? high >= a.ext27 : low <= a.ext27;
+            const over618 = a.dir === 1
+                ? (useClose ? close > a.ext618 : high > a.ext618)
+                : (useClose ? close < a.ext618 : low < a.ext618);
+
+            if (hit27) a.reached27 = true;
+            if (over618 && !a.retested) a.overshot618 = true;
+
+            const nextMode: PHLPullbackMode = a.overshot618 ? 'SHALLOW' : (a.reached27 ? 'DEEP' : 'PENDING');
+            if (!a.retested || nextMode !== a.mode) {
+                a.mode = nextMode;
+                const b = this.computePullbackBounds(a.dir, a.mode, a.anchorPrice, a.extremePrice);
+                a.top = b.top;
+                a.bot = b.bot;
+                a.mid618 = b.mid618;
+            }
+
+            // Detect entry/retest into the pullback pocket (only once classified DEEP or SHALLOW)
+            if (a.mode !== 'PENDING' && a.top > a.bot) {
+                const touched = high >= a.bot && low <= a.top;
+                if (touched && (a.retestBars.length === 0 || a.retestBars[a.retestBars.length - 1] < barIdx)) {
+                    a.retested = true;
+                    a.retestBars.push(barIdx);
+                }
+            }
+        }
+    }
+
+    // 2. Process BOS / MSS events on this bar
+    for (const ev of events) {
+        const ctx = ev.structuralContext;
+        const dir: 1 | -1 = ev.eventDirection === 'bull' ? 1 : -1;
+        const breakType = ctx['breakType'];
+        const brokenPrice = Number(ctx['brokenLevelPrice']);
+        const hasProt = Boolean(ctx['hasProtectedLevel']);
+        const protPrice = Number(ctx['protectedLevelPrice']);
+        const protBarRaw = ctx['protectedLevelBarIndex'];
+        const protBar = typeof protBarRaw === 'number' && Number.isSafeInteger(protBarRaw) ? protBarRaw : barIdx;
+
+        // Close any previous active pullback zone on structure break
+        this.finalizeActivePbZone(st, barIdx, 'SUPERSEDED', out);
+
+        if (!hasProt || !Number.isFinite(protPrice) || protPrice <= 0) {
+            if (dir === 1) st.priorBullProt = null;
+            else st.priorBearProt = null;
+            continue;
+        }
+
+        // Flip trend memory on MSS
+        if (breakType === 'MSS') {
+            if (dir === 1) {
+                st.priorBearProt = null;
+                st.priorBullProt = { price: protPrice, barIndex: protBar };
+            } else {
+                st.priorBullProt = null;
+                st.priorBearProt = { price: protPrice, barIndex: protBar };
+            }
+            continue;
+        }
+
+        // BOS: evaluate against previous same-direction leg [priorProt, brokenPrice]
+        const prevProt = dir === 1 ? st.priorBullProt : st.priorBearProt;
+        if (prevProt && ((dir === 1 && brokenPrice > prevProt.price) || (dir === -1 && prevProt.price > brokenPrice))) {
+            const prevRange = Math.abs(brokenPrice - prevProt.price);
+            const ext27 = dir === 1 ? brokenPrice + 0.27 * prevRange : brokenPrice - 0.27 * prevRange;
+            const ext618 = dir === 1 ? brokenPrice + 0.618 * prevRange : brokenPrice - 0.618 * prevRange;
+
+            // Scan causal bars [protBar .. barIdx] for current impulse extreme and target status
+            let extremePrice = dir === 1 ? high : low;
+            let reached27 = false;
+            let overshot618 = false;
+            const scanStart = Math.max(0, Math.min(protBar, barIdx));
+            for (let k = scanStart; k <= barIdx; k++) {
+                const kh = ds.data[k * 6 + 2];
+                const kl = ds.data[k * 6 + 3];
+                const kc = ds.data[k * 6 + 4];
+                if (dir === 1) {
+                    if (kh > extremePrice) extremePrice = kh;
+                    if (kh >= ext27) reached27 = true;
+                    if (useClose ? kc > ext618 : kh > ext618) overshot618 = true;
+                } else {
+                    if (kl < extremePrice) extremePrice = kl;
+                    if (kl <= ext27) reached27 = true;
+                    if (useClose ? kc < ext618 : kl < ext618) overshot618 = true;
+                }
+            }
+
+            const mode: PHLPullbackMode = overshot618 ? 'SHALLOW' : (reached27 ? 'DEEP' : 'PENDING');
+            const bounds = this.computePullbackBounds(dir, mode, protPrice, extremePrice);
+
+            st.active = {
+                dir,
+                mode,
+                anchorPrice: protPrice,
+                anchorBar: protBar,
+                extremePrice,
+                ext27,
+                ext618,
+                reached27,
+                overshot618,
+                top: bounds.top,
+                bot: bounds.bot,
+                mid618: bounds.mid618,
+                startBar: barIdx,
+                retested: false,
+                retestBars: []
+            };
+        }
+
+        // Advance same-direction prior anchor for the next BOS
+        if (dir === 1) st.priorBullProt = { price: protPrice, barIndex: protBar };
+        else st.priorBearProt = { price: protPrice, barIndex: protBar };
+    }
+}
+D. Wire into calculate() (Both HTF & Current TF + v4ClosedSnap)
+Read the two params at the top of calculate():
+Ts
+const showPullbackZones = this.getParam<boolean>('showPullbackZones', true);
+const pbOvershootTrigger = this.getParam<string>('pbOvershootTrigger', 'Close Only');
+Include both in hash (and v4Key). Reset this.pullbackZones = [].
+In the isHTF branch:
+Initialize let pbState = ProtectedHighsLowsIndicator.createInitialPbTracker();.
+On resetAllHtfState(resetEndBar) / missingRaw: call ProtectedHighsLowsIndicator.finalizeActivePbZone(pbState, resetEndBar, 'GAP_RESET', this.pullbackZones); pbState = ProtectedHighsLowsIndicator.createInitialPbTracker();.
+Inside the for (let i = 0; i < len; i++) loop, collect any ev emitted by flushBucket on bar i (e.g., const barEvents = this.cachedEvents.slice(evStartIdx)), and if showPullbackZones:
+Ts
+ProtectedHighsLowsIndicator.stepPullbackBar({
+    st: pbState, barIdx: i, high: h, low: l, close: c, ds,
+    events: barEvents, overshootTrigger: pbOvershootTrigger, out: this.pullbackZones
+});
+After the loop ends, flush the still-active zone:
+Ts
+ProtectedHighsLowsIndicator.finalizeActivePbZone(pbState, len - 1 + 10, 'ACTIVE', this.pullbackZones);
+In the !isHTF (Current TF) branch:
+Restore pbState and this.pullbackZones from this.v4ClosedSnap when canReuseV4 is true:
+Ts
+let pbState: PullbackTrackerState = canReuseV4 && this.v4ClosedSnap.pbState
+    ? ProtectedHighsLowsIndicator.clonePbTracker(this.v4ClosedSnap.pbState)
+    : ProtectedHighsLowsIndicator.createInitialPbTracker();
+if (canReuseV4) {
+    this.pullbackZones = this.v4ClosedSnap.pullbackZones.slice(0, this.v4ClosedPbCount);
+}
+On isDiscontinuity:
+Ts
+ProtectedHighsLowsIndicator.finalizeActivePbZone(pbState, Math.max(0, i - 1), 'GAP_RESET', this.pullbackZones);
+pbState = ProtectedHighsLowsIndicator.createInitialPbTracker();
+After applyBarEvents (using const barEvents = step.events.length > 0 ? this.cachedEvents.slice(prevCachedLen) : [] so protectedLevelBarIndex is already resolved):
+Ts
+if (showPullbackZones) {
+    ProtectedHighsLowsIndicator.stepPullbackBar({
+        st: pbState, barIdx: i, high: h, low: l, close: c, ds,
+        events: barEvents, overshootTrigger: pbOvershootTrigger, out: this.pullbackZones
+    });
+}
+Save pbState: ProtectedHighsLowsIndicator.clonePbTracker(pbState), pullbackZones: [...this.pullbackZones], and this.v4ClosedPbCount = this.pullbackZones.length inside this.v4ClosedSnap.
+After the loop ends:
+Ts
+if (showPullbackZones) {
+    ProtectedHighsLowsIndicator.finalizeActivePbZone(pbState, len - 1 + 10, 'ACTIVE', this.pullbackZones);
+}
+E. Render in render() (GPU Instanced + Canvas Fallback + 0.618 / -0.27..-0.618 / Labels)
+Inside render(r, layout, g), right alongside section 0 (V5 Entry Zones):
+Ts
+const showPbZones = this.getParam<boolean>('showPullbackZones', true);
+if (!showPbZones || this.pullbackZones.length === 0) {
+    for (const lbl of this.pbLabelPool) lbl.visible = false;
+} else {
+    const showPbHistory = this.getParam<boolean>('showPullbackHistory', false);
+    const showFibTargets = this.getParam<boolean>('showFibTargets', true);
+    const pbAlpha = Math.max(0.02, Math.min(0.6, this.getParam<number>('pbZoneAlpha', 0.14)));
+    const deepClr = parseColorAndAlpha(this.getParam<string>('deepPbColor', '#2962FF'), 1.0);
+    const shallowClr = parseColorAndAlpha(this.getParam<string>('shallowPbColor', '#FF9800'), 1.0);
+    const useGpu = Boolean((r as any).isInitialized && typeof (r as any).drawGPUZoneBoxes === 'function');
+
+    if (useGpu) {
+        const dR = ((deepClr.color >> 16) & 0xff) / 255, dG = ((deepClr.color >> 8) & 0xff) / 255, dB = (deepClr.color & 0xff) / 255;
+        const sR = ((shallowClr.color >> 16) & 0xff) / 255, sG = ((shallowClr.color >> 8) & 0xff) / 255, sB = (shallowClr.color & 0xff) / 255;
+        const pbGpuKey = `${this.lastStateHash}:${deepClr.color}:${shallowClr.color}:${showPbHistory}:${pbAlpha}:${this.pullbackZones.length}`;
+
+        if (this.gpuPbZoneKey !== pbGpuKey) {
+            if (this.gpuPbZoneData.length < this.pullbackZones.length * 12) {
+                this.gpuPbZoneData = new Float32Array(Math.max(128, this.pullbackZones.length * 2) * 12);
+            }
+            let idx = 0;
+            for (const pz of this.pullbackZones) {
+                if (!showPbHistory && pz.status !== 'ACTIVE') continue;
+                const isDeep = pz.mode === 'DEEP';
+                const isActive = pz.status === 'ACTIVE';
+                const off = idx * 12;
+                this.gpuPbZoneData[off] = pz.startBar;
+                this.gpuPbZoneData[off + 1] = pz.endBar;
+                this.gpuPbZoneData[off + 2] = pz.top;
+                this.gpuPbZoneData[off + 3] = pz.bot;
+                this.gpuPbZoneData[off + 4] = isDeep ? dR : sR;
+                this.gpuPbZoneData[off + 5] = isDeep ? dG : sG;
+                this.gpuPbZoneData[off + 6] = isDeep ? dB : sB;
+                this.gpuPbZoneData[off + 7] = isActive ? pbAlpha : pbAlpha * 0.4;
+                this.gpuPbZoneData[off + 8] = isActive ? 0.85 : 0.4;
+                this.gpuPbZoneData[off + 9] = isActive ? 1.5 : 1.0;
+                this.gpuPbZoneData[off + 10] = isActive ? 0.0 : 1.0;
+                this.gpuPbZoneData[off + 11] = 0;
+                idx++;
+            }
+            this.gpuPbZoneCount = idx;
+            this.gpuPbZoneKey = pbGpuKey;
+        }
+        (r as any).drawGPUZoneBoxes(this.id + '_PHL_PB_ZONES', this.gpuPbZoneData, this.gpuPbZoneCount, this.gpuPbZoneKey, layout);
+    }
+
+    // 0.618 golden ratio line inside DEEP zones, optional -0.27/-0.618 extension box, and CPU fallback
+    let pbLblIdx = 0;
+    const canDrawLabels = !!(r.isInitialized && r.indicatorMainContainer);
+    if (canDrawLabels) {
+        if (!this.pbLabelContainer) this.pbLabelContainer = new Container();
+        if (this.pbLabelContainer.parent !== r.indicatorMainContainer) {
+            if (this.pbLabelContainer.parent) this.pbLabelContainer.parent.removeChild(this.pbLabelContainer);
+            r.indicatorMainContainer.addChild(this.pbLabelContainer);
+        }
+        this.pbLabelContainer.visible = true;
+    }
+
+    for (const pz of this.pullbackZones) {
+        if (!showPbHistory && pz.status !== 'ACTIVE') continue;
+        const x1 = r.getCandleCenterX(pz.startBar);
+        const x2 = r.getCandleCenterX(pz.endBar);
+        if (x2 < -20 || x1 > layout.chartWidth + 20) continue;
+
+        const isDeep = pz.mode === 'DEEP';
+        const clr = isDeep ? deepClr.color : shallowClr.color;
+        const isActive = pz.status === 'ACTIVE';
+        const yTop = r.priceToY(pz.top);
+        const yBot = r.priceToY(pz.bot);
+
+        if (!useGpu) {
+            g.beginPath();
+            g.rect(Math.min(x1, x2), Math.min(yTop, yBot), Math.max(2, Math.abs(x2 - x1)), Math.max(1, Math.abs(yBot - yTop)));
+            g.fill({ color: clr, alpha: isActive ? pbAlpha : pbAlpha * 0.4 });
+            const style = isActive ? 'solid' : 'dashed';
+            StrokeEngine.drawLine(g, x1, yTop, x2, yTop, { color: clr, width: isActive ? 1.5 : 1, alpha: isActive ? 0.85 : 0.4, style, dashLength: 4, gapLength: 3 });
+            StrokeEngine.drawLine(g, x1, yBot, x2, yBot, { color: clr, width: isActive ? 1.5 : 1, alpha: isActive ? 0.85 : 0.4, style, dashLength: 4, gapLength: 3 });
+        }
+
+        // 0.618 inner reference line for DEEP zones
+        if (pz.mid618 !== null) {
+            const y618 = r.priceToY(pz.mid618);
+            StrokeEngine.drawLine(g, x1, y618, x2, y618, { color: clr, width: 1, alpha: isActive ? 0.75 : 0.35, style: 'dashed', dashLength: 3, gapLength: 3 });
+        }
+
+        // Optional -0.27 to -0.618 target reference box on the BOS bar
+        if (showFibTargets && isActive) {
+            const y27 = r.priceToY(pz.ext27);
+            const y618 = r.priceToY(pz.ext618);
+            const tRight = Math.min(x2, x1 + sp * 12);
+            g.beginPath();
+            g.rect(x1, Math.min(y27, y618), Math.max(4, tRight - x1), Math.max(1, Math.abs(y618 - y27)));
+            g.fill({ color: 0x9E9E9E, alpha: 0.12 });
+            StrokeEngine.drawLine(g, x1, y27, tRight, y27, { color: 0x9E9E9E, width: 1, alpha: 0.5, style: 'dashed', dashLength: 3, gapLength: 3 });
+            StrokeEngine.drawLine(g, x1, y618, tRight, y618, { color: 0x9E9E9E, width: 1, alpha: 0.5, style: 'dashed', dashLength: 3, gapLength: 3 });
+        }
+
+        if (canDrawLabels && this.pbLabelContainer) {
+            let lbl: BitmapText;
+            if (pbLblIdx < this.pbLabelPool.length) {
+                lbl = this.pbLabelPool[pbLblIdx];
+            } else {
+                lbl = new BitmapText({ text: '', style: { fontFamily: 'ChartFont', fontSize: 10 } });
+                lbl.anchor.set(1, 1);
+                this.pbLabelPool.push(lbl);
+                this.pbLabelContainer.addChild(lbl);
+            }
+            lbl.text = isDeep ? 'DEEP PB (0.50-0.786)' : 'SHALLOW PB (0.382-0.50)';
+            lbl.tint = clr;
+            lbl.alpha = isActive ? 0.95 : 0.55;
+            lbl.x = Math.min(x2, layout.chartWidth - 4);
+            lbl.y = Math.max(12, Math.min(yTop, yBot) - 2);
+            lbl.visible = true;
+            pbLblIdx++;
+        }
+    }
+
+    for (let k = pbLblIdx; k < this.pbLabelPool.length; k++) {
+        this.pbLabelPool[k].visible = false;
+    }
+}
+(Also update hideLabels() to hide this.pbLabelPool, and destroy() to destroy this.pbLabelContainer and clear this.pullbackZones = [] / this.pbLabelPool = [].)
+3. Key Subtlety Solved by This Design
+No Lookahead: The extreme 
+C
+curr
+C 
+curr
+​
+ 
+ trails causally bar-by-bar as price pushes away from 
+A
+curr
+A 
+curr
+​
+ 
+, and locks once price enters the pullback pocket (retested = true), preventing post-pullback continuation breaks from warping the historical zone.
+No Regression Risk to ML/V5: stepPHL, stepPHLV4, and stepPHLV5 remain untouched, while v4ClosedSnap caches pbState and pullbackZones so live-tick updates remain 
+O
+(
+1
+)
+O(1)
+here's the explanation 
+What “Deep vs. Shallow Pullbacks” Means
+In market structure, not every pullback retraces the same percentage before continuing the trend. The video’s rule uses the extension of the break of structure (BOS) against the previous swing leg to predict how far the next pullback will retrace:
+Step 1: Measure the Previous Leg (
+A
+prev
+→
+B
+prev
+A 
+prev
+​
+ →B 
+prev
+​
+ 
+)
+Take the prior structural leg before the current break (bearish example):
+A
+prev
+A 
+prev
+​
+ 
+ = previous Protected High (e.g., 100)
+B
+prev
+B 
+prev
+​
+ 
+ = previous Low that just got broken (e.g., 90)
+Leg range 
+R
+=
+100
+−
+90
+=
+10
+R=100−90=10
+Project two Fibonacci extension targets beyond 
+B
+prev
+B 
+prev
+​
+ 
+:
+−
+0.27
+−0.27
+ target: 
+90
+−
+(
+0.27
+×
+10
+)
+=
+87.30
+90−(0.27×10)=87.30
+−
+0.618
+−0.618
+ target: 
+90
+−
+(
+0.618
+×
+10
+)
+=
+83.82
+90−(0.618×10)=83.82
+Step 2: Watch How Price Breaks 
+B
+prev
+B 
+prev
+​
+ 
+ to Form the New Leg (
+A
+curr
+→
+C
+curr
+A 
+curr
+​
+ →C 
+curr
+​
+ 
+)
+Suppose price pulled back to a lower high 
+A
+curr
+=
+96
+A 
+curr
+​
+ =96
+ and broke below 
+B
+prev
+=
+90
+B 
+prev
+​
+ =90
+, reaching a new low 
+C
+curr
+C 
+curr
+​
+ 
+:
+Deep Pullback (0.50 – 0.786 / Premium–Discount)
+Condition: Price reaches 
+−
+0.27
+−0.27
+ (87.30) and respects the target zone (does not overshoot 
+−
+0.618
+−0.618
+ (83.82), e.g., 
+C
+curr
+=
+85.00
+C 
+curr
+​
+ =85.00
+).
+Meaning: The break was controlled and balanced rather than climactic. Price is likely to pull back deeply into the Premium zone (0.50 – 0.786, centered around 0.618) of the new leg 
+[
+96
+→
+85
+]
+[96→85]
+ (90.50 – 93.65) before continuing down.
+Shallow / Short Pullback (0.382 – 0.50)
+Condition: Price overshoots both 
+−
+0.27
+−0.27
+ and 
+−
+0.618
+−0.618
+ (e.g., surges down to 
+C
+curr
+=
+76.00
+C 
+curr
+​
+ =76.00
+).
+Meaning: Momentum was aggressive/overextended. Sellers (in a downtrend) or buyers (in an uptrend) tend to step in much earlier—price typically bounces only into the 0.382 – 0.50 pocket of the new leg 
+[
+96
+→
+76
+]
+[96→76]
+ (83.64 – 86.00) and fails to reach Premium (0.50 – 0.786).
+(For a Bullish trend, everything is mirrored: 
+A
+prev
+<
+B
+prev
+A 
+prev
+​
+ <B 
+prev
+​
+ 
+, targets extend upward above 
+B
+prev
+B 
+prev
+​
+ 
+, Deep pulls back into Discount 0.50 – 0.786, and Shallow pulls back into 0.382 – 0.50.)
+2. How It Integrates with Both Parts of the PHL System
+Your codebase splits PHL into two tightly coupled layers/indicators:
+ProtectedHighsLowsTeacher.ts — The causal structural state machine:
+V4 (stepPHL, stepPHLV4): Detects pivots, validates pullbacks, and emits BOS / MSS events (brokenLevelPrice & protectedLevelPrice).
+V5 (stepPHLV5): Builds Directional Entry Zones (PHL_BUY_ZONE / PHL_SELL_ZONE) and emits Retest Trade Candidates (V5PhlRetestCandidateRecord) for ML/strategy consumption.
+ProtectedHighsLowsIndicator.ts — The chart indicator:
+Consumes stepPHL + stepPHLV5, adds ATR Targets (targetSegments), maintains the incremental live-tick cache (v4ClosedSnap), and renders zones/lines/labels on the chart.
+Here is how Deep vs. Shallow relates to and integrates with each piece:
+Component	What It Already Measures	How Deep vs. Shallow Integrates
+V4 Structure (stepPHL / stepPHLV4)	Emits BOS/MSS with brokenLevelPrice (
+B
+prev
+B 
+prev
+​
+ 
+) and protectedLevelPrice (
+A
+curr
+A 
+curr
+​
+ 
+).	Provides the exact Fib anchors automatically. Saving the prior protectedLevelPrice gives 
+A
+prev
+A 
+prev
+​
+ 
+, the current brokenLevelPrice gives 
+B
+prev
+B 
+prev
+​
+ 
+, and the current protectedLevelPrice gives 
+A
+curr
+A 
+curr
+​
+ 
+. Frozen stepPHL and stepPHLV4 do not need to be changed.
+V5 Entry Zones (stepPHLV5)	Creates a V5PHLActiveZone spanning brokenLevelPrice to protectedLevelPrice (
+B
+prev
+↔
+A
+curr
+B 
+prev
+​
+ ↔A 
+curr
+​
+ 
+) and fires RETESTED + V5PhlRetestCandidateRecord when price enters that box.	Explains where inside/near the V5 Zone price is likely to turn. Notice that a V5 Zone is fixed between 
+B
+prev
+B 
+prev
+​
+ 
+ and 
+A
+curr
+A 
+curr
+​
+ 
+, whereas the Deep/Shallow Fib zone is computed over 
+C
+curr
+↔
+A
+curr
+C 
+curr
+​
+ ↔A 
+curr
+​
+ 
+.
+ATR Targets (targetSegments)	Projects TP1, TP2, ... from brokenLevelPrice using Wilder ATR multiples.	Complementary expansion vs. retracement. ATR targets project where the breakout can run; -0.27 / -0.618 checks whether that breakout overextended, telling you how deep the next pullback should be.
+Chart Rendering (ProtectedHighsLowsIndicator)	Draws V5 Zones (drawGPUZoneBoxes), BOS/MSS lines, Protected Trail, and ATR Targets.	Draws the Deep (0.50–0.786) / Shallow (0.382–0.50) pocket on its own GPU zone layer (_PHL_PB_ZONES) alongside the -0.27 / -0.618 reference box and 0.618 line, with HTF and v4ClosedSnap support.
+3. Why Combining Deep/Shallow with V5 Entry Zones Matters in Practice
+Look at what happens when V5 Entry Zones and Deep/Shallow Pullbacks work together on the same chart or in V5PhlRetestCandidateRecord:
+In a DEEP Regime (-0.27 respected, -0.618 not overshot):
+C
+curr
+C 
+curr
+​
+ 
+ is relatively close to 
+B
+prev
+B 
+prev
+​
+ 
+, so the 0.50 – 0.786 pocket overlaps heavily with the V5 Entry Zone (brokenLevelPrice 
+↔
+↔
+ protectedLevelPrice).
+Practical signal: If price only taps the outer edge of the V5 Entry Zone (touchDepthNormClamped near 0.0–0.2), it is likely just a shallow reaction—expect price to push deeper toward 0.618 – 0.786 (higher touchDepthNormClamped inside the V5 zone) before reversing.
+In a SHALLOW Regime (-0.618 overshot):
+Because 
+C
+curr
+C 
+curr
+​
+ 
+ ran far past 
+B
+prev
+B 
+prev
+​
+ 
+, the 0.382 – 0.50 retracement of 
+[
+A
+curr
+,
+C
+curr
+]
+[A 
+curr
+​
+ ,C 
+curr
+​
+ ]
+ often sits below brokenLevelPrice (in a downtrend) or above brokenLevelPrice (in an uptrend)—meaning price may never reach the V5 Entry Zone at all, or only barely wick into the edge of it.
+Practical signal: Don't wait blindly for a deep V5 retest (0.618–0.786); expect continuation straight out of the 0.382 – 0.50 pocket.
+4. Two Ways to Wire It In (Depending on Your Goal)
+Chart-Only Integration (Visual + Indicator Buffers):
+Keep ProtectedHighsLowsTeacher.ts completely untouched and run the pullback tracker inside ProtectedHighsLowsIndicator.ts (consuming cachedEvents and bar OHLC, cached inside v4ClosedSnap, and rendered via drawGPUZoneBoxes). This gives you the visual Deep/Shallow pockets, 0.618 line, and -0.27/-0.618 target box on both Current TF and HTF with zero risk to V4/V5 contracts.
+Teacher / ML Pipeline Integration (ProtectedHighsLowsTeacher.ts):
+If you also want ML models or automated strategies reading V5PhlRetestCandidateRecord to use Deep vs. Shallow as features:
+Leave stepPHL and stepPHLV4 frozen.
+Inside V5PHLState (stepPHLV5), track the prior leg's protectedLevelPrice, the current leg's ext27/ext618, and the running extremePrice (locked on first retest).
+Attach pullbackMode: 'PENDING' | 'DEEP' | 'SHALLOW', pbZoneTop, pbZoneBot, and pbTouchDepthNorm onto V5PHLActiveZone / V5PhlRetestCandidateRecord (or pass them directly from V5PHLState to ProtectedHighsLowsIndicator so both the chart and the ML teacher share the exact same state
+

@@ -24,3 +24,8 @@ export {
     type DTFXStrictCBCFibLine,
     type DTFXStrictCBCZone
 } from './DTFXStrictCBCIndicator';
+export {
+    ChronosV52SystemIndicator,
+    type ChronosPhlBreakLabel
+} from './ChronosV52SystemIndicator';
+export * from './chronosV52Helpers';
