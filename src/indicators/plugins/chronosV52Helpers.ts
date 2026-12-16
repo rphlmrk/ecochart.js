@@ -120,6 +120,82 @@ export interface ChronosFlipEvent {
     readonly risk: ChronosRiskSnapshot;
 }
 
+export type ChronosTradeStatus = 'ACTIVE' | 'TP_HIT' | 'SL_HIT' | 'GAP_RESET';
+
+export interface ChronosPendingTradeSignal {
+    readonly flipId: string;
+    readonly phlZoneId: string;
+    readonly dir: 1 | -1;
+    readonly signalBarIndex: number;
+    readonly signalTimestamp: number;
+    readonly signalPrice: number;
+    readonly isFirstFlipForZone: boolean;
+    readonly swingCount: number;
+    readonly isExhaustion: boolean;
+    readonly sessionTag: ChronosSessionTag;
+    readonly antiPatternFlags: readonly ChronosAntiPatternFlag[];
+    readonly atrAtSignal: number;
+    readonly slAtrMult: number;
+    readonly tpRMult: number;
+    readonly accountBalance: number;
+    readonly riskPct: number;
+}
+
+export interface ChronosTradeBase {
+    readonly tradeId: string;
+    readonly flipId: string;
+    readonly phlZoneId: string;
+    readonly dir: 1 | -1;
+    readonly isFirstFlipForZone: boolean;
+    readonly signalBarIndex: number;
+    readonly entryBar: number;
+    readonly entryTimestamp: number;
+    readonly entryPrice: number;
+    readonly slPrice: number;
+    readonly tpPrice: number;
+    readonly stopDist: number;
+    readonly atrAtSignal: number;
+    readonly tpRMult: number;
+    readonly isPendingEntry: boolean;
+    readonly swingCount: number;
+    readonly sessionTag: ChronosSessionTag;
+    readonly antiPatternFlags: readonly ChronosAntiPatternFlag[];
+    readonly risk: ChronosRiskSnapshot;
+    /** Maximum Favorable Excursion in R-multiples (>= 0). */
+    readonly mfeR: number;
+    /** Maximum Adverse Excursion magnitude in R-multiples (>= 0). */
+    readonly maeR: number;
+    readonly durationBars: number;
+}
+
+export interface ChronosActiveTrade extends ChronosTradeBase {
+    readonly status: 'ACTIVE';
+    readonly exitPrice: null;
+    readonly exitBarIndex: null;
+    readonly exitTimestamp: null;
+    readonly realizedR: null;
+    readonly liveR: number;
+}
+
+export interface ChronosHistoryTrade extends ChronosTradeBase {
+    readonly status: 'TP_HIT' | 'SL_HIT' | 'GAP_RESET';
+    readonly exitPrice: number;
+    readonly exitBarIndex: number;
+    readonly exitTimestamp: number;
+    readonly realizedR: number;
+}
+
+export interface ChronosTradeSummary {
+    readonly totalTrades: number;
+    readonly wins: number;
+    readonly losses: number;
+    readonly winRate: number;
+    readonly totalNetR: number;
+    readonly activeCount: number;
+    /** Peak-to-trough closed-trade drawdown magnitude in R-multiples (>= 0). */
+    readonly maxDrawdownR: number;
+}
+
 export function createInitialPbTracker(): PullbackTrackerState {
     return { priorBullProt: null, priorBearProt: null, active: null };
 }
@@ -499,5 +575,320 @@ export function computeChronosRiskSizing(params: {
         sessionTag: params.sessionTag,
         swingCount: params.swingCount,
         isExhaustion: params.isExhaustion
+    };
+}
+
+export function createEmptyTradeSummary(): ChronosTradeSummary {
+    return {
+        totalTrades: 0,
+        wins: 0,
+        losses: 0,
+        winRate: 0,
+        totalNetR: 0,
+        activeCount: 0,
+        maxDrawdownR: 0
+    };
+}
+
+export function computeTradeR(
+    dir: 1 | -1,
+    entryPrice: number,
+    price: number,
+    stopDist: number
+): number {
+    if (!Number.isFinite(stopDist) || stopDist <= 0) return 0;
+    return dir === 1
+        ? (price - entryPrice) / stopDist
+        : (entryPrice - price) / stopDist;
+}
+
+export function openTradeFromPendingSignal(params: {
+    readonly signal: ChronosPendingTradeSignal;
+    readonly tradeSeq: number;
+    readonly entryBar: number;
+    readonly entryTimestamp: number;
+    readonly entryPrice: number;
+    readonly high: number;
+    readonly low: number;
+    readonly isPendingEntry?: boolean;
+}): ChronosActiveTrade {
+    const { signal, tradeSeq, entryBar, entryTimestamp, entryPrice, high, low } = params;
+    const isPendingEntry = params.isPendingEntry === true;
+    const safeSlMult = Number.isFinite(signal.slAtrMult) && signal.slAtrMult > 0 ? signal.slAtrMult : 1.5;
+    const safeTpMult = Number.isFinite(signal.tpRMult) && signal.tpRMult > 0 ? signal.tpRMult : 2.0;
+    const risk = computeChronosRiskSizing({
+        dir: signal.dir,
+        entryPrice,
+        high,
+        low,
+        atr14: signal.atrAtSignal,
+        slAtrMult: safeSlMult,
+        tpRMult: safeTpMult,
+        accountBalance: signal.accountBalance,
+        riskPct: signal.riskPct,
+        antiPatternFlags: signal.antiPatternFlags,
+        sessionTag: signal.sessionTag,
+        swingCount: signal.swingCount,
+        isExhaustion: signal.isExhaustion
+    });
+
+    return {
+        tradeId: `CHRONOS_V52_TR_${tradeSeq}_${entryBar}`,
+        flipId: signal.flipId,
+        phlZoneId: signal.phlZoneId,
+        dir: signal.dir,
+        isFirstFlipForZone: signal.isFirstFlipForZone,
+        signalBarIndex: signal.signalBarIndex,
+        entryBar,
+        entryTimestamp,
+        entryPrice,
+        slPrice: risk.slPrice,
+        tpPrice: risk.tpPrice,
+        stopDist: risk.stopDist,
+        atrAtSignal: risk.atr14,
+        tpRMult: safeTpMult,
+        isPendingEntry,
+        swingCount: signal.swingCount,
+        sessionTag: signal.sessionTag,
+        antiPatternFlags: [...signal.antiPatternFlags],
+        risk,
+        status: 'ACTIVE',
+        exitPrice: null,
+        exitBarIndex: null,
+        exitTimestamp: null,
+        realizedR: null,
+        liveR: 0,
+        mfeR: 0,
+        maeR: 0,
+        durationBars: isPendingEntry ? 0 : 1
+    };
+}
+
+export function stepActiveTradesBar(params: {
+    readonly activeTrades: readonly ChronosActiveTrade[];
+    readonly barIndex: number;
+    readonly timestamp: number;
+    readonly open: number;
+    readonly high: number;
+    readonly low: number;
+    readonly close: number;
+}): { remainingActive: ChronosActiveTrade[]; resolvedTrades: ChronosHistoryTrade[] } {
+    const { activeTrades, barIndex, timestamp, open, high, low, close } = params;
+    const remainingActive: ChronosActiveTrade[] = [];
+    const resolvedTrades: ChronosHistoryTrade[] = [];
+
+    for (const tr of activeTrades) {
+        if (barIndex < tr.entryBar) {
+            remainingActive.push(tr);
+            continue;
+        }
+
+        const durationBars = Math.max(1, barIndex - tr.entryBar + 1);
+        const isBull = tr.dir === 1;
+
+        let exitStatus: 'TP_HIT' | 'SL_HIT' | null = null;
+        let exitPrice = 0;
+        let realizedR = 0;
+        let isOpenGapExit = false;
+
+        // Precedence Step 2: Open-gap check on open[i] (SL checked before TP)
+        if (isBull) {
+            if (open <= tr.slPrice) {
+                exitStatus = 'SL_HIT';
+                exitPrice = open;
+                realizedR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
+                isOpenGapExit = true;
+            } else if (open >= tr.tpPrice) {
+                exitStatus = 'TP_HIT';
+                exitPrice = open;
+                realizedR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
+                isOpenGapExit = true;
+            } else if (low <= tr.slPrice) {
+                // Precedence Step 3: Intrabar conservative barrier check (SL BEFORE TP)
+                exitStatus = 'SL_HIT';
+                exitPrice = tr.slPrice;
+                realizedR = -1.0;
+            } else if (high >= tr.tpPrice) {
+                exitStatus = 'TP_HIT';
+                exitPrice = tr.tpPrice;
+                realizedR = tr.tpRMult;
+            }
+        } else {
+            if (open >= tr.slPrice) {
+                exitStatus = 'SL_HIT';
+                exitPrice = open;
+                realizedR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
+                isOpenGapExit = true;
+            } else if (open <= tr.tpPrice) {
+                exitStatus = 'TP_HIT';
+                exitPrice = open;
+                realizedR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
+                isOpenGapExit = true;
+            } else if (high >= tr.slPrice) {
+                exitStatus = 'SL_HIT';
+                exitPrice = tr.slPrice;
+                realizedR = -1.0;
+            } else if (low <= tr.tpPrice) {
+                exitStatus = 'TP_HIT';
+                exitPrice = tr.tpPrice;
+                realizedR = tr.tpRMult;
+            }
+        }
+
+        if (exitStatus !== null) {
+            let nextMfeR = tr.mfeR;
+            let nextMaeR = tr.maeR;
+
+            if (isOpenGapExit) {
+                if (exitStatus === 'SL_HIT') {
+                    nextMaeR = Math.max(nextMaeR, Math.max(0, -realizedR));
+                } else {
+                    nextMfeR = Math.max(nextMfeR, Math.max(0, realizedR));
+                }
+            } else if (exitStatus === 'SL_HIT') {
+                // Conservative SL exit: do not credit post-stop favorable wick
+                nextMaeR = Math.max(nextMaeR, 1.0);
+            } else {
+                // Intrabar TP hit (SL was NOT touched on this bar)
+                const barAdvR = isBull
+                    ? (tr.entryPrice - low) / tr.stopDist
+                    : (high - tr.entryPrice) / tr.stopDist;
+                nextMfeR = Math.max(nextMfeR, Math.max(0, realizedR));
+                nextMaeR = Math.max(nextMaeR, Math.max(0, barAdvR));
+            }
+
+            resolvedTrades.push({
+                tradeId: tr.tradeId,
+                flipId: tr.flipId,
+                phlZoneId: tr.phlZoneId,
+                dir: tr.dir,
+                isFirstFlipForZone: tr.isFirstFlipForZone,
+                signalBarIndex: tr.signalBarIndex,
+                entryBar: tr.entryBar,
+                entryTimestamp: tr.entryTimestamp,
+                entryPrice: tr.entryPrice,
+                slPrice: tr.slPrice,
+                tpPrice: tr.tpPrice,
+                stopDist: tr.stopDist,
+                atrAtSignal: tr.atrAtSignal,
+                tpRMult: tr.tpRMult,
+                isPendingEntry: false,
+                swingCount: tr.swingCount,
+                sessionTag: tr.sessionTag,
+                antiPatternFlags: tr.antiPatternFlags,
+                risk: tr.risk,
+                status: exitStatus,
+                exitPrice,
+                exitBarIndex: barIndex,
+                exitTimestamp: timestamp,
+                realizedR,
+                mfeR: nextMfeR,
+                maeR: nextMaeR,
+                durationBars
+            });
+        } else {
+            const barFavR = isBull
+                ? (high - tr.entryPrice) / tr.stopDist
+                : (tr.entryPrice - low) / tr.stopDist;
+            const barAdvR = isBull
+                ? (tr.entryPrice - low) / tr.stopDist
+                : (high - tr.entryPrice) / tr.stopDist;
+            const liveR = computeTradeR(tr.dir, tr.entryPrice, close, tr.stopDist);
+
+            remainingActive.push({
+                ...tr,
+                isPendingEntry: false,
+                liveR,
+                mfeR: Math.max(tr.mfeR, Math.max(0, barFavR)),
+                maeR: Math.max(tr.maeR, Math.max(0, barAdvR)),
+                durationBars
+            });
+        }
+    }
+
+    return { remainingActive, resolvedTrades };
+}
+
+export function closeActiveTradesAsGapReset(params: {
+    readonly activeTrades: readonly ChronosActiveTrade[];
+    readonly exitBarIndex: number;
+    readonly exitTimestamp: number;
+    readonly exitPrice: number | null;
+}): ChronosHistoryTrade[] {
+    const { activeTrades, exitBarIndex, exitTimestamp, exitPrice } = params;
+    const out: ChronosHistoryTrade[] = [];
+    for (const tr of activeTrades) {
+        const px = exitPrice !== null && Number.isFinite(exitPrice) && exitPrice > 0
+            ? exitPrice
+            : tr.entryPrice;
+        const realizedR = computeTradeR(tr.dir, tr.entryPrice, px, tr.stopDist);
+        const clampedBar = Math.max(tr.entryBar, exitBarIndex);
+        out.push({
+            tradeId: tr.tradeId,
+            flipId: tr.flipId,
+            phlZoneId: tr.phlZoneId,
+            dir: tr.dir,
+            isFirstFlipForZone: tr.isFirstFlipForZone,
+            signalBarIndex: tr.signalBarIndex,
+            entryBar: tr.entryBar,
+            entryTimestamp: tr.entryTimestamp,
+            entryPrice: tr.entryPrice,
+            slPrice: tr.slPrice,
+            tpPrice: tr.tpPrice,
+            stopDist: tr.stopDist,
+            atrAtSignal: tr.atrAtSignal,
+            tpRMult: tr.tpRMult,
+            isPendingEntry: false,
+            swingCount: tr.swingCount,
+            sessionTag: tr.sessionTag,
+            antiPatternFlags: tr.antiPatternFlags,
+            risk: tr.risk,
+            status: 'GAP_RESET',
+            exitPrice: px,
+            exitBarIndex: clampedBar,
+            exitTimestamp: exitTimestamp > 0 ? exitTimestamp : tr.entryTimestamp,
+            realizedR,
+            mfeR: Math.max(tr.mfeR, Math.max(0, realizedR)),
+            maeR: Math.max(tr.maeR, Math.max(0, -realizedR)),
+            durationBars: Math.max(1, clampedBar - tr.entryBar + 1)
+        });
+    }
+    return out;
+}
+
+export function computeChronosTradeSummary(
+    activeTrades: readonly ChronosActiveTrade[],
+    historyTrades: readonly ChronosHistoryTrade[]
+): ChronosTradeSummary {
+    let wins = 0;
+    let losses = 0;
+    let totalNetR = 0;
+    let peakR = 0;
+    let maxDrawdownR = 0;
+
+    for (const tr of historyTrades) {
+        if (tr.status === 'TP_HIT') wins++;
+        else if (tr.status === 'SL_HIT') losses++;
+        totalNetR += tr.realizedR;
+        if (totalNetR > peakR) {
+            peakR = totalNetR;
+        }
+        const dd = peakR - totalNetR;
+        if (dd > maxDrawdownR) {
+            maxDrawdownR = dd;
+        }
+    }
+
+    const decided = wins + losses;
+    const winRate = decided > 0 ? wins / decided : 0;
+
+    return {
+        totalTrades: historyTrades.length,
+        wins,
+        losses,
+        winRate,
+        totalNetR,
+        activeCount: activeTrades.length,
+        maxDrawdownR
     };
 }

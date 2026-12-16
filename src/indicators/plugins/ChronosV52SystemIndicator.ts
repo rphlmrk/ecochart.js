@@ -26,23 +26,32 @@ import {
 import {
     clonePbTracker,
     cloneSwingState,
+    closeActiveTradesAsGapReset,
     computeChronosRiskSizing,
+    computeChronosTradeSummary,
+    createEmptyTradeSummary,
     createInitialPbTracker,
     createInitialSwingState,
     evaluateCausalAntiPatterns,
     finalizeActivePbZone,
     formatSwingTag,
     getUtcSessionTag,
+    openTradeFromPendingSignal,
+    stepActiveTradesBar,
     stepPullbackBar,
     stepSwingState,
+    type ChronosActiveTrade,
     type ChronosAntiPatternFlag,
     type ChronosDtfxZoneRecord,
     type ChronosFlipEvent,
+    type ChronosHistoryTrade,
+    type ChronosPendingTradeSignal,
     type ChronosPhlZoneRecord,
     type ChronosPullbackZone,
     type ChronosRiskSnapshot,
     type ChronosSessionTag,
     type ChronosSwingState,
+    type ChronosTradeSummary,
     type ChronosZoneStatus,
     type PullbackTrackerState
 } from './chronosV52Helpers';
@@ -113,6 +122,10 @@ interface StepEngineContext {
     latestBbWidth: number;
     latestBbValid: boolean;
     latestSessionTag: ChronosSessionTag;
+    pendingTradeSignals: ChronosPendingTradeSignal[];
+    activeTrades: ChronosActiveTrade[];
+    historyTrades: ChronosHistoryTrade[];
+    tradeSeq: number;
 }
 
 export class ChronosV52SystemIndicator extends BaseIndicator {
@@ -125,6 +138,9 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
     public phlBreakLabels: ChronosPhlBreakLabel[] = [];
     public allFlips: ChronosFlipEvent[] = [];
     public flips: ChronosFlipEvent[] = [];
+    public activeTrades: readonly ChronosActiveTrade[] = [];
+    public historyTrades: readonly ChronosHistoryTrade[] = [];
+    public tradeSummary: ChronosTradeSummary = createEmptyTradeSummary();
     public latestRisk: ChronosRiskSnapshot | null = null;
     public latestSessionTag: ChronosSessionTag = 'ASIA';
     public latestAntiPatternFlags: readonly ChronosAntiPatternFlag[] = [];
@@ -150,6 +166,10 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
     private gpuPbCount = 0;
     private gpuPbKey = '';
 
+    private gpuTradeData = new Float32Array(0);
+    private gpuTradeCount = 0;
+    private gpuTradeKey = '';
+
     // Label pools nested under labelContainer so IndicatorManager hides all labels cleanly
     private labelContainer: Container | null = null;
     private pbLabelContainer: Container | null = null;
@@ -170,6 +190,10 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
 
         this.params = [
             { id: 'onlyFirstFlipPerZone', name: 'Only First Flip per PHL Zone', type: 'boolean', value: false },
+            { id: 'showActiveTrades', name: 'Show Active Trades', type: 'boolean', value: true },
+            { id: 'showHistoryTrades', name: 'Show History Trades', type: 'boolean', value: true },
+            { id: 'allowOverlappingTrades', name: 'Allow Overlapping Trades', type: 'boolean', value: false },
+            { id: 'censorOnPhlLegEnd', name: 'Close Active Trades on PHL Leg End', type: 'boolean', value: false },
             { id: 'showPhlZones', name: 'Show 5m PHL Zones', type: 'boolean', value: true },
             { id: 'showDtfxZones', name: 'Show 5m DTFX Zones', type: 'boolean', value: true },
             { id: 'showPullbackZones', name: 'Show Deep/Shallow Pullback Zones', type: 'boolean', value: true },
@@ -196,6 +220,7 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         this.gpuPhlKey = '';
         this.gpuDtfxKey = '';
         this.gpuPbKey = '';
+        this.gpuTradeKey = '';
     }
 
     private invalidateClosedCache(): void {
@@ -213,15 +238,20 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         this.phlBreakLabels = [];
         this.allFlips = [];
         this.flips = [];
+        this.activeTrades = [];
+        this.historyTrades = [];
+        this.tradeSummary = createEmptyTradeSummary();
         this.latestRisk = null;
         this.latestAntiPatternFlags = [];
         this.latestAtr14 = null;
         this.gpuPhlCount = 0;
         this.gpuDtfxCount = 0;
         this.gpuPbCount = 0;
+        this.gpuTradeCount = 0;
         this.gpuPhlKey = '';
         this.gpuDtfxKey = '';
         this.gpuPbKey = '';
+        this.gpuTradeKey = '';
     }
 
     private ensureCapacity(len: number): void {
@@ -284,7 +314,11 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             latestRangeValid: false,
             latestBbWidth: 0,
             latestBbValid: false,
-            latestSessionTag: 'ASIA'
+            latestSessionTag: 'ASIA',
+            pendingTradeSignals: [],
+            activeTrades: [],
+            historyTrades: [],
+            tradeSeq: 0
         };
     }
 
@@ -337,7 +371,11 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             latestRangeValid: src.latestRangeValid,
             latestBbWidth: src.latestBbWidth,
             latestBbValid: src.latestBbValid,
-            latestSessionTag: src.latestSessionTag
+            latestSessionTag: src.latestSessionTag,
+            pendingTradeSignals: [...src.pendingTradeSignals],
+            activeTrades: [...src.activeTrades],
+            historyTrades: [...src.historyTrades],
+            tradeSeq: src.tradeSeq
         };
     }
 
@@ -352,7 +390,10 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         accountBalance: number,
         riskPct: number,
         slAtrMult: number,
-        tpRMult: number
+        tpRMult: number,
+        onlyFirstFlipPerZone: boolean,
+        allowOverlappingTrades: boolean,
+        censorOnPhlLegEnd: boolean
     ): void {
         const base = i * 6;
         const t = ds.data[base];
@@ -373,6 +414,17 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
 
         if (!validOhlcv || (ctx.prevTime !== -1 && t <= ctx.prevTime)) {
             const endIdx = Math.max(0, i - 1);
+            if (ctx.activeTrades.length > 0) {
+                const closedOnGap = closeActiveTradesAsGapReset({
+                    activeTrades: ctx.activeTrades,
+                    exitBarIndex: endIdx,
+                    exitTimestamp: ctx.prevTime > 0 ? ctx.prevTime : t,
+                    exitPrice: ctx.prevClose
+                });
+                ctx.historyTrades.push(...closedOnGap);
+                ctx.activeTrades = [];
+            }
+            ctx.pendingTradeSignals = [];
             for (const az of ctx.activePhlMap.values()) {
                 az.status = 'GAP_RESET';
                 az.endBar = Math.max(az.startBar, endIdx);
@@ -414,7 +466,62 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             isSynthetic: false
         };
 
+        const prevCloseBeforeBar = ctx.prevClose;
+        const prevTimeBeforeBar = ctx.prevTime;
         const isDisc = ctx.prevTime !== -1 && t !== ctx.prevTime + chartTfMs;
+        const discCheck = classifyV5PHLDiscontinuity(candle, ctx.phlState.phlV4State, phlCfg, isDisc);
+
+        // Precedence Step 1: Discontinuity (GAP_RESET) closes active trades at i - 1 & cancels pending queued entries
+        if (isDisc && discCheck.effectiveDiscontinuity) {
+            if (ctx.activeTrades.length > 0) {
+                const closedOnGap = closeActiveTradesAsGapReset({
+                    activeTrades: ctx.activeTrades,
+                    exitBarIndex: Math.max(0, i - 1),
+                    exitTimestamp: prevTimeBeforeBar > 0 ? prevTimeBeforeBar : t,
+                    exitPrice: prevCloseBeforeBar
+                });
+                ctx.historyTrades.push(...closedOnGap);
+                ctx.activeTrades = [];
+            }
+            ctx.pendingTradeSignals = [];
+        } else {
+            // Open any pending trade queued from bar i - 1 at open[i] (zero lookahead)
+            if (ctx.pendingTradeSignals.length > 0) {
+                for (const sig of ctx.pendingTradeSignals) {
+                    if (!allowOverlappingTrades && ctx.activeTrades.length > 0) break;
+                    ctx.tradeSeq++;
+                    ctx.activeTrades.push(openTradeFromPendingSignal({
+                        signal: sig,
+                        tradeSeq: ctx.tradeSeq,
+                        entryBar: i,
+                        entryTimestamp: t,
+                        entryPrice: o,
+                        high: h,
+                        low: l,
+                        isPendingEntry: false
+                    }));
+                }
+                ctx.pendingTradeSignals = [];
+            }
+
+            // Precedence Steps 2-4: Open-gap check -> Intrabar SL-before-TP barrier check -> MFE/MAE/LiveR update
+            if (ctx.activeTrades.length > 0) {
+                const stepTrades = stepActiveTradesBar({
+                    activeTrades: ctx.activeTrades,
+                    barIndex: i,
+                    timestamp: t,
+                    open: o,
+                    high: h,
+                    low: l,
+                    close: c
+                });
+                ctx.activeTrades = stepTrades.remainingActive;
+                if (stepTrades.resolvedTrades.length > 0) {
+                    ctx.historyTrades.push(...stepTrades.resolvedTrades);
+                }
+            }
+        }
+
         const resetFeatureRun = isDisc || ctx.teacherBarIdx === 0;
 
         const atrRes = updateWilderATR(h, l, ctx.prevClose, 14, ctx.atrState, resetFeatureRun);
@@ -448,7 +555,6 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         ctx.latestBbValid = bbRes.isWidthValid;
         ctx.latestSessionTag = getUtcSessionTag(t);
 
-        const discCheck = classifyV5PHLDiscontinuity(candle, ctx.phlState.phlV4State, phlCfg, isDisc);
         const phlStep = stepPHLV5(
             candle,
             ctx.teacherBarIdx,
@@ -464,9 +570,21 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             ctx.pbState = createInitialPbTracker();
             ctx.swingState = createInitialSwingState();
             ctx.phlFlipCounts.clear();
+            if (ctx.activeTrades.length > 0) {
+                const closedOnGap = closeActiveTradesAsGapReset({
+                    activeTrades: ctx.activeTrades,
+                    exitBarIndex: Math.max(0, i - 1),
+                    exitTimestamp: prevTimeBeforeBar > 0 ? prevTimeBeforeBar : t,
+                    exitPrice: prevCloseBeforeBar
+                });
+                ctx.historyTrades.push(...closedOnGap);
+                ctx.activeTrades = [];
+            }
+            ctx.pendingTradeSignals = [];
         }
 
         const phlCreatedEvents = [];
+        const endedPhlZoneIds = new Set<string>();
         for (const ev of phlStep.lifecycleEvents) {
             if (ev.eventType === 'CREATED') {
                 const dir: 1 | -1 = ev.zoneDirection === 'bull' ? 1 : -1;
@@ -505,6 +623,27 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                         : i;
                     ctx.activePhlMap.delete(ev.zoneId);
                 }
+                if (ev.eventType === 'BROKEN' || ev.eventType === 'SUPERSEDED') {
+                    endedPhlZoneIds.add(ev.zoneId);
+                }
+            }
+        }
+
+        if (censorOnPhlLegEnd && endedPhlZoneIds.size > 0 && ctx.activeTrades.length > 0) {
+            const keep: ChronosActiveTrade[] = [];
+            const toCensor: ChronosActiveTrade[] = [];
+            for (const tr of ctx.activeTrades) {
+                if (endedPhlZoneIds.has(tr.phlZoneId)) toCensor.push(tr);
+                else keep.push(tr);
+            }
+            if (toCensor.length > 0) {
+                ctx.historyTrades.push(...closeActiveTradesAsGapReset({
+                    activeTrades: toCensor,
+                    exitBarIndex: i,
+                    exitTimestamp: t,
+                    exitPrice: c
+                }));
+                ctx.activeTrades = keep;
             }
         }
 
@@ -625,6 +764,29 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                         hasAntiPatternWarning: antiFlags.length > 0,
                         risk
                     });
+
+                    const passesFirstFlipFilter = !onlyFirstFlipPerZone || isFirstFlipForZone;
+                    const canOpenByOverlap = allowOverlappingTrades || (ctx.activeTrades.length === 0 && ctx.pendingTradeSignals.length === 0);
+                    if (passesFirstFlipFilter && canOpenByOverlap) {
+                        ctx.pendingTradeSignals.push({
+                            flipId: `${activePhl.zoneId}::${ev.zoneId}::${i}`,
+                            phlZoneId: activePhl.zoneId,
+                            dir,
+                            signalBarIndex: i,
+                            signalTimestamp: t,
+                            signalPrice: c,
+                            isFirstFlipForZone,
+                            swingCount,
+                            isExhaustion,
+                            sessionTag: ctx.latestSessionTag,
+                            antiPatternFlags: antiFlags,
+                            atrAtSignal: risk.atr14,
+                            slAtrMult,
+                            tpRMult,
+                            accountBalance,
+                            riskPct
+                        });
+                    }
                 }
             } else if (ev.eventType === 'RETESTED') {
                 ctx.activeDtfxMap.get(ev.zoneId)?.retestBars.push(i);
@@ -704,6 +866,10 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         }
 
         const onlyFirstFlipPerZone = this.getParam<boolean>('onlyFirstFlipPerZone', false);
+        const showActiveTrades = this.getParam<boolean>('showActiveTrades', true);
+        const showHistoryTrades = this.getParam<boolean>('showHistoryTrades', true);
+        const allowOverlappingTrades = this.getParam<boolean>('allowOverlappingTrades', false);
+        const censorOnPhlLegEnd = this.getParam<boolean>('censorOnPhlLegEnd', false);
         const pbOvershootTrigger = this.getParam<string>('pbOvershootTrigger', 'Close Only');
         const accountBalance = this.getParam<number>('accountBalance', 10000);
         const riskPct = this.getParam<number>('riskPct', 1.0);
@@ -723,6 +889,10 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             this.currentSymbol,
             chartTfMs,
             onlyFirstFlipPerZone,
+            showActiveTrades,
+            showHistoryTrades,
+            allowOverlappingTrades,
+            censorOnPhlLegEnd,
             pbOvershootTrigger,
             accountBalance,
             riskPct,
@@ -772,7 +942,7 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         const phlCfg = createDefaultPHLV4Config(sym, baseTfLabel, chartTfMs, '5m');
         const dtfxCfg = createDefaultV5DTFXStrictCBCMultiConfigs(sym, baseTfLabel, chartTfMs, ['5m'])[0];
 
-        const cacheKey = `${sym}:${chartTfMs}:${pbOvershootTrigger}:${accountBalance}:${riskPct}:${slAtrMult}:${tpRMult}:${ds.data[0]}`;
+        const cacheKey = `${sym}:${chartTfMs}:${onlyFirstFlipPerZone}:${allowOverlappingTrades}:${censorOnPhlLegEnd}:${pbOvershootTrigger}:${accountBalance}:${riskPct}:${slAtrMult}:${tpRMult}:${ds.data[0]}`;
         const closedTarget = len - 1;
         const closedLastTs = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6] : -1;
         const closedLastClose = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6 + 4] : -1;
@@ -817,7 +987,10 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                     accountBalance,
                     riskPct,
                     slAtrMult,
-                    tpRMult
+                    tpRMult,
+                    onlyFirstFlipPerZone,
+                    allowOverlappingTrades,
+                    censorOnPhlLegEnd
                 );
             }
             this.closedCount = closedTarget;
@@ -839,8 +1012,34 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             accountBalance,
             riskPct,
             slAtrMult,
-            tpRMult
+            tpRMult,
+            onlyFirstFlipPerZone,
+            allowOverlappingTrades,
+            censorOnPhlLegEnd
         );
+
+        const lastH = ds.data[lastBase + 2];
+        const lastL = ds.data[lastBase + 3];
+        const lastC = ds.data[lastBase + 4];
+
+        // If a qualifying flip fired on the forming bar len - 1, show a live-forming PENDING_ENTRY preview on liveCtx only
+        if (liveCtx.pendingTradeSignals.length > 0) {
+            for (const sig of liveCtx.pendingTradeSignals) {
+                if (!allowOverlappingTrades && liveCtx.activeTrades.length > 0) break;
+                liveCtx.tradeSeq++;
+                liveCtx.activeTrades.push(openTradeFromPendingSignal({
+                    signal: sig,
+                    tradeSeq: liveCtx.tradeSeq,
+                    entryBar: len - 1,
+                    entryTimestamp: ds.data[lastBase],
+                    entryPrice: lastC,
+                    high: lastH,
+                    low: lastL,
+                    isPendingEntry: true
+                }));
+            }
+            liveCtx.pendingTradeSignals = [];
+        }
 
         for (const az of liveCtx.activePhlMap.values()) {
             az.endBar = len - 1;
@@ -858,13 +1057,13 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         this.flips = onlyFirstFlipPerZone
             ? liveCtx.allFlips.filter(f => f.isFirstFlipForZone)
             : liveCtx.allFlips;
+        this.activeTrades = liveCtx.activeTrades;
+        this.historyTrades = liveCtx.historyTrades;
+        this.tradeSummary = computeChronosTradeSummary(this.activeTrades, this.historyTrades);
         this.latestSessionTag = liveCtx.latestSessionTag;
         this.latestAtr14 = liveCtx.latestAtr14;
 
         // Compute live/latest anti-patterns & risk snapshot
-        const lastH = ds.data[lastBase + 2];
-        const lastL = ds.data[lastBase + 3];
-        const lastC = ds.data[lastBase + 4];
         const lastActivePhl = liveCtx.phlState.activeZones[0] ?? null;
         const dirForRisk: 1 | -1 | 0 =
             lastActivePhl ? (lastActivePhl.zoneDirection === 'bull' ? 1 : -1) :
@@ -935,6 +1134,7 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         this.gpuPhlKey = '';
         this.gpuDtfxKey = '';
         this.gpuPbKey = '';
+        this.gpuTradeKey = '';
         this.lastCalculatedLength = len;
         this.lastStateHash = hash;
     }
@@ -979,6 +1179,8 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         const shallowClr = parseColorAndAlpha(this.getParam<string>('shallowPbColor', '#FF9800'), 1.0);
         const pbAlpha = Math.max(0.02, Math.min(0.6, this.getParam<number>('pbZoneAlpha', 0.14)));
 
+        const showActiveTrades = this.getParam<boolean>('showActiveTrades', true);
+        const showHistoryTrades = this.getParam<boolean>('showHistoryTrades', true);
         const showPhlZones = this.getParam<boolean>('showPhlZones', true);
         const showDtfxZones = this.getParam<boolean>('showDtfxZones', true);
         const showPullbackZones = this.getParam<boolean>('showPullbackZones', true);
@@ -1316,17 +1518,218 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             }
         }
 
-        // Latest Risk SL / TP guide lines on the rightmost visible edge
-        if (this.latestRisk) {
-            const xStart = Math.max(0, r.getCandleCenterX(Math.max(0, r.dataStore.length - 12)));
-            const xEnd = Math.min(layout.chartWidth, r.getCandleCenterX(r.dataStore.length - 1) + sp * 4);
-            const ySl = r.priceToY(this.latestRisk.slPrice);
-            const yTp = r.priceToY(this.latestRisk.tpPrice);
-            if (ySl >= 0 && ySl <= layout.mainChartHeight) {
-                StrokeEngine.drawLine(g, xStart, ySl, xEnd, ySl, { color: bearClr.color, width: 1, alpha: 0.75, style: 'dashed', dashLength: 3, gapLength: 3 });
+        // 5. History Trades & Active Trades (GPU instanced box layer `${this.id}_TRADE_BOXES` + Canvas fallback)
+        const activeRightBar = r.dataStore.length - 1 + 4;
+        const histCount = showHistoryTrades ? this.historyTrades.length : 0;
+        const actCount = showActiveTrades ? this.activeTrades.length : 0;
+        const totalBoxCount = (histCount + actCount) * 2;
+
+        if (useGpu) {
+            if (totalBoxCount > 0 || this.gpuTradeCount > 0) {
+                const tradeGpuKey = `${this.lastStateHash}:${bullClr.color}:${bearClr.color}:${showHistoryTrades}:${showActiveTrades}:${histCount}:${actCount}`;
+                if (this.gpuTradeKey !== tradeGpuKey) {
+                    if (this.gpuTradeData.length < totalBoxCount * 12) {
+                        this.gpuTradeData = new Float32Array(Math.max(128, totalBoxCount * 2) * 12);
+                    }
+                    let idx = 0;
+
+                    if (showHistoryTrades) {
+                        for (const ht of this.historyTrades) {
+                            const tpAlpha = ht.status === 'TP_HIT' ? 0.14 : 0.06;
+                            const tpBorder = ht.status === 'TP_HIT' ? 0.55 : 0.25;
+                            const offTp = idx * 12;
+                            this.gpuTradeData[offTp] = ht.entryBar;
+                            this.gpuTradeData[offTp + 1] = ht.exitBarIndex;
+                            this.gpuTradeData[offTp + 2] = Math.max(ht.entryPrice, ht.tpPrice);
+                            this.gpuTradeData[offTp + 3] = Math.min(ht.entryPrice, ht.tpPrice);
+                            this.gpuTradeData[offTp + 4] = bR;
+                            this.gpuTradeData[offTp + 5] = bG;
+                            this.gpuTradeData[offTp + 6] = bB;
+                            this.gpuTradeData[offTp + 7] = tpAlpha;
+                            this.gpuTradeData[offTp + 8] = tpBorder;
+                            this.gpuTradeData[offTp + 9] = 1.0;
+                            this.gpuTradeData[offTp + 10] = 1.0;
+                            this.gpuTradeData[offTp + 11] = 0;
+                            idx++;
+
+                            const slAlpha = ht.status === 'SL_HIT' ? 0.14 : 0.06;
+                            const slBorder = ht.status === 'SL_HIT' ? 0.55 : 0.25;
+                            const offSl = idx * 12;
+                            this.gpuTradeData[offSl] = ht.entryBar;
+                            this.gpuTradeData[offSl + 1] = ht.exitBarIndex;
+                            this.gpuTradeData[offSl + 2] = Math.max(ht.entryPrice, ht.slPrice);
+                            this.gpuTradeData[offSl + 3] = Math.min(ht.entryPrice, ht.slPrice);
+                            this.gpuTradeData[offSl + 4] = rR;
+                            this.gpuTradeData[offSl + 5] = rG;
+                            this.gpuTradeData[offSl + 6] = rB;
+                            this.gpuTradeData[offSl + 7] = slAlpha;
+                            this.gpuTradeData[offSl + 8] = slBorder;
+                            this.gpuTradeData[offSl + 9] = 1.0;
+                            this.gpuTradeData[offSl + 10] = 1.0;
+                            this.gpuTradeData[offSl + 11] = 0;
+                            idx++;
+                        }
+                    }
+
+                    if (showActiveTrades) {
+                        for (const at of this.activeTrades) {
+                            const fillA = at.isPendingEntry ? 0.12 : 0.18;
+                            const dashed = at.isPendingEntry ? 1.0 : 0.0;
+                            const offTp = idx * 12;
+                            this.gpuTradeData[offTp] = at.entryBar;
+                            this.gpuTradeData[offTp + 1] = activeRightBar;
+                            this.gpuTradeData[offTp + 2] = Math.max(at.entryPrice, at.tpPrice);
+                            this.gpuTradeData[offTp + 3] = Math.min(at.entryPrice, at.tpPrice);
+                            this.gpuTradeData[offTp + 4] = bR;
+                            this.gpuTradeData[offTp + 5] = bG;
+                            this.gpuTradeData[offTp + 6] = bB;
+                            this.gpuTradeData[offTp + 7] = fillA;
+                            this.gpuTradeData[offTp + 8] = 0.85;
+                            this.gpuTradeData[offTp + 9] = 1.2;
+                            this.gpuTradeData[offTp + 10] = dashed;
+                            this.gpuTradeData[offTp + 11] = 0;
+                            idx++;
+
+                            const offSl = idx * 12;
+                            this.gpuTradeData[offSl] = at.entryBar;
+                            this.gpuTradeData[offSl + 1] = activeRightBar;
+                            this.gpuTradeData[offSl + 2] = Math.max(at.entryPrice, at.slPrice);
+                            this.gpuTradeData[offSl + 3] = Math.min(at.entryPrice, at.slPrice);
+                            this.gpuTradeData[offSl + 4] = rR;
+                            this.gpuTradeData[offSl + 5] = rG;
+                            this.gpuTradeData[offSl + 6] = rB;
+                            this.gpuTradeData[offSl + 7] = fillA;
+                            this.gpuTradeData[offSl + 8] = 0.85;
+                            this.gpuTradeData[offSl + 9] = 1.2;
+                            this.gpuTradeData[offSl + 10] = dashed;
+                            this.gpuTradeData[offSl + 11] = 0;
+                            idx++;
+                        }
+                    }
+
+                    this.gpuTradeCount = idx;
+                    this.gpuTradeKey = tradeGpuKey;
+                }
+                (r as any).drawGPUZoneBoxes(`${this.id}_TRADE_BOXES`, this.gpuTradeData, this.gpuTradeCount, this.gpuTradeKey, layout);
             }
-            if (yTp >= 0 && yTp <= layout.mainChartHeight) {
-                StrokeEngine.drawLine(g, xStart, yTp, xEnd, yTp, { color: bullClr.color, width: 1, alpha: 0.75, style: 'dashed', dashLength: 3, gapLength: 3 });
+        }
+
+        // History Trades overlays (Canvas box fallback + diagonal connector + pooled outcome tag)
+        if (showHistoryTrades && this.historyTrades.length > 0) {
+            for (const ht of this.historyTrades) {
+                if (ht.exitBarIndex < visStart || ht.entryBar > visEnd) continue;
+                const xEntry = r.getCandleCenterX(ht.entryBar);
+                const xExit = r.getCandleCenterX(ht.exitBarIndex);
+                if (Math.max(xEntry, xExit) < -20 || Math.min(xEntry, xExit) > layout.chartWidth + 20) continue;
+
+                const yEntry = r.priceToY(ht.entryPrice);
+                const yTp = r.priceToY(ht.tpPrice);
+                const ySl = r.priceToY(ht.slPrice);
+                const yExit = r.priceToY(ht.exitPrice);
+
+                if (!useGpu) {
+                    const boxX = Math.min(xEntry, xExit);
+                    const boxW = Math.max(2, Math.abs(xExit - xEntry));
+
+                    g.beginPath();
+                    g.rect(boxX, Math.min(yEntry, yTp), boxW, Math.max(1, Math.abs(yTp - yEntry)));
+                    g.fill({ color: bullClr.color, alpha: ht.status === 'TP_HIT' ? 0.14 : 0.06 });
+                    StrokeEngine.drawLine(g, xEntry, yTp, xExit, yTp, { color: bullClr.color, width: 1, alpha: ht.status === 'TP_HIT' ? 0.6 : 0.28, style: 'dashed', dashLength: 3, gapLength: 3 });
+
+                    g.beginPath();
+                    g.rect(boxX, Math.min(yEntry, ySl), boxW, Math.max(1, Math.abs(ySl - yEntry)));
+                    g.fill({ color: bearClr.color, alpha: ht.status === 'SL_HIT' ? 0.14 : 0.06 });
+                    StrokeEngine.drawLine(g, xEntry, ySl, xExit, ySl, { color: bearClr.color, width: 1, alpha: ht.status === 'SL_HIT' ? 0.6 : 0.28, style: 'dashed', dashLength: 3, gapLength: 3 });
+                }
+
+                const connClr = ht.status === 'TP_HIT'
+                    ? bullClr.color
+                    : ht.status === 'SL_HIT'
+                        ? bearClr.color
+                        : 0x9E9E9E;
+                StrokeEngine.drawLine(g, xEntry, yEntry, xExit, yExit, {
+                    color: connClr,
+                    width: 1.2,
+                    alpha: 0.85,
+                    style: 'dashed',
+                    dashLength: 3,
+                    gapLength: 3
+                });
+
+                if (canDrawLabels && this.labelContainer) {
+                    const sign = ht.realizedR >= 0 ? '+' : '';
+                    const outcomeText = ht.status === 'TP_HIT'
+                        ? `✓ TP ${sign}${ht.realizedR.toFixed(1)}R`
+                        : ht.status === 'SL_HIT'
+                            ? `✕ SL ${sign}${ht.realizedR.toFixed(1)}R`
+                            : `GAP ${sign}${ht.realizedR.toFixed(1)}R`;
+                    const lbl = this.allocLabel(this.labelPool, this.labelContainer, mainLblIdx, 0.5, ht.realizedR >= 0 ? 1 : 0);
+                    lbl.text = outcomeText;
+                    lbl.tint = connClr;
+                    lbl.alpha = 0.95;
+                    lbl.x = Math.max(20, Math.min(layout.chartWidth - 20, xExit));
+                    lbl.y = ht.realizedR >= 0
+                        ? Math.max(12, yExit - 4)
+                        : Math.min(layout.mainChartHeight - 12, yExit + 4);
+                    lbl.visible = true;
+                    mainLblIdx++;
+                }
+            }
+        }
+
+        // Active Trades overlays (Canvas box fallback + entry line + pooled LIVE/PENDING label)
+        if (showActiveTrades && this.activeTrades.length > 0) {
+            for (const at of this.activeTrades) {
+                if (activeRightBar < visStart || at.entryBar > visEnd) continue;
+                const xEntry = r.getCandleCenterX(at.entryBar);
+                const xEnd = r.getCandleCenterX(activeRightBar);
+                if (xEnd < -20 || xEntry > layout.chartWidth + 20) continue;
+
+                const yEntry = r.priceToY(at.entryPrice);
+                const yTp = r.priceToY(at.tpPrice);
+                const ySl = r.priceToY(at.slPrice);
+
+                if (!useGpu) {
+                    const boxX = Math.min(xEntry, xEnd);
+                    const boxW = Math.max(4, Math.abs(xEnd - xEntry));
+                    const fillA = at.isPendingEntry ? 0.12 : 0.18;
+                    const borderStyle = at.isPendingEntry ? 'dashed' : 'solid';
+
+                    g.beginPath();
+                    g.rect(boxX, Math.min(yEntry, yTp), boxW, Math.max(1, Math.abs(yTp - yEntry)));
+                    g.fill({ color: bullClr.color, alpha: fillA });
+                    StrokeEngine.drawLine(g, xEntry, yTp, xEnd, yTp, { color: bullClr.color, width: 1.2, alpha: 0.85, style: borderStyle, dashLength: 3, gapLength: 3 });
+
+                    g.beginPath();
+                    g.rect(boxX, Math.min(yEntry, ySl), boxW, Math.max(1, Math.abs(ySl - yEntry)));
+                    g.fill({ color: bearClr.color, alpha: fillA });
+                    StrokeEngine.drawLine(g, xEntry, ySl, xEnd, ySl, { color: bearClr.color, width: 1.2, alpha: 0.85, style: borderStyle, dashLength: 3, gapLength: 3 });
+                }
+
+                if (yEntry >= 0 && yEntry <= layout.mainChartHeight) {
+                    StrokeEngine.drawLine(g, xEntry, yEntry, xEnd, yEntry, {
+                        color: 0xE0E0E0,
+                        width: 1.2,
+                        alpha: 0.9,
+                        style: at.isPendingEntry ? 'dashed' : 'solid',
+                        dashLength: 3,
+                        gapLength: 3
+                    });
+                }
+
+                if (canDrawLabels && this.labelContainer) {
+                    const sideTxt = at.dir === 1 ? 'LONG' : 'SHORT';
+                    const prefix = at.isPendingEntry ? 'PENDING' : 'ACTIVE';
+                    const rSign = at.liveR >= 0 ? '+' : '';
+                    const lbl = this.allocLabel(this.labelPool, this.labelContainer, mainLblIdx, 1, 1);
+                    lbl.text = `${prefix} ${sideTxt} | Qty:${at.risk.positionSize.toFixed(2)} | ${rSign}${at.liveR.toFixed(2)}R`;
+                    lbl.tint = at.liveR >= 0 ? bullClr.color : bearClr.color;
+                    lbl.alpha = 1.0;
+                    lbl.x = Math.min(layout.chartWidth - 6, xEnd);
+                    lbl.y = Math.max(12, Math.min(layout.mainChartHeight - 12, yEntry - 4));
+                    lbl.visible = true;
+                    mainLblIdx++;
+                }
             }
         }
 
@@ -1350,13 +1753,31 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         const swTag = sw > 0 ? ` ${formatSwingTag(sw)}` : '';
         const flipAtBar = this.flips.find(f => f.barIndex === idx);
 
+        const { wins, losses, totalNetR, totalTrades } = this.tradeSummary;
+        const netSign = totalNetR >= 0 ? '+' : '';
+        const summaryStr = (totalTrades > 0 || this.activeTrades.length > 0)
+            ? ` | ${wins}W/${losses}L | ${netSign}${totalNetR.toFixed(1)}R`
+            : '';
+
         if (flipAtBar) {
             const tag = flipAtBar.isFirstFlipForZone ? 'A+ 1st Flip' : `Repeat Flip #${flipAtBar.flipIndexInZone}`;
             const sizeStr = `Qty:${flipAtBar.risk.positionSize.toFixed(2)}${flipAtBar.risk.sizeDown50Pct ? ' (50%)' : ''}`;
             return {
                 label: this.name,
-                valueStr: `${tag}${swTag} ${flipAtBar.sessionTag} ${sizeStr}`,
+                valueStr: `${tag}${swTag} ${flipAtBar.sessionTag} ${sizeStr}${summaryStr}`,
                 valueColor: flipAtBar.dir === 1 ? bullClr : bearClr
+            };
+        }
+
+        const activeTrade = this.activeTrades.find(t => idx >= t.entryBar);
+        if (activeTrade) {
+            const sideTxt = activeTrade.dir === 1 ? 'LONG' : 'SHORT';
+            const prefix = activeTrade.isPendingEntry ? 'PENDING' : 'ACTIVE';
+            const rSign = activeTrade.liveR >= 0 ? '+' : '';
+            return {
+                label: this.name,
+                valueStr: `${prefix} ${sideTxt} ${rSign}${activeTrade.liveR.toFixed(2)}R | Qty:${activeTrade.risk.positionSize.toFixed(2)}${summaryStr}`,
+                valueColor: activeTrade.liveR >= 0 ? bullClr : bearClr
             };
         }
 
@@ -1371,7 +1792,7 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         const dirLabel = dir === 1 ? 'Bull 5m' : dir === -1 ? 'Bear 5m' : 'Neutral';
         return {
             label: this.name,
-            valueStr: `${dirLabel}${swTag}${pbStr} ${this.latestSessionTag}${warnStr}${riskStr}`,
+            valueStr: `${dirLabel}${swTag}${pbStr} ${this.latestSessionTag}${warnStr}${riskStr}${summaryStr}`,
             valueColor: dir === 1 ? bullClr : dir === -1 ? bearClr : defaultTextClr
         };
     }
@@ -1395,5 +1816,6 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         this.gpuPhlData = new Float32Array(0);
         this.gpuDtfxData = new Float32Array(0);
         this.gpuPbData = new Float32Array(0);
+        this.gpuTradeData = new Float32Array(0);
     }
 }

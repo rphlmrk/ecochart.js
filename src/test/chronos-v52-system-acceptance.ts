@@ -5,14 +5,19 @@ import { ProtectedHighsLowsIndicator } from '../indicators/plugins/ProtectedHigh
 import { DTFXStrictCBCIndicator } from '../indicators/plugins/DTFXStrictCBCIndicator';
 import { ChronosV52SystemIndicator } from '../indicators/plugins/ChronosV52SystemIndicator';
 import {
+    closeActiveTradesAsGapReset,
     computeChronosRiskSizing,
+    computeChronosTradeSummary,
     createInitialPbTracker,
     createInitialSwingState,
     evaluateCausalAntiPatterns,
     finalizeActivePbZone,
     getUtcSessionTag,
+    openTradeFromPendingSignal,
+    stepActiveTradesBar,
     stepPullbackBar,
     stepSwingState,
+    type ChronosPendingTradeSignal,
     type ChronosPullbackZone
 } from '../indicators/plugins/chronosV52Helpers';
 import type { ATRPeriodState, ML1Candle } from '../indicators/mlr1/ML1FeatureTypes';
@@ -574,9 +579,221 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         // reset() and destroy() cleanup
         ind.visible = true;
         ind.reset();
-        assert(ind.phlZones.length === 0 && ind.dtfxZones.length === 0 && ind.pullbackZones.length === 0 && ind.flips.length === 0, 'reset() must clear outputs');
+        assert(
+            ind.phlZones.length === 0 &&
+            ind.dtfxZones.length === 0 &&
+            ind.pullbackZones.length === 0 &&
+            ind.flips.length === 0 &&
+            ind.activeTrades.length === 0 &&
+            ind.historyTrades.length === 0 &&
+            ind.tradeSummary.totalTrades === 0,
+            'reset() must clear outputs and trades'
+        );
         ind.destroy();
         assert(ind.barDirections.length === 0 && ind.barSwingCounts.length === 0, 'destroy() must release typed arrays');
+    });
+
+    runTest('8. Active & History Trade lifecycle: TP/SL, SL-before-TP, open-gap, overlap, censor, live preview, GPU layer & cleanup', () => {
+        const makeSig = (dir: 1 | -1, signalBarIndex: number, atrAtSignal = 2.0): ChronosPendingTradeSignal => ({
+            flipId: `FLIP_${signalBarIndex}`,
+            phlZoneId: `PHL_${signalBarIndex}`,
+            dir,
+            signalBarIndex,
+            signalTimestamp: t0 + signalBarIndex * 60_000,
+            signalPrice: 100,
+            isFirstFlipForZone: true,
+            swingCount: 1,
+            isExhaustion: false,
+            sessionTag: 'ASIA',
+            antiPatternFlags: [],
+            atrAtSignal,
+            slAtrMult: 1.5, // stopDist = 3.0
+            tpRMult: 2.0,   // tpDist = 6.0
+            accountBalance: 10000,
+            riskPct: 1.0
+        });
+
+        // A. Exact Bull TP_HIT + MFE/MAE/durationBars
+        const bullTp = openTradeFromPendingSignal({
+            signal: makeSig(1, 9),
+            tradeSeq: 1,
+            entryBar: 10,
+            entryTimestamp: t0 + 10 * 60_000,
+            entryPrice: 100,
+            high: 101,
+            low: 99
+        });
+        assert(approxEq(bullTp.slPrice, 97.0) && approxEq(bullTp.tpPrice, 106.0), 'Bull SL/TP levels mismatch');
+        let step1 = stepActiveTradesBar({ activeTrades: [bullTp], barIndex: 10, timestamp: t0 + 10 * 60_000, open: 100, high: 103.0, low: 98.5, close: 102.0 });
+        assert(step1.remainingActive.length === 1 && step1.resolvedTrades.length === 0, 'Trade should stay active on bar 10');
+        assert(approxEq(step1.remainingActive[0].mfeR, 1.0), `Expected mfeR=1.0, got ${step1.remainingActive[0].mfeR}`);
+        assert(approxEq(step1.remainingActive[0].maeR, 0.5), `Expected maeR=0.5, got ${step1.remainingActive[0].maeR}`);
+        step1 = stepActiveTradesBar({ activeTrades: step1.remainingActive, barIndex: 11, timestamp: t0 + 11 * 60_000, open: 102, high: 107.0, low: 101.0, close: 106.5 });
+        assert(step1.remainingActive.length === 0 && step1.resolvedTrades.length === 1, 'Bull trade must resolve TP_HIT on bar 11');
+        const hBullTp = step1.resolvedTrades[0];
+        assert(hBullTp.status === 'TP_HIT' && approxEq(hBullTp.exitPrice, 106.0) && approxEq(hBullTp.realizedR, 2.0), 'Bull TP_HIT values mismatch');
+        assert(approxEq(hBullTp.mfeR, 2.0) && approxEq(hBullTp.maeR, 0.5) && hBullTp.durationBars === 2, 'Bull TP_HIT metrics mismatch');
+
+        // B. Conservative SL-before-TP precedence when single candle spans both SL and TP (Bull & Bear)
+        const bullBoth = openTradeFromPendingSignal({ signal: makeSig(1, 19), tradeSeq: 2, entryBar: 20, entryTimestamp: t0 + 20 * 60_000, entryPrice: 100, high: 100.5, low: 99.5 });
+        const stepBothBull = stepActiveTradesBar({ activeTrades: [bullBoth], barIndex: 20, timestamp: t0 + 20 * 60_000, open: 100, high: 108.0, low: 96.0, close: 107.0 });
+        assert(stepBothBull.resolvedTrades.length === 1 && stepBothBull.resolvedTrades[0].status === 'SL_HIT', 'Bull dual-touch bar must resolve conservatively as SL_HIT');
+        assert(approxEq(stepBothBull.resolvedTrades[0].realizedR, -1.0) && approxEq(stepBothBull.resolvedTrades[0].exitPrice, 97.0), 'Bull conservative SL price/R mismatch');
+
+        const bearBoth = openTradeFromPendingSignal({ signal: makeSig(-1, 29), tradeSeq: 3, entryBar: 30, entryTimestamp: t0 + 30 * 60_000, entryPrice: 100, high: 100.5, low: 99.5 });
+        const stepBothBear = stepActiveTradesBar({ activeTrades: [bearBoth], barIndex: 30, timestamp: t0 + 30 * 60_000, open: 100, high: 104.0, low: 92.0, close: 93.0 });
+        assert(stepBothBear.resolvedTrades.length === 1 && stepBothBear.resolvedTrades[0].status === 'SL_HIT', 'Bear dual-touch bar must resolve conservatively as SL_HIT');
+        assert(approxEq(stepBothBear.resolvedTrades[0].realizedR, -1.0) && approxEq(stepBothBear.resolvedTrades[0].exitPrice, 103.0), 'Bear conservative SL price/R mismatch');
+
+        // C. Open-gap exit (open[i] beyond SL and open[i] beyond TP) + summary drawdown check
+        const bullGapSl = openTradeFromPendingSignal({ signal: makeSig(1, 39), tradeSeq: 4, entryBar: 40, entryTimestamp: t0 + 40 * 60_000, entryPrice: 100, high: 101, low: 99 });
+        const gapSlStep = stepActiveTradesBar({ activeTrades: [bullGapSl], barIndex: 41, timestamp: t0 + 41 * 60_000, open: 94.0, high: 108.0, low: 93.5, close: 107.0 });
+        assert(gapSlStep.resolvedTrades[0].status === 'SL_HIT' && approxEq(gapSlStep.resolvedTrades[0].exitPrice, 94.0), 'Open gap below SL must exit at open[i]');
+        assert(approxEq(gapSlStep.resolvedTrades[0].realizedR, -2.0), `Expected gap SL realizedR=-2.0, got ${gapSlStep.resolvedTrades[0].realizedR}`);
+
+        const bearGapTp = openTradeFromPendingSignal({ signal: makeSig(-1, 49), tradeSeq: 5, entryBar: 50, entryTimestamp: t0 + 50 * 60_000, entryPrice: 100, high: 101, low: 99 });
+        const gapTpStep = stepActiveTradesBar({ activeTrades: [bearGapTp], barIndex: 51, timestamp: t0 + 51 * 60_000, open: 91.0, high: 104.0, low: 90.0, close: 103.5 });
+        assert(gapTpStep.resolvedTrades[0].status === 'TP_HIT' && approxEq(gapTpStep.resolvedTrades[0].exitPrice, 91.0), 'Open gap past TP must exit at open[i] before high hits SL');
+        assert(approxEq(gapTpStep.resolvedTrades[0].realizedR, 3.0), `Expected gap TP realizedR=3.0, got ${gapTpStep.resolvedTrades[0].realizedR}`);
+
+        const gapClosed = closeActiveTradesAsGapReset({ activeTrades: [bullTp], exitBarIndex: 12, exitTimestamp: t0 + 12 * 60_000, exitPrice: 101.5 });
+        assert(gapClosed[0].status === 'GAP_RESET' && approxEq(gapClosed[0].realizedR, 0.5), 'GAP_RESET helper mismatch');
+
+        const summary = computeChronosTradeSummary([], [hBullTp, stepBothBull.resolvedTrades[0], gapSlStep.resolvedTrades[0], gapTpStep.resolvedTrades[0]]);
+        assert(summary.totalTrades === 4 && summary.wins === 2 && summary.losses === 2, 'Summary win/loss count mismatch');
+        assert(approxEq(summary.winRate, 0.5) && approxEq(summary.totalNetR, 2.0), 'Summary winRate/netR mismatch');
+        assert(approxEq(summary.maxDrawdownR, 3.0), `Expected maxDrawdownR=3.0 (from +2.0 down to -1.0), got ${summary.maxDrawdownR}`);
+
+        // D. Full-indicator multi-wave trades: zero-lookahead entry, allowOverlappingTrades, onlyFirstFlipPerZone, censorOnPhlLegEnd, GPU layer, reset/destroy
+        const wave = makeWaveCandles(1600, t0, 60_000);
+        const dsWave = new DataStore(wave.length);
+        dsWave.setAll(wave.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+
+        const seqInd = new ChronosV52SystemIndicator();
+        seqInd.calculate(dsWave);
+        assert(seqInd.allFlips.length > 0, 'Expected flips on 1600-bar wave for trade test');
+        assert(seqInd.historyTrades.length + seqInd.activeTrades.length > 0, 'Expected at least 1 trade opened on 1600-bar wave');
+
+        // Zero lookahead + non-overlapping invariant when allowOverlappingTrades=false
+        const allSeqTrades = [...seqInd.historyTrades, ...seqInd.activeTrades].sort((a, b) => a.entryBar - b.entryBar);
+        for (const tr of allSeqTrades) {
+            if (!tr.isPendingEntry) {
+                assert(tr.entryBar === tr.signalBarIndex + 1, `Zero-lookahead violation: entryBar=${tr.entryBar}, signalBar=${tr.signalBarIndex}`);
+                assert(approxEq(tr.entryPrice, wave[tr.entryBar].open, 1e-8), 'Entry price must equal open[signalBar + 1]');
+            }
+        }
+        for (let k = 1; k < seqInd.historyTrades.length; k++) {
+            const prev = seqInd.historyTrades[k - 1];
+            const cur = seqInd.historyTrades[k];
+            assert(cur.entryBar >= prev.exitBarIndex, `Sequential mode must not overlap trades (${prev.exitBarIndex} -> ${cur.entryBar})`);
+        }
+        if (seqInd.activeTrades.length > 0) {
+            assert(seqInd.activeTrades.length === 1, 'Sequential mode must have at most 1 active trade');
+        }
+
+        // allowOverlappingTrades = true & onlyFirstFlipPerZone = true checks
+        const overlapInd = new ChronosV52SystemIndicator();
+        overlapInd.updateParams({ allowOverlappingTrades: true });
+        overlapInd.calculate(dsWave);
+        assert(
+            overlapInd.historyTrades.length + overlapInd.activeTrades.length >= seqInd.historyTrades.length + seqInd.activeTrades.length,
+            'Overlapping mode must open at least as many trades as sequential mode'
+        );
+
+        const firstOnlyInd = new ChronosV52SystemIndicator();
+        firstOnlyInd.updateParams({ onlyFirstFlipPerZone: true, allowOverlappingTrades: true });
+        firstOnlyInd.calculate(dsWave);
+        const combinedFirst = [...firstOnlyInd.historyTrades, ...firstOnlyInd.activeTrades];
+        assert(combinedFirst.every(t => t.isFirstFlipForZone), 'onlyFirstFlipPerZone=true must only open first-flip trades');
+
+        // censorOnPhlLegEnd = true closes trades early vs false
+        const censorInd = new ChronosV52SystemIndicator();
+        censorInd.updateParams({ censorOnPhlLegEnd: true, allowOverlappingTrades: true });
+        censorInd.calculate(dsWave);
+        if (overlapInd.historyTrades.length > 0) {
+            const uncensoredGap = overlapInd.historyTrades.filter(t => t.status === 'GAP_RESET').length;
+            const censoredGap = censorInd.historyTrades.filter(t => t.status === 'GAP_RESET').length;
+            assert(censoredGap >= uncensoredGap, 'censorOnPhlLegEnd=true should censor at least as many trades on leg end');
+        }
+
+        // E. Live-forming PENDING_ENTRY preview on bar len - 1 + isClosedTick=false -> true parity
+        const firstFlipBar = seqInd.allFlips[0]?.barIndex ?? -1;
+        if (firstFlipBar >= 20) {
+            const prefix = wave.slice(0, firstFlipBar + 1);
+            const dsPrev = new DataStore(prefix.length + 5);
+            dsPrev.setAll(prefix.slice(0, prefix.length - 1).map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+            const livePreviewInd = new ChronosV52SystemIndicator();
+            livePreviewInd.update(dsPrev, true);
+
+            const sigCandle = prefix[prefix.length - 1];
+            const closedSlice = prefix.slice(0, prefix.length - 1).map((c): [number, number, number, number, number, number] => [c.time, c.open, c.high, c.low, c.close, c.volume]);
+            dsPrev.setAll([...closedSlice, [sigCandle.time, sigCandle.open, sigCandle.high, sigCandle.low, sigCandle.close, sigCandle.volume]]);
+            (dsPrev as any).revision = 1;
+            livePreviewInd.update(dsPrev, false);
+
+            const pendingPreview = livePreviewInd.activeTrades.find(t => t.isPendingEntry);
+            if (livePreviewInd.activeTrades.length === 1 && pendingPreview) {
+                assert(pendingPreview.entryBar === prefix.length - 1 && approxEq(pendingPreview.entryPrice, sigCandle.close), 'Live preview must anchor at close[len - 1]');
+            }
+
+            // Advance to next bar (firstFlipBar + 1) and ensure closedSnap was not polluted by preview
+            const nextCandle = wave[firstFlipBar + 1];
+            dsPrev.setAll([
+                ...closedSlice,
+                [sigCandle.time, sigCandle.open, sigCandle.high, sigCandle.low, sigCandle.close, sigCandle.volume],
+                [nextCandle.time, nextCandle.open, nextCandle.high, nextCandle.low, nextCandle.close, nextCandle.volume]
+            ]);
+            (dsPrev as any).revision = 2;
+            livePreviewInd.update(dsPrev, true);
+
+            const freshNextInd = new ChronosV52SystemIndicator();
+            freshNextInd.calculate(dsPrev);
+            assert(
+                livePreviewInd.activeTrades.length === freshNextInd.activeTrades.length &&
+                livePreviewInd.historyTrades.length === freshNextInd.historyTrades.length,
+                'ClosedSnap must not be corrupted by forming PENDING_ENTRY preview'
+            );
+            if (livePreviewInd.activeTrades.length > 0 && freshNextInd.activeTrades.length > 0) {
+                assert(livePreviewInd.activeTrades[0].isPendingEntry === false, 'Next bar trade must transition from preview to real open[b+1] trade');
+                assert(approxEq(livePreviewInd.activeTrades[0].entryPrice, freshNextInd.activeTrades[0].entryPrice), 'Next bar trade entry price parity mismatch');
+            }
+        }
+
+        // F. GAP_RESET for active trades across timestamp discontinuity
+        const gapPre = wave.slice(0, firstFlipBar > 50 ? firstFlipBar + 10 : 500);
+        const gapTs = gapPre[gapPre.length - 1].time + 600_000;
+        const gapCombined = [...gapPre, ...makeWaveCandles(120, gapTs, 60_000)];
+        const dsGap = new DataStore(gapCombined.length);
+        dsGap.setAll(gapCombined.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        const gapTradeInd = new ChronosV52SystemIndicator();
+        gapTradeInd.updateParams({ allowOverlappingTrades: true });
+        gapTradeInd.calculate(dsGap);
+        for (const gt of gapTradeInd.historyTrades.filter(t => t.status === 'GAP_RESET')) {
+            assert(gt.exitBarIndex < gapPre.length, `GAP_RESET trade exitBarIndex (${gt.exitBarIndex}) must precede gap bar (${gapPre.length})`);
+        }
+
+        // G. GPU layer `CHRONOS_V52_SYSTEM_TRADE_BOXES`, Canvas fallback, getValueAt(), and reset/destroy
+        const gpuCalls: Array<{ id: string; count: number }> = [];
+        const layout = { mainChartHeight: 600, oscY: 0, oscHeight: 0, chartWidth: 16000 };
+        seqInd.render(makeMockRenderer(dsWave, gpuCalls), layout, new GraphicsSpy() as any);
+        assert(
+            gpuCalls.some(c => c.id === 'CHRONOS_V52_SYSTEM_TRADE_BOXES' && c.count > 0),
+            'Expected CHRONOS_V52_SYSTEM_TRADE_BOXES GPU layer call with non-zero trade boxes'
+        );
+        for (const c of gpuCalls) {
+            assert(c.id.startsWith(`${seqInd.id}_`), `All GPU layers must use ${seqInd.id}_ prefix`);
+        }
+
+        const canvasSpy = new GraphicsSpy();
+        seqInd.render(makeMockRenderer(dsWave), layout, canvasSpy as any);
+        assert(canvasSpy.rects.length > 0 && canvasSpy.segments.length > 0, 'Canvas fallback must draw trade boxes and lines');
+
+        const val = seqInd.getValueAt(dsWave.length - 1, dsWave, true, 0xffffff);
+        assert(val.valueStr.includes('W/') || val.valueStr.includes('ACTIVE') || val.valueStr.includes('PENDING'), `getValueAt should surface trade stats/status, got: ${val.valueStr}`);
+
+        seqInd.reset();
+        assert(seqInd.activeTrades.length === 0 && seqInd.historyTrades.length === 0 && seqInd.tradeSummary.totalTrades === 0, 'reset() must clear trade state');
+        seqInd.destroy();
     });
 
     console.log(`\nChronos V5.2 System Suite Results: ${passed} passed, ${failed} failed\n`);
