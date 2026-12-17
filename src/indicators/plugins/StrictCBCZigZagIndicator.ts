@@ -3,6 +3,7 @@ import type { DataStore } from '../../data/DataStore';
 import type { ChartRenderer } from '../../renderer/ChartRenderer';
 import { TimeframeResampler } from '../../data/TimeframeResampler';
 import { stepStrictCBCWithReset } from '../mlr1/teachers/StrategyEventTypes';
+import { splitLarge5mCandleInto3Synth, type ChronosLargeCandleSplitMode } from './chronosV52Helpers';
 import { Graphics } from 'pixi.js';
 
 export const STRICT_CBC_ZIGZAG_TEACHER_VERSION = 'StrictCBCZigZag_v1';
@@ -361,6 +362,7 @@ export class StrictCBCZigZagIndicator extends BaseIndicator {
                 options: ['Current', '1m', '3m', '5m', '15m', '30m', '45m', '1h', '2h', '3h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', 'Custom HTF']
             },
             { id: 'customTfMins', name: 'Custom HTF Minutes', type: 'number', value: 60, min: 1, max: 43200, step: 1 },
+            { id: 'largeCandleSplit', name: 'Large Candle Split (Synth3)', type: 'select', value: 'Off', options: ['Off', '0.40% (Synth3)', '1.00% (Synth3)'] },
 
             // ZigZag Leg Styling
             { id: 'upLegColor', name: 'Up Leg Color', type: 'color', value: '#26A69A' },
@@ -549,9 +551,11 @@ export class StrictCBCZigZagIndicator extends BaseIndicator {
         const lastC = ds.data[baseLast + 4];
         const dsRevision = (ds as any).revision ?? 0;
 
+        const largeCandleSplit = this.getParam<ChronosLargeCandleSplitMode>('largeCandleSplit', 'Off');
+
         // Complete Invalidation Signature:
-        // Captures boundary values, length, timeframe, close state, AND mid-series DataStore mutations
-        const stateHash = `${tfMs}:${isHTF}:${len}:${dsRevision}:${firstT}:${lastT}:${lastO}:${lastH}:${lastL}:${lastC}:closed=${isClosedTick ? 1 : 0}`;
+        // Captures boundary values, length, timeframe, split mode, close state, AND mid-series DataStore mutations
+        const stateHash = `${tfMs}:${isHTF}:${largeCandleSplit}:${len}:${dsRevision}:${firstT}:${lastT}:${lastO}:${lastH}:${lastL}:${lastC}:closed=${isClosedTick ? 1 : 0}`;
         if (this.lastStateHash === stateHash && this.lastCalculatedLength === len) {
             return;
         }
@@ -572,80 +576,231 @@ export class StrictCBCZigZagIndicator extends BaseIndicator {
             let prevPivot: StrictZigZagPivot | null = null;
             let prevTime = -1;
 
-            for (let i = 0; i < len; i++) {
-                const base = i * 6;
-                const candle: StrictCBCCandle = {
-                    time: data[base],
-                    open: data[base + 1],
-                    high: data[base + 2],
-                    low: data[base + 3],
-                    close: data[base + 4]
-                };
+            if (largeCandleSplit === 'Off') {
+                for (let i = 0; i < len; i++) {
+                    const base = i * 6;
+                    const candle: StrictCBCCandle = {
+                        time: data[base],
+                        open: data[base + 1],
+                        high: data[base + 2],
+                        low: data[base + 3],
+                        close: data[base + 4]
+                    };
 
-                const isDiscontinuity = prevTime !== -1 && (candle.time - prevTime) >= discThresholdMs;
-                prevTime = candle.time;
+                    const isDiscontinuity = prevTime !== -1 && (candle.time - prevTime) >= discThresholdMs;
+                    prevTime = candle.time;
 
-                const resetStep = stepStrictCBCWithReset(candle, i, state, prevPivot, isDiscontinuity);
-                const stepResult: {
-                    nextState: StrictCBCState;
-                    teacher: StrictCBCCandleTeacher;
-                    confirmedPivot: StrictZigZagPivot | null;
-                } = (i === 0 || isDiscontinuity || state === null)
-                    ? {
-                        nextState: resetStep.nextState,
-                        confirmedPivot: resetStep.confirmedPivot,
-                        teacher: {
-                            barIndex: i,
-                            timestamp: candle.time,
-                            trend: resetStep.nextState.isBullish ? 1 as const : -1 as const,
-                            anchorHigh: resetStep.nextState.anchorHigh,
-                            anchorLow: resetStep.nextState.anchorLow,
-                            candidateType: resetStep.nextState.isBullish ? 'high' as const : 'low' as const,
-                            candidatePrice: resetStep.nextState.isBullish ? resetStep.nextState.phaseHigh : resetStep.nextState.phaseLow,
-                            candidateBarIndex: resetStep.nextState.isBullish ? resetStep.nextState.phaseHighIdx : resetStep.nextState.phaseLowIdx,
-                            candidateAgeBars: 0,
-                            confirmedPivotEvent: 0 as const,
-                            confirmedPivotId: 0,
-                            confirmedPivotPrice: 0,
-                            confirmedPivotBarIndex: -1,
-                            confirmedPivotConfirmedBarIndex: -1,
-                            confirmedPivotLabel: 'NONE' as const,
-                            confirmedPivotLagBars: 0
+                    const resetStep = stepStrictCBCWithReset(candle, i, state, prevPivot, isDiscontinuity);
+                    const stepResult: {
+                        nextState: StrictCBCState;
+                        teacher: StrictCBCCandleTeacher;
+                        confirmedPivot: StrictZigZagPivot | null;
+                    } = (i === 0 || isDiscontinuity || state === null)
+                        ? {
+                            nextState: resetStep.nextState,
+                            confirmedPivot: resetStep.confirmedPivot,
+                            teacher: {
+                                barIndex: i,
+                                timestamp: candle.time,
+                                trend: resetStep.nextState.isBullish ? 1 as const : -1 as const,
+                                anchorHigh: resetStep.nextState.anchorHigh,
+                                anchorLow: resetStep.nextState.anchorLow,
+                                candidateType: resetStep.nextState.isBullish ? 'high' as const : 'low' as const,
+                                candidatePrice: resetStep.nextState.isBullish ? resetStep.nextState.phaseHigh : resetStep.nextState.phaseLow,
+                                candidateBarIndex: resetStep.nextState.isBullish ? resetStep.nextState.phaseHighIdx : resetStep.nextState.phaseLowIdx,
+                                candidateAgeBars: 0,
+                                confirmedPivotEvent: 0 as const,
+                                confirmedPivotId: 0,
+                                confirmedPivotPrice: 0,
+                                confirmedPivotBarIndex: -1,
+                                confirmedPivotConfirmedBarIndex: -1,
+                                confirmedPivotLabel: 'NONE' as const,
+                                confirmedPivotLagBars: 0
+                            }
+                        }
+                        : stepStrictCBC(candle, i, state);
+                    state = stepResult.nextState;
+                    if (stepResult.confirmedPivot) prevPivot = stepResult.confirmedPivot;
+                    else if (isDiscontinuity) prevPivot = null;
+
+                    const teacher = stepResult.teacher;
+                    const confirmedPivot = stepResult.confirmedPivot;
+
+                    // Sync Class Telemetry Arrays
+                    this.trends[i] = teacher.trend;
+                    this.anchorHighs[i] = teacher.anchorHigh;
+                    this.anchorLows[i] = teacher.anchorLow;
+                    this.candidateTypes[i] = teacher.candidateType === 'high' ? 1 : -1;
+                    this.candidatePrices[i] = teacher.candidatePrice;
+                    this.candidateBarIndices[i] = teacher.candidateBarIndex;
+                    this.candidateAges[i] = teacher.candidateAgeBars;
+                    this.confirmedEvents[i] = teacher.confirmedPivotEvent;
+                    this.confirmedPrices[i] = teacher.confirmedPivotPrice;
+                    this.confirmedLags[i] = teacher.confirmedPivotLagBars;
+
+                    if (confirmedPivot) {
+                        pivots.push(confirmedPivot);
+                        this.pivotTypes[confirmedPivot.barIndex] = confirmedPivot.type === 'high' ? 1 : -1;
+                        this.pivotPrices[confirmedPivot.barIndex] = confirmedPivot.price;
+
+                        // Issue 1 Fix: Fire event on latest bar only if officially confirmed closed
+                        if (i >= len - 2) {
+                            this.emitMLR1Event(confirmedPivot, isClosedTick, candle.time);
                         }
                     }
-                    : stepStrictCBC(candle, i, state);
-                state = stepResult.nextState;
-                if (stepResult.confirmedPivot) prevPivot = stepResult.confirmedPivot;
-                else if (isDiscontinuity) prevPivot = null;
+                }
 
-                const teacher = stepResult.teacher;
-                const confirmedPivot = stepResult.confirmedPivot;
+                // Assemble confirmed legs
+                const legs: StrictZigZagLeg[] = [];
+                for (let k = 1; k < pivots.length; k++) {
+                    const prev = pivots[k - 1];
+                    const curr = pivots[k];
+                    legs.push({
+                        from: prev,
+                        to: curr,
+                        direction: curr.price >= prev.price ? 'up' : 'down'
+                    });
+                }
 
-                // Sync Class Telemetry Arrays
-                this.trends[i] = teacher.trend;
-                this.anchorHighs[i] = teacher.anchorHigh;
-                this.anchorLows[i] = teacher.anchorLow;
-                this.candidateTypes[i] = teacher.candidateType === 'high' ? 1 : -1;
-                this.candidatePrices[i] = teacher.candidatePrice;
-                this.candidateBarIndices[i] = teacher.candidateBarIndex;
-                this.candidateAges[i] = teacher.candidateAgeBars;
-                this.confirmedEvents[i] = teacher.confirmedPivotEvent;
-                this.confirmedPrices[i] = teacher.confirmedPivotPrice;
-                this.confirmedLags[i] = teacher.confirmedPivotLagBars;
+                this.cachedPivots = pivots;
+                this.cachedLegs = legs;
+                this.activePivot = state
+                    ? (state.isBullish
+                        ? { barIndex: state.phaseHighIdx, price: state.phaseHigh, type: 'high' }
+                        : { barIndex: state.phaseLowIdx, price: state.phaseLow, type: 'low' })
+                    : null;
 
-                if (confirmedPivot) {
-                    pivots.push(confirmedPivot);
-                    this.pivotTypes[confirmedPivot.barIndex] = confirmedPivot.type === 'high' ? 1 : -1;
-                    this.pivotPrices[confirmedPivot.barIndex] = confirmedPivot.price;
+                this.lastCalculatedLength = len;
+                this.lastStateHash = stateHash;
+                return;
+            }
 
-                    // Issue 1 Fix: Fire event on latest bar only if officially confirmed closed
-                    if (i >= len - 2) {
-                        this.emitMLR1Event(confirmedPivot, isClosedTick, candle.time);
+            // Mode 1 with largeCandleSplit ('0.40% (Synth3)' | '1.00% (Synth3)')
+            let subIdx = 0;
+            const subToChartBar = new Map<number, number>();
+            for (let i = 0; i < len; i++) {
+                const base = i * 6;
+                const cTime = data[base];
+                const cOpen = data[base + 1];
+                const cHigh = data[base + 2];
+                const cLow = data[base + 3];
+                const cClose = data[base + 4];
+
+                const isDiscontinuity = prevTime !== -1 && (cTime - prevTime) >= discThresholdMs;
+                prevTime = cTime;
+
+                const subCandles = splitLarge5mCandleInto3Synth({
+                    time: cTime,
+                    open: cOpen,
+                    high: cHigh,
+                    low: cLow,
+                    close: cClose,
+                    peakChartBar: i,
+                    troughChartBar: i,
+                    splitMode: largeCandleSplit
+                });
+
+                let lastTeacher: StrictCBCCandleTeacher | null = null;
+                let lastConfirmedOnBar: StrictZigZagPivot | null = null;
+
+                for (let s = 0; s < subCandles.length; s++) {
+                    const sc = subCandles[s];
+                    const subCandle: StrictCBCCandle = {
+                        time: sc.time,
+                        open: sc.open,
+                        high: sc.high,
+                        low: sc.low,
+                        close: sc.close
+                    };
+                    const subDisc = isDiscontinuity && s === 0;
+                    const useReset = subIdx === 0 || subDisc || state === null;
+                    subToChartBar.set(subIdx, i);
+
+                    const stepResult: {
+                        nextState: StrictCBCState;
+                        teacher: StrictCBCCandleTeacher;
+                        confirmedPivot: StrictZigZagPivot | null;
+                    } = useReset
+                        ? (() => {
+                            const resetStep = stepStrictCBCWithReset(subCandle, subIdx, state, prevPivot, subDisc);
+                            return {
+                                nextState: resetStep.nextState,
+                                confirmedPivot: resetStep.confirmedPivot,
+                                teacher: {
+                                    barIndex: subIdx,
+                                    timestamp: subCandle.time,
+                                    trend: resetStep.nextState.isBullish ? 1 as const : -1 as const,
+                                    anchorHigh: resetStep.nextState.anchorHigh,
+                                    anchorLow: resetStep.nextState.anchorLow,
+                                    candidateType: resetStep.nextState.isBullish ? 'high' as const : 'low' as const,
+                                    candidatePrice: resetStep.nextState.isBullish ? resetStep.nextState.phaseHigh : resetStep.nextState.phaseLow,
+                                    candidateBarIndex: resetStep.nextState.isBullish ? resetStep.nextState.phaseHighIdx : resetStep.nextState.phaseLowIdx,
+                                    candidateAgeBars: 0,
+                                    confirmedPivotEvent: 0 as const,
+                                    confirmedPivotId: 0,
+                                    confirmedPivotPrice: 0,
+                                    confirmedPivotBarIndex: -1,
+                                    confirmedPivotConfirmedBarIndex: -1,
+                                    confirmedPivotLabel: 'NONE' as const,
+                                    confirmedPivotLagBars: 0
+                                }
+                            };
+                        })()
+                        : stepStrictCBC(subCandle, subIdx, state!);
+
+                    state = stepResult.nextState;
+                    lastTeacher = stepResult.teacher;
+
+                    if (stepResult.confirmedPivot) {
+                        const rawPiv = stepResult.confirmedPivot;
+                        const mappedBarIdx = subToChartBar.get(rawPiv.barIndex) ?? i;
+                        const mappedPivot: StrictZigZagPivot = {
+                            ...rawPiv,
+                            barIndex: mappedBarIdx,
+                            time: data[mappedBarIdx * 6],
+                            confirmedBarIndex: i
+                        };
+                        prevPivot = rawPiv;
+                        pivots.push(mappedPivot);
+                        this.pivotTypes[mappedPivot.barIndex] = mappedPivot.type === 'high' ? 1 : -1;
+                        this.pivotPrices[mappedPivot.barIndex] = mappedPivot.price;
+                        lastConfirmedOnBar = mappedPivot;
+
+                        if (i >= len - 2) {
+                            this.emitMLR1Event(mappedPivot, isClosedTick, cTime);
+                        }
+                    } else if (subDisc) {
+                        prevPivot = null;
+                    }
+
+                    const minKeep = Math.min(state.phaseHighIdx, state.phaseLowIdx);
+                    for (const k of subToChartBar.keys()) {
+                        if (k < minKeep) subToChartBar.delete(k);
+                    }
+                    subIdx++;
+                }
+
+                if (lastTeacher && state) {
+                    const mappedCandBar = subToChartBar.get(lastTeacher.candidateBarIndex) ?? i;
+                    this.trends[i] = lastTeacher.trend;
+                    this.anchorHighs[i] = lastTeacher.anchorHigh;
+                    this.anchorLows[i] = lastTeacher.anchorLow;
+                    this.candidateTypes[i] = lastTeacher.candidateType === 'high' ? 1 : -1;
+                    this.candidatePrices[i] = lastTeacher.candidatePrice;
+                    this.candidateBarIndices[i] = mappedCandBar;
+                    this.candidateAges[i] = Math.max(0, i - mappedCandBar);
+                    if (lastConfirmedOnBar) {
+                        this.confirmedEvents[i] = lastConfirmedOnBar.type === 'high' ? 1 : -1;
+                        this.confirmedPrices[i] = lastConfirmedOnBar.price;
+                        this.confirmedLags[i] = Math.max(0, i - lastConfirmedOnBar.barIndex);
+                    } else {
+                        this.confirmedEvents[i] = 0;
+                        this.confirmedPrices[i] = 0;
+                        this.confirmedLags[i] = 0;
                     }
                 }
             }
 
-            // Assemble confirmed legs
             const legs: StrictZigZagLeg[] = [];
             for (let k = 1; k < pivots.length; k++) {
                 const prev = pivots[k - 1];
@@ -661,8 +816,8 @@ export class StrictCBCZigZagIndicator extends BaseIndicator {
             this.cachedLegs = legs;
             this.activePivot = state
                 ? (state.isBullish
-                    ? { barIndex: state.phaseHighIdx, price: state.phaseHigh, type: 'high' }
-                    : { barIndex: state.phaseLowIdx, price: state.phaseLow, type: 'low' })
+                    ? { barIndex: subToChartBar.get(state.phaseHighIdx) ?? (len - 1), price: state.phaseHigh, type: 'high' }
+                    : { barIndex: subToChartBar.get(state.phaseLowIdx) ?? (len - 1), price: state.phaseLow, type: 'low' })
                 : null;
 
             this.lastCalculatedLength = len;
@@ -752,110 +907,212 @@ export class StrictCBCZigZagIndicator extends BaseIndicator {
             return;
         }
 
+        if (largeCandleSplit === 'Off') {
+            const pivots: StrictZigZagPivot[] = [];
+            let nextPivotId = 1;
+
+            let anchorHigh = htfBars[0].high;
+            let anchorLow = htfBars[0].low;
+            let isBullish = true;
+
+            let phaseHigh = htfBars[0].high;
+            let phaseHighChartIdx = htfBars[0].peakChartBar;
+            let phaseLow = htfBars[0].low;
+            let phaseLowChartIdx = htfBars[0].troughChartBar;
+
+            let lastHighPrice: number | null = null;
+            let lastLowPrice: number | null = null;
+
+            for (let b = 0; b < htfLen; b++) {
+                const bar = htfBars[b];
+                const o = bar.open;
+                const h = bar.high;
+                const l = bar.low;
+                const c = bar.close;
+
+                const isBuy = c > o;
+                const isSell = c < o;
+
+                const bearishFlip = isBullish && isSell && (c < anchorLow);
+                const bullishFlip = !isBullish && isBuy && (c > anchorHigh);
+
+                if (isBullish) {
+                    if (h > phaseHigh) {
+                        phaseHigh = h;
+                        phaseHighChartIdx = bar.peakChartBar;
+                    }
+                } else {
+                    if (l < phaseLow) {
+                        phaseLow = l;
+                        phaseLowChartIdx = bar.troughChartBar;
+                    }
+                }
+
+                if (bearishFlip) {
+                    isBullish = false;
+
+                    const label: 'HH' | 'LH' = (lastHighPrice === null || phaseHigh >= lastHighPrice) ? 'HH' : 'LH';
+                    lastHighPrice = phaseHigh;
+
+                    const highPivot: StrictZigZagPivot = {
+                        id: nextPivotId++,
+                        barIndex: phaseHighChartIdx,
+                        time: data[phaseHighChartIdx * 6],
+                        price: phaseHigh,
+                        type: 'high',
+                        label,
+                        confirmedBarIndex: bar.lastChartBar
+                    };
+                    pivots.push(highPivot);
+                    this.pivotTypes[phaseHighChartIdx] = 1;
+                    this.pivotPrices[phaseHighChartIdx] = phaseHigh;
+
+                    phaseLow = l;
+                    phaseLowChartIdx = bar.troughChartBar;
+
+                    if (b >= htfLen - 2) {
+                        this.emitMLR1Event(highPivot, isClosedTick, data[bar.lastChartBar * 6]);
+                    }
+                }
+
+                if (bullishFlip) {
+                    isBullish = true;
+
+                    const label: 'LL' | 'HL' = (lastLowPrice === null || phaseLow <= lastLowPrice) ? 'LL' : 'HL';
+                    lastLowPrice = phaseLow;
+
+                    const lowPivot: StrictZigZagPivot = {
+                        id: nextPivotId++,
+                        barIndex: phaseLowChartIdx,
+                        time: data[phaseLowChartIdx * 6],
+                        price: phaseLow,
+                        type: 'low',
+                        label,
+                        confirmedBarIndex: bar.lastChartBar
+                    };
+                    pivots.push(lowPivot);
+                    this.pivotTypes[phaseLowChartIdx] = -1;
+                    this.pivotPrices[phaseLowChartIdx] = phaseLow;
+
+                    phaseHigh = h;
+                    phaseHighChartIdx = bar.peakChartBar;
+
+                    if (b >= htfLen - 2) {
+                        this.emitMLR1Event(lowPivot, isClosedTick, data[bar.lastChartBar * 6]);
+                    }
+                }
+
+                const validContinuation = (isBullish && c > anchorHigh) || (!isBullish && c < anchorLow);
+                if (validContinuation || bearishFlip || bullishFlip) {
+                    anchorHigh = h;
+                    anchorLow = l;
+                }
+
+                const fBar = bar.firstChartBar;
+                const lBar = Math.min(len - 1, bar.lastChartBar);
+                for (let k = fBar; k <= lBar; k++) {
+                    this.trends[k] = isBullish ? 1 : -1;
+                }
+            }
+
+            const legs: StrictZigZagLeg[] = [];
+            for (let k = 1; k < pivots.length; k++) {
+                const prev = pivots[k - 1];
+                const curr = pivots[k];
+                legs.push({
+                    from: prev,
+                    to: curr,
+                    direction: curr.price >= prev.price ? 'up' : 'down'
+                });
+            }
+
+            this.cachedPivots = pivots;
+            this.cachedLegs = legs;
+            this.activePivot = isBullish
+                ? { barIndex: phaseHighChartIdx, price: phaseHigh, type: 'high' }
+                : { barIndex: phaseLowChartIdx, price: phaseLow, type: 'low' };
+
+            this.lastCalculatedLength = len;
+            this.lastStateHash = stateHash;
+            return;
+        }
+
+        // Mode 2 with largeCandleSplit ('0.40% (Synth3)' | '1.00% (Synth3)')
         const pivots: StrictZigZagPivot[] = [];
-        let nextPivotId = 1;
-
-        let anchorHigh = htfBars[0].high;
-        let anchorLow = htfBars[0].low;
-        let isBullish = true;
-
-        let phaseHigh = htfBars[0].high;
-        let phaseHighChartIdx = htfBars[0].peakChartBar;
-        let phaseLow = htfBars[0].low;
-        let phaseLowChartIdx = htfBars[0].troughChartBar;
-
-        let lastHighPrice: number | null = null;
-        let lastLowPrice: number | null = null;
+        let htfState: StrictCBCState | null = null;
+        let htfPrevPivot: StrictZigZagPivot | null = null;
+        let htfSubIdx = 0;
+        const subAnchors = new Map<number, { peak: number; trough: number }>();
 
         for (let b = 0; b < htfLen; b++) {
             const bar = htfBars[b];
-            const o = bar.open;
-            const h = bar.high;
-            const l = bar.low;
-            const c = bar.close;
+            const subCandles = splitLarge5mCandleInto3Synth({
+                time: bar.time,
+                open: bar.open,
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+                peakChartBar: bar.peakChartBar,
+                troughChartBar: bar.troughChartBar,
+                splitMode: largeCandleSplit
+            });
 
-            const isBuy = c > o;
-            const isSell = c < o;
-
-            const bearishFlip = isBullish && isSell && (c < anchorLow);
-            const bullishFlip = !isBullish && isBuy && (c > anchorHigh);
-
-            if (isBullish) {
-                if (h > phaseHigh) {
-                    phaseHigh = h;
-                    phaseHighChartIdx = bar.peakChartBar;
-                }
-            } else {
-                if (l < phaseLow) {
-                    phaseLow = l;
-                    phaseLowChartIdx = bar.troughChartBar;
-                }
-            }
-
-            if (bearishFlip) {
-                isBullish = false;
-
-                const label: 'HH' | 'LH' = (lastHighPrice === null || phaseHigh >= lastHighPrice) ? 'HH' : 'LH';
-                lastHighPrice = phaseHigh;
-
-                const highPivot: StrictZigZagPivot = {
-                    id: nextPivotId++,
-                    barIndex: phaseHighChartIdx,
-                    time: data[phaseHighChartIdx * 6],
-                    price: phaseHigh,
-                    type: 'high',
-                    label,
-                    confirmedBarIndex: bar.lastChartBar
+            for (let s = 0; s < subCandles.length; s++) {
+                const sc = subCandles[s];
+                const subCandle: StrictCBCCandle = {
+                    time: sc.time,
+                    open: sc.open,
+                    high: sc.high,
+                    low: sc.low,
+                    close: sc.close
                 };
-                pivots.push(highPivot);
-                this.pivotTypes[phaseHighChartIdx] = 1;
-                this.pivotPrices[phaseHighChartIdx] = phaseHigh;
+                subAnchors.set(htfSubIdx, { peak: sc.peakChartBar, trough: sc.troughChartBar });
 
-                phaseLow = l;
-                phaseLowChartIdx = bar.troughChartBar;
+                const stepRes: {
+                    readonly nextState: StrictCBCState;
+                    readonly confirmedPivot: StrictZigZagPivot | null;
+                } = (htfSubIdx === 0 || htfState === null)
+                    ? stepStrictCBCWithReset(subCandle, htfSubIdx, htfState, htfPrevPivot, htfSubIdx === 0)
+                    : stepStrictCBC(subCandle, htfSubIdx, htfState);
+                const nextHtfState = stepRes.nextState;
+                htfState = nextHtfState;
 
-                if (b >= htfLen - 2) {
-                    this.emitMLR1Event(highPivot, isClosedTick, data[bar.lastChartBar * 6]);
+                if (stepRes.confirmedPivot) {
+                    const rawPiv = stepRes.confirmedPivot;
+                    const anc = subAnchors.get(rawPiv.barIndex);
+                    const chartBarIdx = anc
+                        ? (rawPiv.type === 'high' ? anc.peak : anc.trough)
+                        : (rawPiv.type === 'high' ? bar.peakChartBar : bar.troughChartBar);
+                    const mappedPivot: StrictZigZagPivot = {
+                        ...rawPiv,
+                        barIndex: chartBarIdx,
+                        time: data[chartBarIdx * 6],
+                        confirmedBarIndex: bar.lastChartBar
+                    };
+                    htfPrevPivot = rawPiv;
+                    pivots.push(mappedPivot);
+                    this.pivotTypes[chartBarIdx] = mappedPivot.type === 'high' ? 1 : -1;
+                    this.pivotPrices[chartBarIdx] = mappedPivot.price;
+
+                    if (b >= htfLen - 2) {
+                        this.emitMLR1Event(mappedPivot, isClosedTick, data[bar.lastChartBar * 6]);
+                    }
                 }
-            }
 
-            if (bullishFlip) {
-                isBullish = true;
-
-                const label: 'LL' | 'HL' = (lastLowPrice === null || phaseLow <= lastLowPrice) ? 'LL' : 'HL';
-                lastLowPrice = phaseLow;
-
-                const lowPivot: StrictZigZagPivot = {
-                    id: nextPivotId++,
-                    barIndex: phaseLowChartIdx,
-                    time: data[phaseLowChartIdx * 6],
-                    price: phaseLow,
-                    type: 'low',
-                    label,
-                    confirmedBarIndex: bar.lastChartBar
-                };
-                pivots.push(lowPivot);
-                this.pivotTypes[phaseLowChartIdx] = -1;
-                this.pivotPrices[phaseLowChartIdx] = phaseLow;
-
-                phaseHigh = h;
-                phaseHighChartIdx = bar.peakChartBar;
-
-                if (b >= htfLen - 2) {
-                    this.emitMLR1Event(lowPivot, isClosedTick, data[bar.lastChartBar * 6]);
+                const minKeep = Math.min(nextHtfState.phaseHighIdx, nextHtfState.phaseLowIdx);
+                for (const k of subAnchors.keys()) {
+                    if (k < minKeep) subAnchors.delete(k);
                 }
+                htfSubIdx++;
             }
 
-            const validContinuation = (isBullish && c > anchorHigh) || (!isBullish && c < anchorLow);
-            if (validContinuation || bearishFlip || bullishFlip) {
-                anchorHigh = h;
-                anchorLow = l;
-            }
-
-            const fBar = bar.firstChartBar;
-            const lBar = Math.min(len - 1, bar.lastChartBar);
-            for (let k = fBar; k <= lBar; k++) {
-                this.trends[k] = isBullish ? 1 : -1;
+            if (htfState) {
+                const fBar = bar.firstChartBar;
+                const lBar = Math.min(len - 1, bar.lastChartBar);
+                const tr: 1 | -1 = htfState.isBullish ? 1 : -1;
+                for (let k = fBar; k <= lBar; k++) {
+                    this.trends[k] = tr;
+                }
             }
         }
 
@@ -872,9 +1129,19 @@ export class StrictCBCZigZagIndicator extends BaseIndicator {
 
         this.cachedPivots = pivots;
         this.cachedLegs = legs;
-        this.activePivot = isBullish
-            ? { barIndex: phaseHighChartIdx, price: phaseHigh, type: 'high' }
-            : { barIndex: phaseLowChartIdx, price: phaseLow, type: 'low' };
+        if (htfState) {
+            const anc = htfState.isBullish
+                ? subAnchors.get(htfState.phaseHighIdx)
+                : subAnchors.get(htfState.phaseLowIdx);
+            const activeChartBar = htfState.isBullish
+                ? (anc?.peak ?? htfBars[htfLen - 1].peakChartBar)
+                : (anc?.trough ?? htfBars[htfLen - 1].troughChartBar);
+            this.activePivot = htfState.isBullish
+                ? { barIndex: activeChartBar, price: htfState.phaseHigh, type: 'high' }
+                : { barIndex: activeChartBar, price: htfState.phaseLow, type: 'low' };
+        } else {
+            this.activePivot = null;
+        }
 
         this.lastCalculatedLength = len;
         this.lastStateHash = stateHash;

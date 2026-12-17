@@ -3,6 +3,7 @@ import { IndicatorManager } from '../indicators/IndicatorManager';
 import { IndicatorRegistry } from '../indicators/IndicatorRegistry';
 import { ProtectedHighsLowsIndicator } from '../indicators/plugins/ProtectedHighsLowsIndicator';
 import { DTFXStrictCBCIndicator } from '../indicators/plugins/DTFXStrictCBCIndicator';
+import { StrictCBCZigZagIndicator } from '../indicators/plugins/StrictCBCZigZagIndicator';
 import { ChronosV52SystemIndicator } from '../indicators/plugins/ChronosV52SystemIndicator';
 import {
     closeActiveTradesAsGapReset,
@@ -1004,25 +1005,35 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
     runTest('10. StrictCBC (PB) default engine, 0.40% Synth3 split, onlyMssS1, and weekdayOnly filter', () => {
         const def = new ChronosV52SystemIndicator();
         assert(def.getParam('phlPivotEngine') === 'StrictCBC (PB)', 'phlPivotEngine must default to StrictCBC (PB)');
-        assert(def.getParam('largeCandleSplit') === 'Off', 'largeCandleSplit must default to Off');
+        assert(def.getParam('largeCandleSplit') === '0.40% (Synth3)', 'largeCandleSplit must default to 0.40% (Synth3)');
         assert(def.getParam('onlyMssS1') === false, 'onlyMssS1 must default to false');
         assert(def.getParam('weekdayOnly') === false, 'weekdayOnly must default to false');
 
-        // A. StrictCBC (PB) on 1m wave data emits PHL zones, DTFX zones, and protected trail segments
+        // A. StrictCBC (PB) default ('0.40% (Synth3)') vs explicit 'Off' on 1m wave data
         const candles = makeWaveCandles(1500, t0, 60_000);
         const ds = new DataStore(candles.length);
         ds.setAll(candles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
 
-        const indStrict = new ChronosV52SystemIndicator();
-        indStrict.calculate(ds);
-        assert(indStrict.phlZones.length > 0, 'StrictCBC (PB) must detect PHL zones');
-        assert(indStrict.protectedTrailSegments.length > 0, 'StrictCBC (PB) must emit protectedTrailSegments');
+        const indDefault = new ChronosV52SystemIndicator();
+        indDefault.calculate(ds);
+        assert(indDefault.phlZones.length > 0, 'StrictCBC (PB) must detect PHL zones');
+        assert(indDefault.protectedTrailSegments.length > 0, 'StrictCBC (PB) must emit protectedTrailSegments');
 
-        // B. 0.40% (Synth3) split processes large bars without breaking determinism or throwing
+        // B. Explicit 'Off' vs '0.40% (Synth3)' comparison
+        const indOff = new ChronosV52SystemIndicator();
+        indOff.updateParams({ largeCandleSplit: 'Off' });
+        indOff.calculate(ds);
+        assert(indOff.phlZones.length > 0, 'StrictCBC (PB) with largeCandleSplit=Off must detect PHL zones');
+
         const indSplit = new ChronosV52SystemIndicator();
         indSplit.updateParams({ largeCandleSplit: '0.40% (Synth3)' });
         indSplit.calculate(ds);
-        assert(indSplit.phlZones.length >= indStrict.phlZones.length, '0.40% Synth3 split should preserve or refine PHL detections');
+        assert(
+            indSplit.phlZones.length === indDefault.phlZones.length &&
+            indSplit.protectedTrailSegments.length === indDefault.protectedTrailSegments.length,
+            'Default ChronosV52SystemIndicator must match explicit largeCandleSplit=0.40% (Synth3)'
+        );
+        assert(indSplit.phlZones.length >= indOff.phlZones.length, '0.40% Synth3 split should preserve or refine PHL detections vs Off');
 
         // C. onlyMssS1 blocks S2+ BOS trades (tested non-vacuously on Strength=8 S1..S4+ trend data)
         const trend = makeExhaustionTrendCandles(t0, 60_000);
@@ -1064,6 +1075,77 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
             const d = new Date(dsWknd.data[tr.entryBar * 6]).getUTCDay();
             assert(d !== 0 && d !== 6, `weekdayOnly=true must block Sat/Sun trade entries, got UTC day=${d}`);
         }
+    });
+
+    runTest('11. StrictCBCZigZagIndicator largeCandleSplit Off parity & 0.40% (Synth3) Native/HTF behavior', () => {
+        const zzDef = new StrictCBCZigZagIndicator();
+        assert(zzDef.getParam('largeCandleSplit') === 'Off', 'StrictCBCZigZagIndicator largeCandleSplit must default to Off');
+
+        // Build wave data with periodic large (>= 1.2%) candles that trigger Synth3 splitting
+        const raw = makeWaveCandles(600, t0, 60_000).map((c, idx) => {
+            if (idx % 37 === 12) {
+                const boost = c.open * 0.012;
+                const up = idx % 74 === 12;
+                const close = up ? c.open + boost : Math.max(20, c.open - boost);
+                return {
+                    ...c,
+                    high: Math.max(c.open, close) + 0.3,
+                    low: Math.max(10, Math.min(c.open, close) - 0.3),
+                    close
+                };
+            }
+            return c;
+        });
+        const ds = new DataStore(raw.length);
+        ds.setAll(raw.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+
+        // A. Native TF 'Off' must match frozen extractPointInTimeTeacher() bit-for-bit
+        const teacherOut = StrictCBCZigZagIndicator.extractPointInTimeTeacher(ds);
+        zzDef.calculate(ds);
+        assert(zzDef.cachedPivots.length === teacherOut.pivots.length, 'StrictCBCZigZag Off pivot count must match teacher');
+        for (let k = 0; k < teacherOut.pivots.length; k++) {
+            const a = zzDef.cachedPivots[k];
+            const b = teacherOut.pivots[k];
+            assert(
+                a.id === b.id && a.barIndex === b.barIndex && a.time === b.time &&
+                a.price === b.price && a.type === b.type && a.label === b.label &&
+                a.confirmedBarIndex === b.confirmedBarIndex,
+                `StrictCBCZigZag Off parity mismatch at pivot ${k}`
+            );
+        }
+
+        // B. Native TF '0.40% (Synth3)' splits large bars cleanly and preserves valid chart bar mappings
+        const zzNativeSplit = new StrictCBCZigZagIndicator();
+        zzNativeSplit.updateParams({ largeCandleSplit: '0.40% (Synth3)' });
+        zzNativeSplit.calculate(ds);
+        assert(zzNativeSplit.cachedPivots.length >= zzDef.cachedPivots.length, 'Native 0.40% (Synth3) must produce at least as many pivots cleanly');
+        for (const p of zzNativeSplit.cachedPivots) {
+            assert(p.barIndex >= 0 && p.barIndex < ds.length, `Invalid Native mapped pivot barIndex ${p.barIndex}`);
+            assert(p.confirmedBarIndex >= p.barIndex && p.confirmedBarIndex < ds.length, `Invalid Native confirmedBarIndex ${p.confirmedBarIndex}`);
+            assert(p.time === ds.data[p.barIndex * 6], 'Native mapped pivot timestamp must match DataStore bar time');
+        }
+        assert(zzNativeSplit.activePivot !== null && zzNativeSplit.activePivot.barIndex >= 0 && zzNativeSplit.activePivot.barIndex < ds.length, 'Native activePivot must stay in chart bounds');
+
+        // C. HTF ('5m') 'Off' vs '0.40% (Synth3)'
+        const zzHtfOff = new StrictCBCZigZagIndicator();
+        zzHtfOff.updateParams({ timeframe: '5m', largeCandleSplit: 'Off' });
+        zzHtfOff.calculate(ds);
+        assert(zzHtfOff.cachedPivots.length > 0, 'HTF 5m Off must detect pivots');
+
+        const zzHtfSplit = new StrictCBCZigZagIndicator();
+        zzHtfSplit.updateParams({ timeframe: '5m', largeCandleSplit: '0.40% (Synth3)' });
+        zzHtfSplit.calculate(ds);
+        assert(zzHtfSplit.cachedPivots.length >= zzHtfOff.cachedPivots.length, 'HTF 5m 0.40% (Synth3) must preserve or refine pivots');
+        for (const p of zzHtfSplit.cachedPivots) {
+            assert(p.barIndex >= 0 && p.barIndex < ds.length, `Invalid HTF mapped pivot barIndex ${p.barIndex}`);
+            assert(p.confirmedBarIndex >= p.barIndex && p.confirmedBarIndex < ds.length, `Invalid HTF confirmedBarIndex ${p.confirmedBarIndex}`);
+            assert(p.time === ds.data[p.barIndex * 6], 'HTF mapped pivot timestamp must match DataStore bar time');
+        }
+
+        // D. Registry serialization round-trip preserves largeCandleSplit
+        const ser = IndicatorRegistry.serialize(zzHtfSplit);
+        const de = IndicatorRegistry.deserialize(ser) as StrictCBCZigZagIndicator;
+        assert(de.getParam('largeCandleSplit') === '0.40% (Synth3)', 'StrictCBCZigZag largeCandleSplit round-trip mismatch');
     });
 
     console.log(`\nChronos V5.2 System Suite Results: ${passed} passed, ${failed} failed\n`);

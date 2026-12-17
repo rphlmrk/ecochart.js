@@ -215,7 +215,7 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
 
         this.params = [
             { id: 'phlPivotEngine', name: '5m PHL Pivot Engine', type: 'select', value: 'StrictCBC (PB)', options: ['StrictCBC (PB)', 'Strength=8'] },
-            { id: 'largeCandleSplit', name: 'Large 5m Candle Split (Synth3)', type: 'select', value: 'Off', options: ['Off', '0.40% (Synth3)', '1.00% (Synth3)'] },
+            { id: 'largeCandleSplit', name: 'Large 5m Candle Split (Synth3)', type: 'select', value: '0.40% (Synth3)', options: ['Off', '0.40% (Synth3)', '1.00% (Synth3)'] },
             { id: 'onlyFirstFlipPerZone', name: 'Only First Flip per PHL Zone', type: 'boolean', value: false },
             { id: 'onlyMssS1', name: 'Only Trade S1 (MSS)', type: 'boolean', value: false },
             { id: 'weekdayOnly', name: 'Weekday Trades Only (Mon-Fri UTC)', type: 'boolean', value: false },
@@ -1410,7 +1410,7 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         }
 
         const phlPivotEngine = this.getParam<ChronosPhlPivotEngine>('phlPivotEngine', 'StrictCBC (PB)');
-        const largeCandleSplit = this.getParam<ChronosLargeCandleSplitMode>('largeCandleSplit', 'Off');
+        const largeCandleSplit = this.getParam<ChronosLargeCandleSplitMode>('largeCandleSplit', '0.40% (Synth3)');
         const onlyFirstFlipPerZone = this.getParam<boolean>('onlyFirstFlipPerZone', false);
         const onlyMssS1 = this.getParam<boolean>('onlyMssS1', false);
         const weekdayOnly = this.getParam<boolean>('weekdayOnly', false);
