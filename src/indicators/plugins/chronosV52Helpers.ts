@@ -100,6 +100,17 @@ export interface ChronosDtfxZoneRecord {
     readonly retestBars: readonly number[];
 }
 
+export type ChronosFlipBlockedReason = 'EXHAUSTION_S5_PLUS' | 'WAIT_FOR_BOS' | null;
+
+export interface ChronosProtectedTrailSegment {
+    readonly legId: string;
+    readonly dir: 1 | -1;
+    readonly price: number;
+    readonly startBar: number;
+    readonly endBar: number;
+    readonly status: ChronosZoneStatus;
+}
+
 export interface ChronosFlipEvent {
     readonly flipId: string;
     readonly barIndex: number;
@@ -114,6 +125,7 @@ export interface ChronosFlipEvent {
     readonly zoneBot: number;
     readonly swingCount: number;
     readonly isExhaustion: boolean;
+    readonly blockedReason: ChronosFlipBlockedReason;
     readonly sessionTag: ChronosSessionTag;
     readonly antiPatternFlags: readonly ChronosAntiPatternFlag[];
     readonly hasAntiPatternWarning: boolean;

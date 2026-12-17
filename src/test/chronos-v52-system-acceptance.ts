@@ -65,6 +65,32 @@ function makeWaveCandles(count: number, startTime: number, dt = 60_000): ML1Cand
     return out;
 }
 
+function makeExhaustionTrendCandles(startTime: number, dt = 60_000): ML1Candle[] {
+    const out: ML1Candle[] = [];
+    let p = 150;
+    for (let i = 0; i < 3200; i++) {
+        const leg = i < 480 ? -1 : 1;
+        const cyc = i % 300;
+        const trend = cyc < 180 ? 1 : -0.72;
+        const sub = (i % 60) < 36 ? 1 : -0.62;
+        const dir = leg * (trend > 0 ? sub : -sub);
+        const micro = (i % 5 === 0) ? -0.45 * dir : 0.72 * dir;
+        const open = p;
+        const close = Math.max(20, open + micro);
+        out.push({
+            time: startTime + i * dt,
+            open,
+            high: Math.max(open, close) + 0.55,
+            low: Math.min(open, close) - 0.55,
+            close,
+            volume: 120 + (i % 9) * 15,
+            isSynthetic: false
+        });
+        p = close;
+    }
+    return out;
+}
+
 function makeSyntheticV5Event(params: {
     barIndex: number;
     time: number;
@@ -581,13 +607,14 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         ind.reset();
         assert(
             ind.phlZones.length === 0 &&
+            ind.protectedTrailSegments.length === 0 &&
             ind.dtfxZones.length === 0 &&
             ind.pullbackZones.length === 0 &&
             ind.flips.length === 0 &&
             ind.activeTrades.length === 0 &&
             ind.historyTrades.length === 0 &&
             ind.tradeSummary.totalTrades === 0,
-            'reset() must clear outputs and trades'
+            'reset() must clear outputs, protected trails, and trades'
         );
         ind.destroy();
         assert(ind.barDirections.length === 0 && ind.barSwingCounts.length === 0, 'destroy() must release typed arrays');
@@ -794,6 +821,180 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         seqInd.reset();
         assert(seqInd.activeTrades.length === 0 && seqInd.historyTrades.length === 0 && seqInd.tradeSummary.totalTrades === 0, 'reset() must clear trade state');
         seqInd.destroy();
+    });
+
+    runTest('9. S5+ STOP exhaustion blocking, skipMssUntilBos, Protected Trail Line & Directional Signal Arrows', () => {
+        // A. Defaults and Registry round-trip of the 4 new params
+        const defInd = new ChronosV52SystemIndicator();
+        assert(defInd.getParam('blockExhaustionTrades') === true, 'blockExhaustionTrades must default to true');
+        assert(defInd.getParam('skipMssUntilBos') === false, 'skipMssUntilBos must default to false');
+        assert(defInd.getParam('showProtectedLine') === true, 'showProtectedLine must default to true');
+        assert(defInd.getParam('showDirectionSignals') === true, 'showDirectionSignals must default to true');
+
+        defInd.updateParams({
+            blockExhaustionTrades: false,
+            skipMssUntilBos: true,
+            showProtectedLine: false,
+            showDirectionSignals: false
+        });
+        const ser = IndicatorRegistry.serialize(defInd);
+        const de = IndicatorRegistry.deserialize(ser) as ChronosV52SystemIndicator;
+        assert(de.getParam('blockExhaustionTrades') === false, 'blockExhaustionTrades round-trip mismatch');
+        assert(de.getParam('skipMssUntilBos') === true, 'skipMssUntilBos round-trip mismatch');
+        assert(de.getParam('showProtectedLine') === false, 'showProtectedLine round-trip mismatch');
+        assert(de.getParam('showDirectionSignals') === false, 'showDirectionSignals round-trip mismatch');
+
+        // B. Sustained uptrend generating MSS (S1), BOS (S2..S4), and BOS S5+ exhaustion
+        const trend = makeExhaustionTrendCandles(t0, 60_000);
+        const dsTrend = new DataStore(trend.length);
+        dsTrend.setAll(trend.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+
+        const indDefault = new ChronosV52SystemIndicator();
+        indDefault.updateParams({ allowOverlappingTrades: true });
+        indDefault.calculate(dsTrend);
+
+        assert(
+            indDefault.phlBreakLabels.some(b => b.isExhaustion && b.swingCount >= 5),
+            'Expected sustained 5m trend dataset to emit S5+ exhaustion BOS break labels'
+        );
+        const s5FlipsDefault = indDefault.allFlips.filter(f => f.swingCount >= 5);
+        assert(s5FlipsDefault.length > 0, 'Expected flips during S5+ exhaustion leg on sustained trend');
+        assert(
+            s5FlipsDefault.every(f => f.blockedReason === 'EXHAUSTION_S5_PLUS'),
+            'All S5+ flips must carry blockedReason=EXHAUSTION_S5_PLUS when blockExhaustionTrades=true'
+        );
+
+        const tradesDefault = [...indDefault.historyTrades, ...indDefault.activeTrades];
+        assert(tradesDefault.some(t => t.swingCount <= 4), 'Expected S1..S4 flips to still open trades when blockExhaustionTrades=true');
+        assert(tradesDefault.every(t => t.swingCount < 5), 'No trades may open during S5+ when blockExhaustionTrades=true');
+
+        // Verify getValueAt returns explicit red STOP NO TRADE (S5+) message on blocked S5+ flip bar
+        const blockedFlip = s5FlipsDefault[0];
+        const stopVal = indDefault.getValueAt(blockedFlip.barIndex, dsTrend, true, 0xffffff);
+        assert(
+            stopVal.valueStr.includes('STOP NO TRADE (S5+)') && stopVal.valueColor === 0xF23645,
+            `Expected red STOP NO TRADE (S5+) in getValueAt, got ${stopVal.valueStr} (${stopVal.valueColor.toString(16)})`
+        );
+
+        // When blockExhaustionTrades=false, S5+ flips are unblocked and open trades
+        const indAllowS5 = new ChronosV52SystemIndicator();
+        indAllowS5.updateParams({ blockExhaustionTrades: false, allowOverlappingTrades: true });
+        indAllowS5.calculate(dsTrend);
+        assert(
+            indAllowS5.allFlips.filter(f => f.swingCount >= 5).every(f => f.blockedReason === null),
+            'S5+ flips must have blockedReason=null when blockExhaustionTrades=false'
+        );
+        const tradesAllowS5 = [...indAllowS5.historyTrades, ...indAllowS5.activeTrades];
+        assert(
+            tradesAllowS5.some(t => t.swingCount >= 5),
+            'S5+ flips must open trades when blockExhaustionTrades=false'
+        );
+
+        // C. Optional Post-MSS confirmation filter (skipMssUntilBos=true)
+        const s1FlipsExist = indDefault.allFlips.some(f => f.swingCount === 1);
+        assert(s1FlipsExist, 'Expected S1 (MSS) flips in trend dataset for skipMssUntilBos verification');
+
+        const indSkipMss = new ChronosV52SystemIndicator();
+        indSkipMss.updateParams({ skipMssUntilBos: true, allowOverlappingTrades: true });
+        indSkipMss.calculate(dsTrend);
+
+        const s1FlipsSkipped = indSkipMss.allFlips.filter(f => f.swingCount === 1);
+        assert(
+            s1FlipsSkipped.every(f => f.blockedReason === 'WAIT_FOR_BOS'),
+            'S1 flips must be marked WAIT_FOR_BOS when skipMssUntilBos=true'
+        );
+        const tradesSkipMss = [...indSkipMss.historyTrades, ...indSkipMss.activeTrades];
+        assert(tradesSkipMss.every(t => t.swingCount >= 2), 'skipMssUntilBos=true must block S1 trades');
+        assert(tradesSkipMss.some(t => t.swingCount >= 2 && t.swingCount <= 4), 'skipMssUntilBos=true must still open S2..S4 BOS trades');
+
+        // D. Causal Protected High/Low step-trail segments, live-tick non-corruption, GAP_RESET truncation, reset/destroy cleanup
+        assert(indDefault.protectedTrailSegments.length >= 2, 'Expected causal protectedTrailSegments on trend data');
+        for (const seg of indDefault.protectedTrailSegments) {
+            assert(seg.dir === 1 || seg.dir === -1, 'Segment dir must be 1 | -1');
+            assert(seg.startBar <= seg.endBar, `Segment startBar (${seg.startBar}) must not exceed endBar (${seg.endBar})`);
+            assert(Number.isFinite(seg.price) && seg.price > 0, 'Segment price must be finite & positive');
+        }
+
+        // GAP_RESET truncation on protectedTrailSegments
+        const gapTs = trend[trend.length - 1].time + 600_000;
+        const gapped = [...trend, ...makeWaveCandles(120, gapTs, 60_000)];
+        const dsGap = new DataStore(gapped.length);
+        dsGap.setAll(gapped.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        const indGap = new ChronosV52SystemIndicator();
+        indGap.calculate(dsGap);
+        const gapSegs = indGap.protectedTrailSegments.filter(s => s.status === 'GAP_RESET');
+        assert(gapSegs.length >= 1, 'Expected at least 1 protectedTrailSegment marked GAP_RESET across gap');
+        for (const gs of gapSegs) {
+            assert(gs.endBar < trend.length, `GAP_RESET protected trail endBar (${gs.endBar}) must precede gap index (${trend.length})`);
+        }
+
+        // Live-tick non-corruption (isClosedTick=false -> true matches fresh run)
+        const dsLive = new DataStore(trend.length + 5);
+        dsLive.setAll(trend.slice(0, trend.length - 1).map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        const indLive = new ChronosV52SystemIndicator();
+        indLive.update(dsLive, true);
+
+        const lastBar = trend[trend.length - 1];
+        const closedPart = trend.slice(0, trend.length - 1).map((c): [number, number, number, number, number, number] => [c.time, c.open, c.high, c.low, c.close, c.volume]);
+        dsLive.setAll([...closedPart, [lastBar.time, lastBar.open, lastBar.high + 15, lastBar.low - 15, lastBar.open + 5, lastBar.volume]]);
+        (dsLive as any).revision = 1;
+        indLive.update(dsLive, false);
+
+        dsLive.setAll(trend.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        (dsLive as any).revision = 2;
+        indLive.update(dsLive, true);
+
+        const indFresh = new ChronosV52SystemIndicator();
+        indFresh.calculate(dsLive);
+        assert(
+            indLive.protectedTrailSegments.length === indFresh.protectedTrailSegments.length,
+            `protectedTrailSegments drifted after live ticks: ${indLive.protectedTrailSegments.length} vs ${indFresh.protectedTrailSegments.length}`
+        );
+        for (let k = 0; k < indFresh.protectedTrailSegments.length; k++) {
+            const a = indLive.protectedTrailSegments[k];
+            const b = indFresh.protectedTrailSegments[k];
+            assert(
+                a.legId === b.legId && a.startBar === b.startBar && a.endBar === b.endBar && approxEq(a.price, b.price),
+                `protectedTrailSegments parity mismatch at index ${k}`
+            );
+        }
+
+        // E. Headless GraphicsSpy verifies Protected Trail Line, Directional Arrows, and Red #F23645 STOP badges
+        const layout = { mainChartHeight: 2000, oscY: 0, oscHeight: 0, chartWidth: 35000 };
+        const mockRendererAll = makeMockRenderer(dsTrend);
+        mockRendererAll.priceToY = (p: number) => 1800 - p * 4;
+
+        const spyAll = new GraphicsSpy();
+        indDefault.render(mockRendererAll, layout, spyAll as any);
+        assert(
+            spyAll.fills.some(f => f.color === 0xF23645),
+            'Expected red #F23645 STOP badge fill when S5+ breaks / blocked flips are in viewport'
+        );
+
+        const indNoProt = new ChronosV52SystemIndicator();
+        indNoProt.updateParams({ allowOverlappingTrades: true, showProtectedLine: false });
+        indNoProt.calculate(dsTrend);
+        const spyNoProt = new GraphicsSpy();
+        indNoProt.render(mockRendererAll, layout, spyNoProt as any);
+        assert(
+            spyAll.segments.length > spyNoProt.segments.length,
+            `showProtectedLine=true must draw protected trail line segments (${spyAll.segments.length} vs ${spyNoProt.segments.length})`
+        );
+
+        const indNoArrows = new ChronosV52SystemIndicator();
+        indNoArrows.updateParams({ allowOverlappingTrades: true, showDirectionSignals: false });
+        indNoArrows.calculate(dsTrend);
+        const spyNoArrows = new GraphicsSpy();
+        indNoArrows.render(mockRendererAll, layout, spyNoArrows as any);
+        assert(
+            spyAll.segments.length > spyNoArrows.segments.length && spyAll.fills.length > spyNoArrows.fills.length,
+            `showDirectionSignals=true must draw directional arrow fills & segments (${spyAll.fills.length} vs ${spyNoArrows.fills.length})`
+        );
+
+        indDefault.reset();
+        assert(indDefault.protectedTrailSegments.length === 0, 'reset() must clear protectedTrailSegments');
+        indDefault.destroy();
+        assert(indDefault.protectedTrailSegments.length === 0, 'destroy() must clear protectedTrailSegments');
     });
 
     console.log(`\nChronos V5.2 System Suite Results: ${passed} passed, ${failed} failed\n`);
