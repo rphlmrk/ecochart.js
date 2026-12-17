@@ -350,6 +350,10 @@ import { runPhaseEV51ExportAcceptanceTests } from './test/phaseE-v51-export-acce
 import { runSequentialVerificationSuites } from './data/VerificationRunner';
 import { runPhaseFV51IntegrationAcceptanceTests } from './test/phaseF-v51-integration-acceptance';
 import { runChronosV52SystemAcceptanceTests } from './test/chronos-v52-system-acceptance';
+import {
+    verifyTeacherIndicatorContract,
+    runTeacherContractVerificationTests
+} from './test/teacher-contract-verifier';
 export {
     runPhase1V6AcceptanceTests,
     runPhase2V4MTFAcceptanceTests,
@@ -364,7 +368,9 @@ export {
     runPhaseAV51MitigationAcceptanceTests,
     runPhaseEV51ExportAcceptanceTests,
     runPhaseFV51IntegrationAcceptanceTests,
-    runChronosV52SystemAcceptanceTests
+    runChronosV52SystemAcceptanceTests,
+    verifyTeacherIndicatorContract,
+    runTeacherContractVerificationTests
 };
 
 export async function runAllChronosV5VerificationSuites(
@@ -6241,6 +6247,7 @@ export class WorkspaceManager {
         (window as any).runPhaseFV51IntegrationAcceptanceTests = runPhaseFV51IntegrationAcceptanceTests;
         (window as any).runAllChronosV5VerificationSuites = runAllChronosV5VerificationSuites;
         (window as any).runChronosV52SystemAcceptanceTests = runChronosV52SystemAcceptanceTests;
+        (window as any).runTeacherContractVerificationTests = runTeacherContractVerificationTests;
         (window as any).exportV51SplitToFolderOrOpfs = exportV51SplitToFolderOrOpfs;
     }
 }

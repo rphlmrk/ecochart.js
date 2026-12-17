@@ -29,3 +29,9 @@ export {
     type ChronosPhlBreakLabel
 } from './ChronosV52SystemIndicator';
 export * from './chronosV52Helpers';
+export {
+    TemplateTeacherIndicator,
+    type TemplateTeacherConfig,
+    type TemplateTeacherState,
+    type TemplateTeacherTelemetry
+} from './_TemplateTeacherIndicator';

@@ -1,11 +1,10 @@
 import {
-    createInitialStrictCBCState,
-    stepStrictCBC,
+    stepStrictCBCWithReset,
     STRICT_CBC_ZIGZAG_TEACHER_VERSION,
-    type StrictCBCCandle,
     type StrictCBCState,
     type StrictZigZagPivot
-} from '../../plugins/StrictCBCZigZagIndicator';
+} from './StrictCBCCore';
+export { stepStrictCBCWithReset };
 import type { VAMStepOutput } from '../trend/VolatilityAdjustedMean';
 import type { VAMState } from '../ML1FeatureTypes';
 
@@ -407,47 +406,7 @@ export function resolveStrategyEventsEntryTimestamps(
 // Adapter A: StrictCBCZigZag -> StrategyEvent (With Discontinuity Reset)
 // =========================================================================
 
-/**
- * Pure discontinuity-aware StrictCBC wrapper.
- * Does NOT modify frozen StrictCBCZigZagIndicator.ts; resets anchor/phase state and prevPivot
- * on discontinuity while keeping nextPivotId strictly monotonic.
- */
-export function stepStrictCBCWithReset(
-    candle: StrictCBCCandle,
-    barIndex: number,
-    previousState: StrictCBCState | null,
-    previousPivot: StrictZigZagPivot | null,
-    isDiscontinuity: boolean
-): {
-    readonly nextState: StrictCBCState;
-    readonly confirmedPivot: StrictZigZagPivot | null;
-    readonly prevPivotForEvent: StrictZigZagPivot | null;
-    readonly nextPrevPivot: StrictZigZagPivot | null;
-} {
-    if (barIndex === 0 || previousState === null || isDiscontinuity) {
-        const nextPivotId = previousState ? previousState.nextPivotId : 1;
-        const resetState: StrictCBCState = {
-            ...createInitialStrictCBCState(candle),
-            phaseHighIdx: barIndex,
-            phaseLowIdx: barIndex,
-            nextPivotId
-        };
-        return {
-            nextState: resetState,
-            confirmedPivot: null,
-            prevPivotForEvent: null,
-            nextPrevPivot: null
-        };
-    }
-
-    const stepRes = stepStrictCBC(candle, barIndex, previousState);
-    return {
-        nextState: stepRes.nextState,
-        confirmedPivot: stepRes.confirmedPivot,
-        prevPivotForEvent: previousPivot,
-        nextPrevPivot: stepRes.confirmedPivot ?? previousPivot
-    };
-}
+// stepStrictCBCWithReset moved to StrictCBCCore.ts and re-exported at top of file for compatibility.
 
 export function adaptStrictCBCtoStrategyEvent(params: {
     readonly pivot: StrictZigZagPivot;

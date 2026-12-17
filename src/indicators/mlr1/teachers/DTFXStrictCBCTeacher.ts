@@ -1,10 +1,10 @@
 import type { ML1Candle } from '../ML1FeatureTypes';
 import {
+    stepStrictCBCWithReset,
     type StrictCBCCandle,
     type StrictCBCState,
     type StrictZigZagPivot
-} from '../../plugins/StrictCBCZigZagIndicator';
-import { stepStrictCBCWithReset } from './StrategyEventTypes';
+} from './StrictCBCCore';
 import {
     buildV5DtfxRetestEpisodeId,
     buildV5ZoneId,

@@ -2,7 +2,12 @@ import { BaseIndicator, parseColorAndAlpha, parseColor, type IndicatorLayout } f
 import type { DataStore } from '../../data/DataStore';
 import type { ChartRenderer } from '../../renderer/ChartRenderer';
 import { TimeframeResampler } from '../../data/TimeframeResampler';
-import { stepStrictCBCWithReset } from '../mlr1/teachers/StrategyEventTypes';
+import {
+    stepStrictCBCWithReset,
+    type StrictCBCCandle,
+    type StrictCBCState,
+    type StrictZigZagPivot
+} from '../mlr1/teachers/StrictCBCCore';
 import {
     createDefaultV5DTFXStrictCBCMultiConfigs,
     createInitialV5DTFXStrictCBCState,
@@ -23,11 +28,6 @@ import {
 import { updateWilderATR } from '../mlr1/volatility/ATR';
 import type { ATRPeriodState } from '../mlr1/ML1FeatureTypes';
 import type { V5ZoneTimeframe } from '../mlr1/pipeline/V5OutcomeContracts';
-import {
-    type StrictCBCCandle,
-    type StrictCBCState,
-    type StrictZigZagPivot
-} from './StrictCBCZigZagIndicator';
 import { Graphics } from 'pixi.js';
 
 export type DTFXStrictCBCLineStyle = '___' | '- - -' | '. . .';

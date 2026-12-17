@@ -1,4 +1,4 @@
-import type { StrictCBCCandle } from '../plugins/StrictCBCZigZagIndicator';
+import type { StrictCBCCandle } from './teachers/StrictCBCCore';
 
 /**
  * Extends the frozen Milestone 1 candle with Volume and optional upstream metadata.

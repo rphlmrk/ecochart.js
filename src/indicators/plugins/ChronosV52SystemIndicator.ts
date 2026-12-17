@@ -25,25 +25,29 @@ import {
     type V5DTFXStrictCBCState
 } from '../mlr1/teachers/DTFXStrictCBCTeacher';
 import {
-    clonePbTracker,
     cloneStrictCbcPhlState,
+    createInitialStrictCbcPhlState,
+    splitLarge5mCandleInto3Synth,
+    stepStrictCbcSingleSubBar,
+    type ChronosLargeCandleSplitMode,
+    type StrictCbcPhlEngineState
+} from '../mlr1/teachers/StrictCBCCore';
+import {
+    clonePbTracker,
     cloneSwingState,
     closeActiveTradesAsGapReset,
     computeChronosRiskSizing,
     computeChronosTradeSummary,
     createEmptyTradeSummary,
     createInitialPbTracker,
-    createInitialStrictCbcPhlState,
     createInitialSwingState,
     evaluateCausalAntiPatterns,
     finalizeActivePbZone,
     formatSwingTag,
     getUtcSessionTag,
     openTradeFromPendingSignal,
-    splitLarge5mCandleInto3Synth,
     stepActiveTradesBar,
     stepPullbackBar,
-    stepStrictCbcSingleSubBar,
     stepSwingState,
     type ChronosActiveTrade,
     type ChronosAntiPatternFlag,
@@ -51,7 +55,6 @@ import {
     type ChronosFlipBlockedReason,
     type ChronosFlipEvent,
     type ChronosHistoryTrade,
-    type ChronosLargeCandleSplitMode,
     type ChronosPendingTradeSignal,
     type ChronosPhlPivotEngine,
     type ChronosPhlZoneRecord,
@@ -62,8 +65,7 @@ import {
     type ChronosSwingState,
     type ChronosTradeSummary,
     type ChronosZoneStatus,
-    type PullbackTrackerState,
-    type StrictCbcPhlEngineState
+    type PullbackTrackerState
 } from './chronosV52Helpers';
 import { evaluateV5BodyMitigation } from '../mlr1/pipeline/V5OutcomeContracts';
 

@@ -2,11 +2,32 @@ import { BaseIndicator, parseColorAndAlpha, parseColor, type IndicatorLayout } f
 import type { DataStore } from '../../data/DataStore';
 import type { ChartRenderer } from '../../renderer/ChartRenderer';
 import { TimeframeResampler } from '../../data/TimeframeResampler';
-import { stepStrictCBCWithReset } from '../mlr1/teachers/StrategyEventTypes';
-import { splitLarge5mCandleInto3Synth, type ChronosLargeCandleSplitMode } from './chronosV52Helpers';
+import {
+    createInitialStrictCBCState,
+    splitLarge5mCandleInto3Synth,
+    stepStrictCBC,
+    stepStrictCBCWithReset,
+    STRICT_CBC_ZIGZAG_TEACHER_VERSION,
+    type ChronosLargeCandleSplitMode,
+    type StrictCBCCandle,
+    type StrictCBCCandleTeacher,
+    type StrictCBCState,
+    type StrictZigZagLeg,
+    type StrictZigZagPivot
+} from '../mlr1/teachers/StrictCBCCore';
 import { Graphics } from 'pixi.js';
 
-export const STRICT_CBC_ZIGZAG_TEACHER_VERSION = 'StrictCBCZigZag_v1';
+export {
+    createInitialStrictCBCState,
+    stepStrictCBC,
+    stepStrictCBCWithReset,
+    STRICT_CBC_ZIGZAG_TEACHER_VERSION,
+    type StrictCBCCandle,
+    type StrictCBCCandleTeacher,
+    type StrictCBCState,
+    type StrictZigZagLeg,
+    type StrictZigZagPivot
+};
 
 export interface ConfirmedCBCEvent {
     eventId: string;
@@ -20,290 +41,6 @@ export interface ConfirmedCBCEvent {
     legDirection: 'up' | 'down';
     confirmationTimeMs: number;
     pivotTimeMs: number;
-}
-
-export interface StrictZigZagPivot {
-    id: number;
-    barIndex: number;
-    time: number;
-    price: number;
-    type: 'high' | 'low';
-    label: 'HH' | 'LH' | 'HL' | 'LL';
-    confirmedBarIndex: number;
-}
-
-export interface StrictZigZagLeg {
-    from: StrictZigZagPivot;
-    to: StrictZigZagPivot;
-    direction: 'up' | 'down';
-}
-
-/**
- * Lightweight candle interface for the pure state machine
- */
-export interface StrictCBCCandle {
-    time: number;
-    open: number;
-    high: number;
-    low: number;
-    close: number;
-}
-
-/**
- * Full internal state required to causally step the Strict CBC state machine
- */
-export interface StrictCBCState {
-    anchorHigh: number;
-    anchorLow: number;
-    isBullish: boolean;
-    phaseHigh: number;
-    phaseHighIdx: number;
-    phaseHighTime: number;
-    phaseLow: number;
-    phaseLowIdx: number;
-    phaseLowTime: number;
-    lastHighPrice: number | null;
-    lastLowPrice: number | null;
-    nextPivotId: number;
-}
-
-/**
- * Milestone 1: Point-in-Time Teacher Snapshot per candle.
- * Guaranteed zero forward lookahead or historical backfilling.
- */
-export interface StrictCBCCandleTeacher {
-    barIndex: number;
-    timestamp: number;
-    trend: 1 | -1;
-
-    anchorHigh: number;
-    anchorLow: number;
-
-    candidateType: 'high' | 'low';
-    candidatePrice: number;
-    candidateBarIndex: number;
-    candidateAgeBars: number;
-
-    confirmedPivotEvent: 1 | -1 | 0;
-    confirmedPivotId: number;                           // 0 if none
-    confirmedPivotPrice: number;                        // 0 if none
-    confirmedPivotBarIndex: number;                     // -1 if none
-    confirmedPivotConfirmedBarIndex: number;            // -1 if none
-    confirmedPivotLabel: 'HH' | 'LH' | 'HL' | 'LL' | 'NONE';
-    confirmedPivotLagBars: number;                      // 0 if none
-}
-
-/**
- * Factory for initial state on bar 0
- */
-export function createInitialStrictCBCState(candle0: StrictCBCCandle): StrictCBCState {
-    return {
-        anchorHigh: candle0.high,
-        anchorLow: candle0.low,
-        isBullish: true,
-        phaseHigh: candle0.high,
-        phaseHighIdx: 0,
-        phaseHighTime: candle0.time,
-        phaseLow: candle0.low,
-        phaseLowIdx: 0,
-        phaseLowTime: candle0.time,
-        lastHighPrice: null,
-        lastLowPrice: null,
-        nextPivotId: 1
-    };
-}
-
-/**
- * Pure Single-Bar Transition Function (Issue 2 Fix):
- * Preserves the exact order of operations:
- * 1. Checks flip condition against existing anchors.
- * 2. Updates phase extreme (allowing flip candle's own extreme to be confirmed).
- * 3. Confirms pivot and resets opposite phase on flip.
- * 4. Advances anchors on continuation or flip.
- * 5. Returns post-transition point-in-time candidate snapshot.
- */
-export function stepStrictCBC(
-    candle: StrictCBCCandle,
-    barIndex: number,
-    state: StrictCBCState
-): {
-    nextState: StrictCBCState;
-    teacher: StrictCBCCandleTeacher;
-    confirmedPivot: StrictZigZagPivot | null;
-} {
-    if (barIndex === 0) {
-        const initialState = createInitialStrictCBCState(candle);
-        return {
-            nextState: initialState,
-            teacher: {
-                barIndex: 0,
-                timestamp: candle.time,
-                trend: 1,
-                anchorHigh: candle.high,
-                anchorLow: candle.low,
-                candidateType: 'high',
-                candidatePrice: candle.high,
-                candidateBarIndex: 0,
-                candidateAgeBars: 0,
-                confirmedPivotEvent: 0,
-                confirmedPivotId: 0,
-                confirmedPivotPrice: 0,
-                confirmedPivotBarIndex: -1,
-                confirmedPivotConfirmedBarIndex: -1,
-                confirmedPivotLabel: 'NONE',
-                confirmedPivotLagBars: 0
-            },
-            confirmedPivot: null
-        };
-    }
-
-    const isBuy = candle.close > candle.open;
-    const isSell = candle.close < candle.open;
-
-    const bearishFlip = state.isBullish && isSell && (candle.close < state.anchorLow);
-    const bullishFlip = !state.isBullish && isBuy && (candle.close > state.anchorHigh);
-
-    let phaseHigh = state.phaseHigh;
-    let phaseHighIdx = state.phaseHighIdx;
-    let phaseHighTime = state.phaseHighTime;
-
-    let phaseLow = state.phaseLow;
-    let phaseLowIdx = state.phaseLowIdx;
-    let phaseLowTime = state.phaseLowTime;
-
-    // Preserved sequence: update active extreme prior to processing flip
-    if (state.isBullish) {
-        if (candle.high > phaseHigh) {
-            phaseHigh = candle.high;
-            phaseHighIdx = barIndex;
-            phaseHighTime = candle.time;
-        }
-    } else {
-        if (candle.low < phaseLow) {
-            phaseLow = candle.low;
-            phaseLowIdx = barIndex;
-            phaseLowTime = candle.time;
-        }
-    }
-
-    let isBullish = state.isBullish;
-    let lastHighPrice = state.lastHighPrice;
-    let lastLowPrice = state.lastLowPrice;
-    let nextPivotId = state.nextPivotId;
-
-    let confirmedPivot: StrictZigZagPivot | null = null;
-    let confirmedPivotEvent: 1 | -1 | 0 = 0;
-    let confirmedPivotId = 0;
-    let confirmedPivotPrice = 0;
-    let confirmedPivotBarIndex = -1;
-    let confirmedPivotConfirmedBarIndex = -1;
-    let confirmedPivotLabel: 'HH' | 'LH' | 'HL' | 'LL' | 'NONE' = 'NONE';
-    let confirmedPivotLagBars = 0;
-
-    if (bearishFlip) {
-        isBullish = false;
-        const label: 'HH' | 'LH' = (lastHighPrice === null || phaseHigh >= lastHighPrice) ? 'HH' : 'LH';
-        lastHighPrice = phaseHigh;
-
-        confirmedPivot = {
-            id: nextPivotId++,
-            barIndex: phaseHighIdx,
-            time: phaseHighTime,
-            price: phaseHigh,
-            type: 'high',
-            label,
-            confirmedBarIndex: barIndex
-        };
-
-        confirmedPivotEvent = 1;
-        confirmedPivotId = confirmedPivot.id;
-        confirmedPivotPrice = phaseHigh;
-        confirmedPivotBarIndex = phaseHighIdx;
-        confirmedPivotConfirmedBarIndex = barIndex;
-        confirmedPivotLabel = label;
-        confirmedPivotLagBars = barIndex - phaseHighIdx;
-
-        // Post-transition contraction phase begins immediately on this candle's low
-        phaseLow = candle.low;
-        phaseLowIdx = barIndex;
-        phaseLowTime = candle.time;
-    } else if (bullishFlip) {
-        isBullish = true;
-        const label: 'LL' | 'HL' = (lastLowPrice === null || phaseLow <= lastLowPrice) ? 'LL' : 'HL';
-        lastLowPrice = phaseLow;
-
-        confirmedPivot = {
-            id: nextPivotId++,
-            barIndex: phaseLowIdx,
-            time: phaseLowTime,
-            price: phaseLow,
-            type: 'low',
-            label,
-            confirmedBarIndex: barIndex
-        };
-
-        confirmedPivotEvent = -1;
-        confirmedPivotId = confirmedPivot.id;
-        confirmedPivotPrice = phaseLow;
-        confirmedPivotBarIndex = phaseLowIdx;
-        confirmedPivotConfirmedBarIndex = barIndex;
-        confirmedPivotLabel = label;
-        confirmedPivotLagBars = barIndex - phaseLowIdx;
-
-        // Post-transition expansion phase begins immediately on this candle's high
-        phaseHigh = candle.high;
-        phaseHighIdx = barIndex;
-        phaseHighTime = candle.time;
-    }
-
-    let anchorHigh = state.anchorHigh;
-    let anchorLow = state.anchorLow;
-    const validContinuation = (isBullish && candle.close > anchorHigh) || (!isBullish && candle.close < anchorLow);
-    if (validContinuation || bearishFlip || bullishFlip) {
-        anchorHigh = candle.high;
-        anchorLow = candle.low;
-    }
-
-    const candidateType: 'high' | 'low' = isBullish ? 'high' : 'low';
-    const candidatePrice = isBullish ? phaseHigh : phaseLow;
-    const candidateBarIndex = isBullish ? phaseHighIdx : phaseLowIdx;
-    const candidateAgeBars = barIndex - candidateBarIndex;
-
-    const nextState: StrictCBCState = {
-        anchorHigh,
-        anchorLow,
-        isBullish,
-        phaseHigh,
-        phaseHighIdx,
-        phaseHighTime,
-        phaseLow,
-        phaseLowIdx,
-        phaseLowTime,
-        lastHighPrice,
-        lastLowPrice,
-        nextPivotId
-    };
-
-    const teacher: StrictCBCCandleTeacher = {
-        barIndex,
-        timestamp: candle.time,
-        trend: isBullish ? 1 : -1,
-        anchorHigh,
-        anchorLow,
-        candidateType,
-        candidatePrice,
-        candidateBarIndex,
-        candidateAgeBars,
-        confirmedPivotEvent,
-        confirmedPivotId,
-        confirmedPivotPrice,
-        confirmedPivotBarIndex,
-        confirmedPivotConfirmedBarIndex,
-        confirmedPivotLabel,
-        confirmedPivotLagBars
-    };
-
-    return { nextState, teacher, confirmedPivot };
 }
 
 /**

@@ -11,7 +11,8 @@ import {
     VolatilityAdjustedMeanIndicator,
     ProtectedHighsLowsIndicator,
     DTFXStrictCBCIndicator,
-    ChronosV52SystemIndicator
+    ChronosV52SystemIndicator,
+    TemplateTeacherIndicator
 } from './plugins';
 
 export interface SavedIndicatorState {
@@ -42,6 +43,7 @@ export class IndicatorRegistry {
         else if (ind instanceof ProtectedHighsLowsIndicator) type = 'PHL_BOS_MSS';
         else if (ind instanceof DTFXStrictCBCIndicator) type = 'DTFX_STRICTCBC_ZONES';
         else if (ind instanceof ChronosV52SystemIndicator) type = 'CHRONOS_V52_SYSTEM';
+        else if (ind instanceof TemplateTeacherIndicator) type = 'TEMPLATE_TEACHER';
         else if (ind instanceof MarketStructurePullbackZonesIndicator) type = 'PULLBACK_ZONES';
         else if (ind instanceof PullbackDoubleTopBottomIndicator) type = 'MS_PULLBACK_DTDB';
 
@@ -79,6 +81,7 @@ export class IndicatorRegistry {
             case 'PHL_BOS_MSS': ind = new ProtectedHighsLowsIndicator(); break;
             case 'DTFX_STRICTCBC_ZONES': ind = new DTFXStrictCBCIndicator(); break;
             case 'CHRONOS_V52_SYSTEM': ind = new ChronosV52SystemIndicator(); break;
+            case 'TEMPLATE_TEACHER': ind = new TemplateTeacherIndicator(); break;
         }
 
         if (ind) {
