@@ -14,6 +14,7 @@ import {
     createInitialV5PHLState,
     stepPHLV5,
     type PHLV4Config,
+    type V5PHLLifecycleEvent,
     type V5PHLState
 } from '../mlr1/teachers/ProtectedHighsLowsTeacher';
 import {
@@ -25,20 +26,24 @@ import {
 } from '../mlr1/teachers/DTFXStrictCBCTeacher';
 import {
     clonePbTracker,
+    cloneStrictCbcPhlState,
     cloneSwingState,
     closeActiveTradesAsGapReset,
     computeChronosRiskSizing,
     computeChronosTradeSummary,
     createEmptyTradeSummary,
     createInitialPbTracker,
+    createInitialStrictCbcPhlState,
     createInitialSwingState,
     evaluateCausalAntiPatterns,
     finalizeActivePbZone,
     formatSwingTag,
     getUtcSessionTag,
     openTradeFromPendingSignal,
+    splitLarge5mCandleInto3Synth,
     stepActiveTradesBar,
     stepPullbackBar,
+    stepStrictCbcSingleSubBar,
     stepSwingState,
     type ChronosActiveTrade,
     type ChronosAntiPatternFlag,
@@ -46,7 +51,9 @@ import {
     type ChronosFlipBlockedReason,
     type ChronosFlipEvent,
     type ChronosHistoryTrade,
+    type ChronosLargeCandleSplitMode,
     type ChronosPendingTradeSignal,
+    type ChronosPhlPivotEngine,
     type ChronosPhlZoneRecord,
     type ChronosProtectedTrailSegment,
     type ChronosPullbackZone,
@@ -55,8 +62,10 @@ import {
     type ChronosSwingState,
     type ChronosTradeSummary,
     type ChronosZoneStatus,
-    type PullbackTrackerState
+    type PullbackTrackerState,
+    type StrictCbcPhlEngineState
 } from './chronosV52Helpers';
+import { evaluateV5BodyMitigation } from '../mlr1/pipeline/V5OutcomeContracts';
 
 export interface ChronosPhlBreakLabel {
     readonly barIndex: number;
@@ -140,6 +149,7 @@ interface StepEngineContext {
     activeTrades: ChronosActiveTrade[];
     historyTrades: ChronosHistoryTrade[];
     tradeSeq: number;
+    strictCbcPhl: StrictCbcPhlEngineState;
 }
 
 export class ChronosV52SystemIndicator extends BaseIndicator {
@@ -204,7 +214,11 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         this.layerType = 'main';
 
         this.params = [
+            { id: 'phlPivotEngine', name: '5m PHL Pivot Engine', type: 'select', value: 'StrictCBC (PB)', options: ['StrictCBC (PB)', 'Strength=8'] },
+            { id: 'largeCandleSplit', name: 'Large 5m Candle Split (Synth3)', type: 'select', value: 'Off', options: ['Off', '0.40% (Synth3)', '1.00% (Synth3)'] },
             { id: 'onlyFirstFlipPerZone', name: 'Only First Flip per PHL Zone', type: 'boolean', value: false },
+            { id: 'onlyMssS1', name: 'Only Trade S1 (MSS)', type: 'boolean', value: false },
+            { id: 'weekdayOnly', name: 'Weekday Trades Only (Mon-Fri UTC)', type: 'boolean', value: false },
             { id: 'blockExhaustionTrades', name: 'Block Exhaustion Trades (S5+)', type: 'boolean', value: true },
             { id: 'skipMssUntilBos', name: 'Skip S1 (MSS) Until BOS Confirms', type: 'boolean', value: false },
             { id: 'showActiveTrades', name: 'Show Active Trades', type: 'boolean', value: true },
@@ -341,7 +355,8 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             pendingTradeSignals: [],
             activeTrades: [],
             historyTrades: [],
-            tradeSeq: 0
+            tradeSeq: 0,
+            strictCbcPhl: createInitialStrictCbcPhlState()
         };
     }
 
@@ -410,7 +425,8 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             pendingTradeSignals: [...src.pendingTradeSignals],
             activeTrades: [...src.activeTrades],
             historyTrades: [...src.historyTrades],
-            tradeSeq: src.tradeSeq
+            tradeSeq: src.tradeSeq,
+            strictCbcPhl: cloneStrictCbcPhlState(src.strictCbcPhl)
         };
     }
 
@@ -421,12 +437,16 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         chartTfMs: number,
         phlCfg: PHLV4Config,
         dtfxCfg: DTFXStrictCBCConfig,
+        phlPivotEngine: ChronosPhlPivotEngine,
+        largeCandleSplit: ChronosLargeCandleSplitMode,
         pbOvershootTrigger: string,
         accountBalance: number,
         riskPct: number,
         slAtrMult: number,
         tpRMult: number,
         onlyFirstFlipPerZone: boolean,
+        onlyMssS1: boolean,
+        weekdayOnly: boolean,
         allowOverlappingTrades: boolean,
         censorOnPhlLegEnd: boolean,
         blockExhaustionTrades: boolean,
@@ -483,6 +503,7 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             ctx.phlFlipCounts.clear();
             ctx.phlState = createInitialV5PHLState();
             ctx.dtfxState = createInitialV5DTFXStrictCBCState();
+            ctx.strictCbcPhl = createInitialStrictCbcPhlState();
             ctx.atrState = undefined;
             ctx.vamState = undefined;
             ctx.rangeState = undefined;
@@ -528,7 +549,6 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             }
             ctx.pendingTradeSignals = [];
         } else {
-            // Open any pending trade queued from bar i - 1 at open[i] (zero lookahead)
             if (ctx.pendingTradeSignals.length > 0) {
                 for (const sig of ctx.pendingTradeSignals) {
                     if (!allowOverlappingTrades && ctx.activeTrades.length > 0) break;
@@ -547,7 +567,6 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                 ctx.pendingTradeSignals = [];
             }
 
-            // Precedence Steps 2-4: Open-gap check -> Intrabar SL-before-TP barrier check -> MFE/MAE/LiveR update
             if (ctx.activeTrades.length > 0) {
                 const stepTrades = stepActiveTradesBar({
                     activeTrades: ctx.activeTrades,
@@ -598,6 +617,445 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         ctx.latestBbValid = bbRes.isWidthValid;
         ctx.latestSessionTag = getUtcSessionTag(t);
 
+        const resolveBlockedReason = (swingCount: number): ChronosFlipBlockedReason => {
+            if (blockExhaustionTrades && swingCount >= 5) return 'EXHAUSTION_S5_PLUS';
+            if (onlyMssS1 && swingCount !== 1) return 'WAIT_FOR_S1_MSS';
+            if (skipMssUntilBos && swingCount === 1) return 'WAIT_FOR_BOS';
+            if (weekdayOnly) {
+                const utcDay = new Date(t).getUTCDay();
+                if (utcDay === 0 || utcDay === 6) return 'WEEKEND';
+            }
+            return null;
+        };
+
+        // =====================================================================
+        // ENGINE BRANCH A: StrictCBC (PB) + Optional 0.40% / 1.00% Synth3 Split
+        // =====================================================================
+        if (phlPivotEngine === 'StrictCBC (PB)') {
+            const scSt = ctx.strictCbcPhl;
+            const bucketStart = Math.floor(t / 300_000) * 300_000;
+            const incompleteBucket = scSt.formingBucket !== null && bucketStart > scSt.formingBucket.bucketStart;
+
+            if (isDisc || incompleteBucket) {
+                const gapEnd = Math.max(0, i - 1);
+                for (const az of ctx.activePhlMap.values()) {
+                    az.status = 'GAP_RESET';
+                    az.endBar = Math.max(az.startBar, gapEnd);
+                }
+                ctx.activePhlMap.clear();
+                for (const seg of ctx.activeProtTrailMap.values()) {
+                    seg.status = 'GAP_RESET';
+                    seg.endBar = Math.max(seg.startBar, gapEnd);
+                }
+                ctx.activeProtTrailMap.clear();
+                for (const dz of ctx.activeDtfxMap.values()) {
+                    dz.status = 'GAP_RESET';
+                    dz.endBar = Math.max(dz.startBar, gapEnd);
+                }
+                ctx.activeDtfxMap.clear();
+                finalizeActivePbZone(ctx.pbState, gapEnd, 'GAP_RESET', ctx.pullbackZones);
+                ctx.pbState = createInitialPbTracker();
+                ctx.swingState = createInitialSwingState();
+                ctx.phlFlipCounts.clear();
+                ctx.strictCbcPhl = createInitialStrictCbcPhlState();
+                ctx.runStartBar = i;
+                if (ctx.activeTrades.length > 0) {
+                    ctx.historyTrades.push(...closeActiveTradesAsGapReset({
+                        activeTrades: ctx.activeTrades,
+                        exitBarIndex: gapEnd,
+                        exitTimestamp: prevTimeBeforeBar > 0 ? prevTimeBeforeBar : t,
+                        exitPrice: prevCloseBeforeBar
+                    }));
+                    ctx.activeTrades = [];
+                }
+                ctx.pendingTradeSignals = [];
+            }
+
+            const curSt = ctx.strictCbcPhl;
+
+            // 1m lifecycle evaluation on active DTFX zones (BROKEN -> RETESTED -> BODY fib05 MITIGATED)
+            for (const [zId, dz] of Array.from(ctx.activeDtfxMap.entries())) {
+                const broke = dz.direction === 1 ? c < dz.bot : c > dz.top;
+                if (broke) {
+                    dz.status = 'BROKEN';
+                    dz.endBar = i;
+                    ctx.activeDtfxMap.delete(zId);
+                    continue;
+                }
+                if (h >= dz.bot && l <= dz.top && i > dz.startBar) {
+                    dz.retestBars.push(i);
+                }
+                if (i > dz.startBar) {
+                    const mit = evaluateV5BodyMitigation({
+                        zoneDirection: dz.direction === 1 ? 'bull' : 'bear',
+                        zoneTop: dz.top,
+                        zoneBot: dz.bot,
+                        fib05: dz.fib05,
+                        open: o,
+                        close: c
+                    });
+                    if (mit.mitigated) {
+                        dz.status = 'MITIGATED';
+                        dz.endBar = i;
+                        ctx.activeDtfxMap.delete(zId);
+                    }
+                }
+            }
+
+            // 1m retest tracking on active PHL zone
+            if (curSt.activePhl !== null) {
+                const ap = curSt.activePhl;
+                if (i > ap.startBar) {
+                    const touched = h >= ap.bot && l <= ap.top;
+                    const outsideNow = ap.dir === 1 ? l > ap.top : h < ap.bot;
+                    if (touched && ap.wasOutsideSinceLastEvent && i > ap.lastRetestBar) {
+                        ctx.activePhlMap.get(ap.zoneId)?.retestBars.push(i);
+                        curSt.activePhl = { ...ap, wasOutsideSinceLastEvent: false, lastRetestBar: i };
+                    } else if (outsideNow && !ap.wasOutsideSinceLastEvent) {
+                        curSt.activePhl = { ...ap, wasOutsideSinceLastEvent: true };
+                    }
+                }
+            }
+
+            // Accumulate 5m bucket (or step directly on 5m chart)
+            let completedBar: {
+                time: number;
+                open: number;
+                high: number;
+                low: number;
+                close: number;
+                peakChartBar: number;
+                troughChartBar: number;
+            } | null = null;
+
+            if (chartTfMs === 300_000) {
+                completedBar = { time: t, open: o, high: h, low: l, close: c, peakChartBar: i, troughChartBar: i };
+            } else {
+                if (curSt.formingBucket === null) {
+                    if (t === bucketStart) {
+                        curSt.formingBucket = {
+                            bucketStart,
+                            open: o,
+                            high: h,
+                            low: l,
+                            close: c,
+                            peakChartBar: i,
+                            troughChartBar: i,
+                            barCount: 1
+                        };
+                    }
+                } else if (bucketStart === curSt.formingBucket.bucketStart) {
+                    const newH = h > curSt.formingBucket.high;
+                    const newL = l < curSt.formingBucket.low;
+                    curSt.formingBucket = {
+                        bucketStart,
+                        open: curSt.formingBucket.open,
+                        high: newH ? h : curSt.formingBucket.high,
+                        low: newL ? l : curSt.formingBucket.low,
+                        close: c,
+                        peakChartBar: newH ? i : curSt.formingBucket.peakChartBar,
+                        troughChartBar: newL ? i : curSt.formingBucket.troughChartBar,
+                        barCount: curSt.formingBucket.barCount + 1
+                    };
+                } else {
+                    curSt.formingBucket = t === bucketStart
+                        ? {
+                            bucketStart,
+                            open: o,
+                            high: h,
+                            low: l,
+                            close: c,
+                            peakChartBar: i,
+                            troughChartBar: i,
+                            barCount: 1
+                        }
+                        : null;
+                }
+                if (curSt.formingBucket !== null && curSt.formingBucket.barCount === 5 && t === bucketStart + 240_000) {
+                    completedBar = {
+                        time: curSt.formingBucket.bucketStart,
+                        open: curSt.formingBucket.open,
+                        high: curSt.formingBucket.high,
+                        low: curSt.formingBucket.low,
+                        close: curSt.formingBucket.close,
+                        peakChartBar: curSt.formingBucket.peakChartBar,
+                        troughChartBar: curSt.formingBucket.troughChartBar
+                    };
+                    curSt.formingBucket = null;
+                }
+            }
+
+            if (completedBar !== null) {
+                const subCandles = splitLarge5mCandleInto3Synth({
+                    ...completedBar,
+                    splitMode: largeCandleSplit
+                });
+                const subCreatedEvents: V5PHLLifecycleEvent[] = [];
+
+                for (const sub of subCandles) {
+                    const subRes = stepStrictCbcSingleSubBar({
+                        st: curSt,
+                        sub,
+                        chartBarIdx: i,
+                        chartTimeMs: t,
+                        chartHigh: h,
+                        chartLow: l,
+                        chartClose: c
+                    });
+
+                    if (subRes.phlTerminated !== null) {
+                        const term = subRes.phlTerminated;
+                        const existingPhl = ctx.activePhlMap.get(term.zoneId);
+                        if (existingPhl) {
+                            existingPhl.status = term.status;
+                            existingPhl.endBar = i;
+                            ctx.activePhlMap.delete(term.zoneId);
+                        }
+                        const existingTrail = ctx.activeProtTrailMap.get(term.zoneId);
+                        if (existingTrail) {
+                            existingTrail.status = term.status;
+                            existingTrail.endBar = i;
+                            ctx.activeProtTrailMap.delete(term.zoneId);
+                        }
+                        for (const [dId, dz] of Array.from(ctx.activeDtfxMap.entries())) {
+                            if (dz.phlLegId === term.zoneId) {
+                                dz.status = 'LEG_ENDED';
+                                dz.endBar = Math.max(dz.startBar, i - 1);
+                                ctx.activeDtfxMap.delete(dId);
+                            }
+                        }
+                        if (censorOnPhlLegEnd && ctx.activeTrades.length > 0) {
+                            const keep: ChronosActiveTrade[] = [];
+                            const toCensor: ChronosActiveTrade[] = [];
+                            for (const tr of ctx.activeTrades) {
+                                if (tr.phlZoneId === term.zoneId) toCensor.push(tr);
+                                else keep.push(tr);
+                            }
+                            if (toCensor.length > 0) {
+                                ctx.historyTrades.push(...closeActiveTradesAsGapReset({
+                                    activeTrades: toCensor,
+                                    exitBarIndex: i,
+                                    exitTimestamp: t,
+                                    exitPrice: c
+                                }));
+                                ctx.activeTrades = keep;
+                            }
+                        }
+                    }
+
+                    if (subRes.phlCreatedInfo !== null && subRes.phlCreatedEvent !== null) {
+                        const ci = subRes.phlCreatedInfo;
+                        const mz: MutablePhlZone = {
+                            zoneId: ci.zoneId,
+                            direction: ci.dir,
+                            top: ci.top,
+                            bot: ci.bot,
+                            startBar: i,
+                            endBar: i,
+                            status: 'ACTIVE',
+                            retestBars: []
+                        };
+                        ctx.activePhlMap.set(ci.zoneId, mz);
+                        ctx.phlZones.push(mz);
+
+                        const trailSeg: MutableProtectedTrailSegment = {
+                            legId: ci.zoneId,
+                            dir: ci.dir,
+                            price: ci.protPrice,
+                            startBar: Math.max(ctx.runStartBar, Math.min(i, ci.protBar)),
+                            endBar: i,
+                            status: 'ACTIVE'
+                        };
+                        ctx.activeProtTrailMap.set(ci.zoneId, trailSeg);
+                        ctx.protectedTrailSegments.push(trailSeg);
+
+                        stepSwingState(ctx.swingState, ci.dir, ci.breakType);
+                        ctx.swingState.dir = ci.dir;
+                        ctx.swingState.count = ci.swingCount;
+
+                        ctx.phlBreakLabels.push({
+                            barIndex: i,
+                            sourceBarIndex: Math.max(ctx.runStartBar, Math.min(i, ci.sourceBar)),
+                            price: ci.brokenPrice,
+                            dir: ci.dir,
+                            breakType: ci.breakType,
+                            swingCount: ci.swingCount,
+                            isExhaustion: ci.isExhaustion
+                        });
+                        subCreatedEvents.push(subRes.phlCreatedEvent);
+                    }
+
+                    if (subRes.dtfxCreated !== null) {
+                        const dc = subRes.dtfxCreated;
+                        const dz: MutableDtfxZone = {
+                            zoneId: dc.zoneId,
+                            phlLegId: dc.phlLegId,
+                            direction: dc.dir,
+                            top: dc.top,
+                            bot: dc.bot,
+                            fib05: dc.fib05,
+                            isChoch: dc.isChoch,
+                            startBar: Math.max(ctx.runStartBar, Math.min(i, dc.startBar)),
+                            endBar: i,
+                            status: 'ACTIVE',
+                            retestBars: []
+                        };
+                        ctx.activeDtfxMap.set(dc.zoneId, dz);
+                        ctx.dtfxZones.push(dz);
+                    }
+
+                    if (subRes.flipTriggered !== null) {
+                        const fl = subRes.flipTriggered;
+                        const prevCnt = ctx.phlFlipCounts.get(fl.phlZoneId) ?? 0;
+                        const flipIdxInZone = prevCnt + 1;
+                        ctx.phlFlipCounts.set(fl.phlZoneId, flipIdxInZone);
+                        const isFirstFlip = flipIdxInZone === 1;
+                        const blockedReason = resolveBlockedReason(fl.swingCount);
+                        const isExhaustion = fl.swingCount >= 5;
+
+                        const antiFlags = evaluateCausalAntiPatterns({
+                            dir: fl.dir,
+                            high: h,
+                            low: l,
+                            close: c,
+                            atr14: atrVal,
+                            atrValid: atrVal !== null,
+                            adx14: vamRes.adx14,
+                            isAdxValid: vamRes.isAdxValid,
+                            rangePos: rangeRes.closePosition,
+                            rangeValid: rangeRes.isValid,
+                            bbWidth: bbRes.bbWidth,
+                            bbValid: bbRes.isWidthValid,
+                            phlTop: curSt.activePhl?.top ?? null,
+                            phlBot: curSt.activePhl?.bot ?? null,
+                            recentHighs: ctx.recentHighs,
+                            recentLows: ctx.recentLows,
+                            pbMode: ctx.pbState.active ? ctx.pbState.active.mode : null
+                        });
+
+                        const risk = computeChronosRiskSizing({
+                            dir: fl.dir,
+                            entryPrice: c,
+                            high: h,
+                            low: l,
+                            atr14: atrVal,
+                            slAtrMult,
+                            tpRMult,
+                            accountBalance,
+                            riskPct,
+                            antiPatternFlags: antiFlags,
+                            sessionTag: ctx.latestSessionTag,
+                            swingCount: fl.swingCount,
+                            isExhaustion
+                        });
+
+                        ctx.allFlips.push({
+                            flipId: `${fl.phlZoneId}::${fl.dtfxZoneId}::${i}`,
+                            barIndex: i,
+                            timestamp: t,
+                            dir: fl.dir,
+                            isFirstFlipForZone: isFirstFlip,
+                            flipIndexInZone: flipIdxInZone,
+                            phlZoneId: fl.phlZoneId,
+                            dtfxZoneId: fl.dtfxZoneId,
+                            entryPrice: c,
+                            zoneTop: fl.zoneTop,
+                            zoneBot: fl.zoneBot,
+                            swingCount: fl.swingCount,
+                            isExhaustion,
+                            blockedReason,
+                            sessionTag: ctx.latestSessionTag,
+                            antiPatternFlags: antiFlags,
+                            hasAntiPatternWarning: antiFlags.length > 0,
+                            risk
+                        });
+
+                        const passesExec = blockedReason === null && (!onlyFirstFlipPerZone || isFirstFlip);
+                        const canOpenOverlap = allowOverlappingTrades || (ctx.activeTrades.length === 0 && ctx.pendingTradeSignals.length === 0);
+                        if (passesExec && canOpenOverlap) {
+                            ctx.pendingTradeSignals.push({
+                                flipId: `${fl.phlZoneId}::${fl.dtfxZoneId}::${i}`,
+                                phlZoneId: fl.phlZoneId,
+                                dir: fl.dir,
+                                signalBarIndex: i,
+                                signalTimestamp: t,
+                                signalPrice: c,
+                                isFirstFlipForZone: isFirstFlip,
+                                swingCount: fl.swingCount,
+                                isExhaustion,
+                                sessionTag: ctx.latestSessionTag,
+                                antiPatternFlags: antiFlags,
+                                atrAtSignal: risk.atr14,
+                                slAtrMult,
+                                tpRMult,
+                                accountBalance,
+                                riskPct
+                            });
+                        }
+                    }
+                }
+
+                stepPullbackBar({
+                    st: ctx.pbState,
+                    barIdx: i,
+                    high: h,
+                    low: l,
+                    close: c,
+                    ohlcvData: ds.data,
+                    createdEvents: subCreatedEvents,
+                    overshootTrigger: pbOvershootTrigger,
+                    out: ctx.pullbackZones
+                });
+            } else {
+                stepPullbackBar({
+                    st: ctx.pbState,
+                    barIdx: i,
+                    high: h,
+                    low: l,
+                    close: c,
+                    ohlcvData: ds.data,
+                    createdEvents: [],
+                    overshootTrigger: pbOvershootTrigger,
+                    out: ctx.pullbackZones
+                });
+            }
+
+            ctx.teacherBarIdx++;
+            const activePhlS = curSt.activePhl;
+            const dirState: 1 | -1 | 0 = activePhlS ? activePhlS.dir : (curSt.bull === true ? 1 : curSt.bull === false ? -1 : 0);
+            this.barDirections[i] = dirState;
+            this.barSwingCounts[i] = activePhlS ? activePhlS.swingCount : (ctx.swingState.dir === dirState ? ctx.swingState.count : 0);
+
+            if (dirState !== 0) {
+                const barFlags = evaluateCausalAntiPatterns({
+                    dir: dirState,
+                    high: h,
+                    low: l,
+                    close: c,
+                    atr14: atrVal,
+                    atrValid: atrVal !== null,
+                    adx14: vamRes.adx14,
+                    isAdxValid: vamRes.isAdxValid,
+                    rangePos: rangeRes.closePosition,
+                    rangeValid: rangeRes.isValid,
+                    bbWidth: bbRes.bbWidth,
+                    bbValid: bbRes.isWidthValid,
+                    phlTop: activePhlS ? activePhlS.top : null,
+                    phlBot: activePhlS ? activePhlS.bot : null,
+                    recentHighs: ctx.recentHighs,
+                    recentLows: ctx.recentLows,
+                    pbMode: ctx.pbState.active ? ctx.pbState.active.mode : null
+                });
+                this.barAntiPatternCounts[i] = barFlags.length;
+            } else {
+                this.barAntiPatternCounts[i] = 0;
+            }
+            return;
+        }
+
+        // =====================================================================
+        // ENGINE BRANCH B: Original Strength=8 Teacher Path
+        // =====================================================================
         const phlStep = stepPHLV5(
             candle,
             ctx.teacherBarIdx,
@@ -635,6 +1093,7 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
 
         const phlCreatedEvents = [];
         const endedPhlZoneIds = new Set<string>();
+        const barShift = i - ctx.teacherBarIdx;
         for (const ev of phlStep.lifecycleEvents) {
             if (ev.eventType === 'CREATED') {
                 const dir: 1 | -1 = ev.zoneDirection === 'bull' ? 1 : -1;
@@ -658,7 +1117,6 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                 ctx.activeProtTrailMap.clear();
 
                 if (typeof ev.protectedLevelPrice === 'number' && Number.isFinite(ev.protectedLevelPrice) && ev.protectedLevelPrice > 0) {
-                    const barShift = i - ctx.teacherBarIdx;
                     const protStart = Number.isSafeInteger(ev.protectedLevelBaseBarIndex)
                         ? Math.max(ctx.runStartBar, Math.min(i, (ev.protectedLevelBaseBarIndex as number) + barShift))
                         : i;
@@ -674,10 +1132,13 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                     ctx.protectedTrailSegments.push(trailSeg);
                 }
 
+                const srcBar = Number.isSafeInteger(ev.previousLevelBaseBarIndex)
+                    ? Math.max(ctx.runStartBar, Math.min(i, (ev.previousLevelBaseBarIndex as number) + barShift))
+                    : i;
                 const sw = stepSwingState(ctx.swingState, dir, ev.breakType);
                 ctx.phlBreakLabels.push({
                     barIndex: i,
-                    sourceBarIndex: Number.isSafeInteger(ev.previousLevelBaseBarIndex) ? ev.previousLevelBaseBarIndex : i,
+                    sourceBarIndex: srcBar,
                     price: ev.previousLevelPrice,
                     dir,
                     breakType: ev.breakType,
@@ -776,7 +1237,6 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                 ctx.activeDtfxMap.set(ev.zoneId, dz);
                 ctx.dtfxZones.push(dz);
 
-                // Check 5m -> 5m flip: DTFX CREATED matching active 5m PHL direction while bar price overlaps active PHL zone
                 if (
                     activePhl !== null &&
                     ev.zoneDirection === activePhl.zoneDirection &&
@@ -810,12 +1270,7 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
 
                     const swingCount = Math.max(1, ctx.swingState.count);
                     const isExhaustion = swingCount >= 5;
-                    let blockedReason: ChronosFlipBlockedReason = null;
-                    if (blockExhaustionTrades && isExhaustion) {
-                        blockedReason = 'EXHAUSTION_S5_PLUS';
-                    } else if (skipMssUntilBos && swingCount === 1) {
-                        blockedReason = 'WAIT_FOR_BOS';
-                    }
+                    const blockedReason = resolveBlockedReason(swingCount);
 
                     const risk = computeChronosRiskSizing({
                         dir,
@@ -954,7 +1409,11 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             if (Number.isFinite(minDt)) chartTfMs = minDt;
         }
 
+        const phlPivotEngine = this.getParam<ChronosPhlPivotEngine>('phlPivotEngine', 'StrictCBC (PB)');
+        const largeCandleSplit = this.getParam<ChronosLargeCandleSplitMode>('largeCandleSplit', 'Off');
         const onlyFirstFlipPerZone = this.getParam<boolean>('onlyFirstFlipPerZone', false);
+        const onlyMssS1 = this.getParam<boolean>('onlyMssS1', false);
+        const weekdayOnly = this.getParam<boolean>('weekdayOnly', false);
         const blockExhaustionTrades = this.getParam<boolean>('blockExhaustionTrades', true);
         const skipMssUntilBos = this.getParam<boolean>('skipMssUntilBos', false);
         const showActiveTrades = this.getParam<boolean>('showActiveTrades', true);
@@ -981,7 +1440,11 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         const hash = [
             this.currentSymbol,
             chartTfMs,
+            phlPivotEngine,
+            largeCandleSplit,
             onlyFirstFlipPerZone,
+            onlyMssS1,
+            weekdayOnly,
             blockExhaustionTrades,
             skipMssUntilBos,
             showActiveTrades,
@@ -1039,7 +1502,7 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         const phlCfg = createDefaultPHLV4Config(sym, baseTfLabel, chartTfMs, '5m');
         const dtfxCfg = createDefaultV5DTFXStrictCBCMultiConfigs(sym, baseTfLabel, chartTfMs, ['5m'])[0];
 
-        const cacheKey = `${sym}:${chartTfMs}:${onlyFirstFlipPerZone}:${blockExhaustionTrades}:${skipMssUntilBos}:${allowOverlappingTrades}:${censorOnPhlLegEnd}:${pbOvershootTrigger}:${accountBalance}:${riskPct}:${slAtrMult}:${tpRMult}:${ds.data[0]}`;
+        const cacheKey = `${sym}:${chartTfMs}:${phlPivotEngine}:${largeCandleSplit}:${onlyFirstFlipPerZone}:${onlyMssS1}:${weekdayOnly}:${blockExhaustionTrades}:${skipMssUntilBos}:${allowOverlappingTrades}:${censorOnPhlLegEnd}:${pbOvershootTrigger}:${accountBalance}:${riskPct}:${slAtrMult}:${tpRMult}:${ds.data[0]}`;
         const closedTarget = len - 1;
         const closedLastTs = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6] : -1;
         const closedLastClose = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6 + 4] : -1;
@@ -1080,12 +1543,16 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                     chartTfMs,
                     phlCfg,
                     dtfxCfg,
+                    phlPivotEngine,
+                    largeCandleSplit,
                     pbOvershootTrigger,
                     accountBalance,
                     riskPct,
                     slAtrMult,
                     tpRMult,
                     onlyFirstFlipPerZone,
+                    onlyMssS1,
+                    weekdayOnly,
                     allowOverlappingTrades,
                     censorOnPhlLegEnd,
                     blockExhaustionTrades,
@@ -1107,12 +1574,16 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             chartTfMs,
             phlCfg,
             dtfxCfg,
+            phlPivotEngine,
+            largeCandleSplit,
             pbOvershootTrigger,
             accountBalance,
             riskPct,
             slAtrMult,
             tpRMult,
             onlyFirstFlipPerZone,
+            onlyMssS1,
+            weekdayOnly,
             allowOverlappingTrades,
             censorOnPhlLegEnd,
             blockExhaustionTrades,
@@ -1169,7 +1640,15 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
         this.latestAtr14 = liveCtx.latestAtr14;
 
         // Compute live/latest anti-patterns & risk snapshot
-        const lastActivePhl = liveCtx.phlState.activeZones[0] ?? null;
+        const lastActivePhl = phlPivotEngine === 'StrictCBC (PB)'
+            ? (liveCtx.strictCbcPhl.activePhl
+                ? {
+                    zoneDirection: liveCtx.strictCbcPhl.activePhl.dir === 1 ? 'bull' as const : 'bear' as const,
+                    zoneTop: liveCtx.strictCbcPhl.activePhl.top,
+                    zoneBot: liveCtx.strictCbcPhl.activePhl.bot
+                }
+                : null)
+            : (liveCtx.phlState.activeZones[0] ?? null);
         const dirForRisk: 1 | -1 | 0 =
             lastActivePhl ? (lastActivePhl.zoneDirection === 'bull' ? 1 : -1) :
             this.flips.length > 0 ? this.flips[this.flips.length - 1].dir :
@@ -1740,8 +2219,9 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                         lbl.text = `STOP NO TRADE (S5+) ${badge} ${fl.sessionTag}`;
                         lbl.tint = stopRedClr;
                         lbl.alpha = 1.0;
-                    } else if (fl.blockedReason === 'WAIT_FOR_BOS') {
-                        lbl.text = `${badge} ${formatSwingTag(fl.swingCount)} [WAIT BOS] ${fl.sessionTag}${warnTxt}`;
+                    } else if (fl.blockedReason === 'WAIT_FOR_BOS' || fl.blockedReason === 'WAIT_FOR_S1_MSS' || fl.blockedReason === 'WEEKEND') {
+                        const blk = fl.blockedReason === 'WAIT_FOR_BOS' ? 'WAIT BOS' : fl.blockedReason === 'WAIT_FOR_S1_MSS' ? 'S2+ SKIP' : 'WEEKEND';
+                        lbl.text = `${badge} ${formatSwingTag(fl.swingCount)} [${blk}] ${fl.sessionTag}${warnTxt}`;
                         lbl.tint = fl.dir === 1 ? bullClr.color : bearClr.color;
                         lbl.alpha = 0.65;
                     } else {
@@ -2009,7 +2489,13 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                 };
             }
             const tag = flipAtBar.isFirstFlipForZone ? 'A+ 1st Flip' : `Repeat Flip #${flipAtBar.flipIndexInZone}`;
-            const waitTag = flipAtBar.blockedReason === 'WAIT_FOR_BOS' ? ' [WAIT BOS]' : '';
+            const waitTag = flipAtBar.blockedReason === 'WAIT_FOR_BOS'
+                ? ' [WAIT BOS]'
+                : flipAtBar.blockedReason === 'WAIT_FOR_S1_MSS'
+                    ? ' [S2+ SKIP]'
+                    : flipAtBar.blockedReason === 'WEEKEND'
+                        ? ' [WEEKEND]'
+                        : '';
             const sizeStr = `Qty:${flipAtBar.risk.positionSize.toFixed(2)}${flipAtBar.risk.sizeDown50Pct ? ' (50%)' : ''}`;
             return {
                 label: this.name,

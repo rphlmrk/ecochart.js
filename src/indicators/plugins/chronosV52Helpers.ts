@@ -1,4 +1,6 @@
 import type { V5PHLLifecycleEvent } from '../mlr1/teachers/ProtectedHighsLowsTeacher';
+import type { StrictCBCCandle, StrictCBCState, StrictZigZagPivot } from './StrictCBCZigZagIndicator';
+import { stepStrictCBCWithReset } from '../mlr1/teachers/StrategyEventTypes';
 
 export type ChronosPbMode = 'PENDING' | 'DEEP' | 'SHALLOW';
 export type ChronosZoneStatus = 'ACTIVE' | 'BROKEN' | 'SUPERSEDED' | 'GAP_RESET';
@@ -100,7 +102,12 @@ export interface ChronosDtfxZoneRecord {
     readonly retestBars: readonly number[];
 }
 
-export type ChronosFlipBlockedReason = 'EXHAUSTION_S5_PLUS' | 'WAIT_FOR_BOS' | null;
+export type ChronosFlipBlockedReason =
+    | 'EXHAUSTION_S5_PLUS'
+    | 'WAIT_FOR_BOS'
+    | 'WAIT_FOR_S1_MSS'
+    | 'WEEKEND'
+    | null;
 
 export interface ChronosProtectedTrailSegment {
     readonly legId: string;
@@ -903,4 +910,655 @@ export function computeChronosTradeSummary(
         activeCount: activeTrades.length,
         maxDrawdownR
     };
+}
+
+export type ChronosPhlPivotEngine = 'StrictCBC (PB)' | 'Strength=8';
+export type ChronosLargeCandleSplitMode = 'Off' | '0.40% (Synth3)' | '1.00% (Synth3)';
+
+export interface StrictCbcSubCandle {
+    readonly time: number;
+    readonly open: number;
+    readonly high: number;
+    readonly low: number;
+    readonly close: number;
+    readonly peakChartBar: number;
+    readonly troughChartBar: number;
+}
+
+export interface StrictCbcFormingBucket {
+    readonly bucketStart: number;
+    readonly open: number;
+    readonly high: number;
+    readonly low: number;
+    readonly close: number;
+    readonly peakChartBar: number;
+    readonly troughChartBar: number;
+    readonly barCount: number;
+}
+
+export interface StrictCbcPhlLegActive {
+    readonly zoneId: string;
+    readonly dir: 1 | -1;
+    readonly top: number;
+    readonly bot: number;
+    readonly startBar: number;
+    readonly swingCount: number;
+    readonly wasOutsideSinceLastEvent: boolean;
+    readonly lastRetestBar: number;
+}
+
+export interface StrictCbcPhlEngineState {
+    phlCbcState: StrictCBCState | null;
+    phlPrevPivot: StrictZigZagPivot | null;
+    phlSubIdx: number;
+    phlPhaseHighBar: number;
+    phlPhaseLowBar: number;
+    bull: boolean | null;
+    ph: { price: number; barIndex: number } | null;
+    pl: { price: number; barIndex: number } | null;
+    pbFromHigh: { price: number | null; valid: boolean };
+    pbFromLow: { price: number | null; valid: boolean };
+    lastHigh: { price: number; barIndex: number } | null;
+    lastLow: { price: number; barIndex: number } | null;
+    trackHigh: { price: number; barIndex: number } | null;
+    trackLow: { price: number; barIndex: number } | null;
+    activePhl: StrictCbcPhlLegActive | null;
+    zoneSeq: number;
+
+    dtfxCbcState: StrictCBCState | null;
+    dtfxPrevPivot: StrictZigZagPivot | null;
+    dtfxSubIdx: number;
+    dtfxPhaseHighBar: number;
+    dtfxPhaseLowBar: number;
+    dtfxZoneSeq: number;
+    legT: { price: number; barIndex: number } | null;
+    legB: { price: number; barIndex: number } | null;
+    legDir: 1 | -1 | 0;
+    legTDir: 1 | -1 | 0;
+    legBosUpCheck: boolean;
+    legBosDownCheck: boolean;
+    legPhaseHigh: number | null;
+    legPhaseLow: number | null;
+    prevSubClose: number | null;
+
+    formingBucket: StrictCbcFormingBucket | null;
+}
+
+export function createInitialStrictCbcPhlState(): StrictCbcPhlEngineState {
+    return {
+        phlCbcState: null,
+        phlPrevPivot: null,
+        phlSubIdx: 0,
+        phlPhaseHighBar: 0,
+        phlPhaseLowBar: 0,
+        bull: null,
+        ph: null,
+        pl: null,
+        pbFromHigh: { price: null, valid: false },
+        pbFromLow: { price: null, valid: false },
+        lastHigh: null,
+        lastLow: null,
+        trackHigh: null,
+        trackLow: null,
+        activePhl: null,
+        zoneSeq: 0,
+        dtfxCbcState: null,
+        dtfxPrevPivot: null,
+        dtfxSubIdx: 0,
+        dtfxPhaseHighBar: 0,
+        dtfxPhaseLowBar: 0,
+        dtfxZoneSeq: 0,
+        legT: null,
+        legB: null,
+        legDir: 0,
+        legTDir: 0,
+        legBosUpCheck: false,
+        legBosDownCheck: false,
+        legPhaseHigh: null,
+        legPhaseLow: null,
+        prevSubClose: null,
+        formingBucket: null
+    };
+}
+
+export function cloneStrictCbcPhlState(src: StrictCbcPhlEngineState): StrictCbcPhlEngineState {
+    return {
+        phlCbcState: src.phlCbcState ? { ...src.phlCbcState } : null,
+        phlPrevPivot: src.phlPrevPivot ? { ...src.phlPrevPivot } : null,
+        phlSubIdx: src.phlSubIdx,
+        phlPhaseHighBar: src.phlPhaseHighBar,
+        phlPhaseLowBar: src.phlPhaseLowBar,
+        bull: src.bull,
+        ph: src.ph ? { ...src.ph } : null,
+        pl: src.pl ? { ...src.pl } : null,
+        pbFromHigh: { ...src.pbFromHigh },
+        pbFromLow: { ...src.pbFromLow },
+        lastHigh: src.lastHigh ? { ...src.lastHigh } : null,
+        lastLow: src.lastLow ? { ...src.lastLow } : null,
+        trackHigh: src.trackHigh ? { ...src.trackHigh } : null,
+        trackLow: src.trackLow ? { ...src.trackLow } : null,
+        activePhl: src.activePhl ? { ...src.activePhl } : null,
+        zoneSeq: src.zoneSeq,
+        dtfxCbcState: src.dtfxCbcState ? { ...src.dtfxCbcState } : null,
+        dtfxPrevPivot: src.dtfxPrevPivot ? { ...src.dtfxPrevPivot } : null,
+        dtfxSubIdx: src.dtfxSubIdx,
+        dtfxPhaseHighBar: src.dtfxPhaseHighBar,
+        dtfxPhaseLowBar: src.dtfxPhaseLowBar,
+        dtfxZoneSeq: src.dtfxZoneSeq,
+        legT: src.legT ? { ...src.legT } : null,
+        legB: src.legB ? { ...src.legB } : null,
+        legDir: src.legDir,
+        legTDir: src.legTDir,
+        legBosUpCheck: src.legBosUpCheck,
+        legBosDownCheck: src.legBosDownCheck,
+        legPhaseHigh: src.legPhaseHigh,
+        legPhaseLow: src.legPhaseLow,
+        prevSubClose: src.prevSubClose,
+        formingBucket: src.formingBucket ? { ...src.formingBucket } : null
+    };
+}
+
+export function splitLarge5mCandleInto3Synth(params: {
+    readonly time: number;
+    readonly open: number;
+    readonly high: number;
+    readonly low: number;
+    readonly close: number;
+    readonly peakChartBar: number;
+    readonly troughChartBar: number;
+    readonly splitMode: ChronosLargeCandleSplitMode;
+}): readonly StrictCbcSubCandle[] {
+    const { time, open, high, low, close, peakChartBar, troughChartBar, splitMode } = params;
+    const minPct = splitMode === '0.40% (Synth3)' ? 0.0040 : splitMode === '1.00% (Synth3)' ? 0.0100 : Infinity;
+    const rngPct = open > 0 ? (high - low) / open : 0;
+
+    if (rngPct < minPct) {
+        return [{ time, open, high, low, close, peakChartBar, troughChartBar }];
+    }
+
+    if (close >= open) {
+        const step = (close - open) / 3;
+        const m1 = open + step;
+        const m2 = open + 2 * step;
+        return [
+            { time, open, high: Math.max(open, m1), low, close: m1, peakChartBar, troughChartBar },
+            { time, open: m1, high: Math.max(m1, m2), low: Math.min(m1, m2), close: m2, peakChartBar, troughChartBar },
+            { time, open: m2, high, low: Math.min(m2, close), close, peakChartBar, troughChartBar }
+        ];
+    }
+
+    const step = (open - close) / 3;
+    const m1 = open - step;
+    const m2 = open - 2 * step;
+    return [
+        { time, open, high, low: Math.min(open, m1), close: m1, peakChartBar, troughChartBar },
+        { time, open: m1, high: Math.max(m1, m2), low: Math.min(m1, m2), close: m2, peakChartBar, troughChartBar },
+        { time, open: m2, high: Math.max(m2, close), low, close, peakChartBar, troughChartBar }
+    ];
+}
+
+export function stepStrictCbcSingleSubBar(params: {
+    readonly st: StrictCbcPhlEngineState;
+    readonly sub: StrictCbcSubCandle;
+    readonly chartBarIdx: number;
+    readonly chartTimeMs: number;
+    readonly chartHigh: number;
+    readonly chartLow: number;
+    readonly chartClose: number;
+}): {
+    readonly phlCreatedEvent: V5PHLLifecycleEvent | null;
+    readonly phlTerminated: { readonly zoneId: string; readonly status: 'BROKEN' | 'SUPERSEDED' } | null;
+    readonly phlCreatedInfo: {
+        readonly zoneId: string;
+        readonly dir: 1 | -1;
+        readonly top: number;
+        readonly bot: number;
+        readonly breakType: 'BOS' | 'MSS';
+        readonly brokenPrice: number;
+        readonly sourceBar: number;
+        readonly protPrice: number;
+        readonly protBar: number;
+        readonly swingCount: number;
+        readonly isExhaustion: boolean;
+    } | null;
+    readonly dtfxCreated: {
+        readonly zoneId: string;
+        readonly phlLegId: string;
+        readonly dir: 1 | -1;
+        readonly top: number;
+        readonly bot: number;
+        readonly fib05: number;
+        readonly isChoch: boolean;
+        readonly startBar: number;
+    } | null;
+    readonly flipTriggered: {
+        readonly phlZoneId: string;
+        readonly dtfxZoneId: string;
+        readonly dir: 1 | -1;
+        readonly zoneTop: number;
+        readonly zoneBot: number;
+        readonly swingCount: number;
+    } | null;
+} {
+    const { st, sub, chartBarIdx, chartTimeMs, chartHigh, chartLow, chartClose } = params;
+    const candle: StrictCBCCandle = {
+        time: sub.time,
+        open: sub.open,
+        high: sub.high,
+        low: sub.low,
+        close: sub.close
+    };
+
+    // 1. Step StrictCBC for PHL pivots (with useValidPullbacks = true)
+    const phlIdx = st.phlSubIdx;
+    const phlCbcRes = stepStrictCBCWithReset(candle, phlIdx, st.phlCbcState, st.phlPrevPivot, phlIdx === 0);
+    st.phlCbcState = phlCbcRes.nextState;
+    if (phlCbcRes.confirmedPivot) st.phlPrevPivot = phlCbcRes.confirmedPivot;
+    st.phlSubIdx = phlIdx + 1;
+
+    if (st.phlCbcState.phaseHighIdx === phlIdx) st.phlPhaseHighBar = sub.peakChartBar;
+    if (st.phlCbcState.phaseLowIdx === phlIdx) st.phlPhaseLowBar = sub.troughChartBar;
+
+    const pivP = phlCbcRes.confirmedPivot;
+    if (pivP) {
+        if (pivP.type === 'low') {
+            const pBar = pivP.barIndex === phlIdx ? sub.troughChartBar : st.phlPhaseLowBar;
+            st.phlPhaseHighBar = sub.peakChartBar;
+            if (st.pl === null) {
+                st.pl = { price: pivP.price, barIndex: pBar };
+                st.pbFromLow = { price: sub.high, valid: false };
+                if (st.lastLow === null || pivP.price < st.lastLow.price) {
+                    st.lastLow = { price: pivP.price, barIndex: pBar };
+                }
+            }
+            const pbOk = st.pbFromHigh.valid;
+            const replaceLow =
+                st.trackLow === null ||
+                pivP.price < st.trackLow.price ||
+                (st.lastHigh !== null && (st.trackLow === null || st.lastHigh.barIndex >= st.trackLow.barIndex));
+            if (replaceLow && pbOk) {
+                st.trackLow = { price: pivP.price, barIndex: pBar };
+            }
+        } else {
+            const pBar = pivP.barIndex === phlIdx ? sub.peakChartBar : st.phlPhaseHighBar;
+            st.phlPhaseLowBar = sub.troughChartBar;
+            if (st.ph === null) {
+                st.ph = { price: pivP.price, barIndex: pBar };
+                st.pbFromHigh = { price: sub.low, valid: false };
+                if (st.lastHigh === null || pivP.price > st.lastHigh.price) {
+                    st.lastHigh = { price: pivP.price, barIndex: pBar };
+                }
+            }
+            const pbOk = st.pbFromLow.valid;
+            const replaceHigh =
+                st.trackHigh === null ||
+                pivP.price > st.trackHigh.price ||
+                (st.lastLow !== null && (st.trackHigh === null || st.lastLow.barIndex >= st.trackHigh.barIndex));
+            if (replaceHigh && pbOk) {
+                st.trackHigh = { price: pivP.price, barIndex: pBar };
+            }
+        }
+    }
+
+    if (st.pbFromHigh.price !== null && !st.pbFromHigh.valid && sub.close < st.pbFromHigh.price) {
+        st.pbFromHigh.valid = true;
+    }
+    if (st.pbFromLow.price !== null && !st.pbFromLow.valid && sub.close > st.pbFromLow.price) {
+        st.pbFromLow.valid = true;
+    }
+
+    let phlTerminated: { zoneId: string; status: 'BROKEN' | 'SUPERSEDED' } | null = null;
+    if (st.activePhl !== null) {
+        const broke = st.activePhl.dir === 1
+            ? sub.close < st.activePhl.bot
+            : sub.close > st.activePhl.top;
+        if (broke) {
+            phlTerminated = { zoneId: st.activePhl.zoneId, status: 'BROKEN' };
+            st.activePhl = null;
+            st.legT = null;
+            st.legB = null;
+            st.legDir = 0;
+            st.legTDir = 0;
+            st.legBosUpCheck = false;
+            st.legBosDownCheck = false;
+            st.legPhaseHigh = null;
+            st.legPhaseLow = null;
+        }
+    }
+
+    let phlCreatedEvent: V5PHLLifecycleEvent | null = null;
+    let phlCreatedInfo: {
+        zoneId: string;
+        dir: 1 | -1;
+        top: number;
+        bot: number;
+        breakType: 'BOS' | 'MSS';
+        brokenPrice: number;
+        sourceBar: number;
+        protPrice: number;
+        protBar: number;
+        swingCount: number;
+        isExhaustion: boolean;
+    } | null = null;
+
+    const phPre = st.ph;
+    const plPre = st.pl;
+    if (phPre !== null && sub.close > phPre.price) {
+        const isBos = st.bull === true;
+        st.bull = true;
+        st.ph = null;
+        st.pl = null;
+        if (st.trackLow !== null) {
+            st.pl = { ...st.trackLow };
+            st.lastHigh = null;
+            const zoneTop = phPre.price;
+            const zoneBot = st.pl.price;
+            if (zoneTop > zoneBot) {
+                if (st.activePhl !== null) {
+                    phlTerminated = { zoneId: st.activePhl.zoneId, status: 'SUPERSEDED' };
+                }
+                st.zoneSeq++;
+                const zoneId = `CBC_PHL_5m_BULL_${st.zoneSeq}_${chartTimeMs}`;
+                const swingCount = isBos && st.activePhl?.dir === 1
+                    ? Math.min(6, st.activePhl.swingCount + 1)
+                    : 1;
+                const breakType: 'BOS' | 'MSS' = isBos ? 'BOS' : 'MSS';
+                st.activePhl = {
+                    zoneId,
+                    dir: 1,
+                    top: zoneTop,
+                    bot: zoneBot,
+                    startBar: chartBarIdx,
+                    swingCount,
+                    wasOutsideSinceLastEvent: chartClose > zoneTop,
+                    lastRetestBar: -1
+                };
+                phlCreatedInfo = {
+                    zoneId,
+                    dir: 1,
+                    top: zoneTop,
+                    bot: zoneBot,
+                    breakType,
+                    brokenPrice: phPre.price,
+                    sourceBar: phPre.barIndex,
+                    protPrice: st.pl.price,
+                    protBar: st.pl.barIndex,
+                    swingCount,
+                    isExhaustion: swingCount >= 5
+                };
+                phlCreatedEvent = {
+                    lifecycleId: `${zoneId}:CREATED:${chartBarIdx}`,
+                    zoneId,
+                    symbol: 'SOLUSDT',
+                    source: 'PHL',
+                    zoneTimeframe: '5m',
+                    zoneSide: 'PHL_BUY_ZONE',
+                    zoneDirection: 'bull',
+                    eventType: 'CREATED',
+                    eventDirection: 'bull',
+                    zoneActivity: 'ACTIVE',
+                    eventRole: 'ZONE_LIFECYCLE',
+                    outcomeEligible: false,
+                    retestCount: 0,
+                    retestEpisodeId: null,
+                    zoneTop,
+                    zoneBot,
+                    createdSourceTimestamp: chartTimeMs,
+                    createdConfirmationTimestamp: chartTimeMs,
+                    confirmationTimestamp: chartTimeMs,
+                    createdBaseBarIndex: chartBarIdx,
+                    confirmationBaseBarIndex: chartBarIdx,
+                    createdNativeBarIndex: phlIdx,
+                    confirmationNativeBarIndex: phlIdx,
+                    zoneAgeBaseBars: 0,
+                    zoneAgeNativeBars: 0,
+                    touchDepthNormRaw: null,
+                    touchDepthNormClamped: null,
+                    closeDepthNormRaw: 0,
+                    closeDepthNormClamped: 0,
+                    atr14Valid: true,
+                    zoneWidthAtr: null,
+                    supersededByZoneId: null,
+                    phlLegId: null,
+                    breakType,
+                    previousLevelPrice: phPre.price,
+                    previousLevelBaseBarIndex: phPre.barIndex,
+                    previousLevelTimestamp: chartTimeMs,
+                    protectedLevelPrice: st.pl.price,
+                    protectedLevelBaseBarIndex: st.pl.barIndex,
+                    protectedLevelTimestamp: chartTimeMs,
+                    touchExtremePrice: null,
+                    eventClosePrice: sub.close
+                };
+                st.legT = null;
+                st.legB = null;
+                st.legDir = 0;
+                st.legTDir = 0;
+                st.legBosUpCheck = false;
+                st.legBosDownCheck = false;
+                st.legPhaseHigh = null;
+                st.legPhaseLow = null;
+            }
+        }
+    } else if (plPre !== null && sub.close < plPre.price) {
+        const isBos = st.bull === false;
+        st.bull = false;
+        st.ph = null;
+        st.pl = null;
+        if (st.trackHigh !== null) {
+            st.ph = { ...st.trackHigh };
+            st.lastLow = null;
+            const zoneTop = st.ph.price;
+            const zoneBot = plPre.price;
+            if (zoneTop > zoneBot) {
+                if (st.activePhl !== null) {
+                    phlTerminated = { zoneId: st.activePhl.zoneId, status: 'SUPERSEDED' };
+                }
+                st.zoneSeq++;
+                const zoneId = `CBC_PHL_5m_BEAR_${st.zoneSeq}_${chartTimeMs}`;
+                const swingCount = isBos && st.activePhl?.dir === -1
+                    ? Math.min(6, st.activePhl.swingCount + 1)
+                    : 1;
+                const breakType: 'BOS' | 'MSS' = isBos ? 'BOS' : 'MSS';
+                st.activePhl = {
+                    zoneId,
+                    dir: -1,
+                    top: zoneTop,
+                    bot: zoneBot,
+                    startBar: chartBarIdx,
+                    swingCount,
+                    wasOutsideSinceLastEvent: chartClose < zoneBot,
+                    lastRetestBar: -1
+                };
+                phlCreatedInfo = {
+                    zoneId,
+                    dir: -1,
+                    top: zoneTop,
+                    bot: zoneBot,
+                    breakType,
+                    brokenPrice: plPre.price,
+                    sourceBar: plPre.barIndex,
+                    protPrice: st.ph.price,
+                    protBar: st.ph.barIndex,
+                    swingCount,
+                    isExhaustion: swingCount >= 5
+                };
+                phlCreatedEvent = {
+                    lifecycleId: `${zoneId}:CREATED:${chartBarIdx}`,
+                    zoneId,
+                    symbol: 'SOLUSDT',
+                    source: 'PHL',
+                    zoneTimeframe: '5m',
+                    zoneSide: 'PHL_SELL_ZONE',
+                    zoneDirection: 'bear',
+                    eventType: 'CREATED',
+                    eventDirection: 'bear',
+                    zoneActivity: 'ACTIVE',
+                    eventRole: 'ZONE_LIFECYCLE',
+                    outcomeEligible: false,
+                    retestCount: 0,
+                    retestEpisodeId: null,
+                    zoneTop,
+                    zoneBot,
+                    createdSourceTimestamp: chartTimeMs,
+                    createdConfirmationTimestamp: chartTimeMs,
+                    confirmationTimestamp: chartTimeMs,
+                    createdBaseBarIndex: chartBarIdx,
+                    confirmationBaseBarIndex: chartBarIdx,
+                    createdNativeBarIndex: phlIdx,
+                    confirmationNativeBarIndex: phlIdx,
+                    zoneAgeBaseBars: 0,
+                    zoneAgeNativeBars: 0,
+                    touchDepthNormRaw: null,
+                    touchDepthNormClamped: null,
+                    closeDepthNormRaw: 0,
+                    closeDepthNormClamped: 0,
+                    atr14Valid: true,
+                    zoneWidthAtr: null,
+                    supersededByZoneId: null,
+                    phlLegId: null,
+                    breakType,
+                    previousLevelPrice: plPre.price,
+                    previousLevelBaseBarIndex: plPre.barIndex,
+                    previousLevelTimestamp: chartTimeMs,
+                    protectedLevelPrice: st.ph.price,
+                    protectedLevelBaseBarIndex: st.ph.barIndex,
+                    protectedLevelTimestamp: chartTimeMs,
+                    touchExtremePrice: null,
+                    eventClosePrice: sub.close
+                };
+                st.legT = null;
+                st.legB = null;
+                st.legDir = 0;
+                st.legTDir = 0;
+                st.legBosUpCheck = false;
+                st.legBosDownCheck = false;
+                st.legPhaseHigh = null;
+                st.legPhaseLow = null;
+            }
+        }
+    }
+
+    // 2. Step continuous StrictCBC for leg-scoped 5m DTFX (Decision 3C)
+    const dtfxIdx = st.dtfxSubIdx;
+    const dtfxCbcRes = stepStrictCBCWithReset(candle, dtfxIdx, st.dtfxCbcState, st.dtfxPrevPivot, dtfxIdx === 0);
+    st.dtfxCbcState = dtfxCbcRes.nextState;
+    if (dtfxCbcRes.confirmedPivot) st.dtfxPrevPivot = dtfxCbcRes.confirmedPivot;
+    st.dtfxSubIdx = dtfxIdx + 1;
+
+    if (st.dtfxCbcState.phaseHighIdx === dtfxIdx) st.dtfxPhaseHighBar = sub.peakChartBar;
+    if (st.dtfxCbcState.phaseLowIdx === dtfxIdx) st.dtfxPhaseLowBar = sub.troughChartBar;
+
+    let dtfxCreated: {
+        zoneId: string;
+        phlLegId: string;
+        dir: 1 | -1;
+        top: number;
+        bot: number;
+        fib05: number;
+        isChoch: boolean;
+        startBar: number;
+    } | null = null;
+    let flipTriggered: {
+        phlZoneId: string;
+        dtfxZoneId: string;
+        dir: 1 | -1;
+        zoneTop: number;
+        zoneBot: number;
+        swingCount: number;
+    } | null = null;
+
+    const pivD = dtfxCbcRes.confirmedPivot;
+    if (pivD) {
+        if (pivD.type === 'high') {
+            const dBar = pivD.barIndex === dtfxIdx ? sub.peakChartBar : st.dtfxPhaseHighBar;
+            st.dtfxPhaseLowBar = sub.troughChartBar;
+            if (st.activePhl !== null && dBar >= st.activePhl.startBar) {
+                st.legT = { price: pivD.price, barIndex: dBar };
+                st.legBosUpCheck = true;
+                st.legDir = -1;
+            }
+        } else {
+            const dBar = pivD.barIndex === dtfxIdx ? sub.troughChartBar : st.dtfxPhaseLowBar;
+            st.dtfxPhaseHighBar = sub.peakChartBar;
+            if (st.activePhl !== null && dBar >= st.activePhl.startBar) {
+                st.legB = { price: pivD.price, barIndex: dBar };
+                st.legBosDownCheck = true;
+                st.legDir = 1;
+            }
+        }
+    }
+
+    if (st.activePhl !== null) {
+        st.legPhaseHigh = st.legPhaseHigh === null ? sub.high : Math.max(st.legPhaseHigh, sub.high);
+        st.legPhaseLow = st.legPhaseLow === null ? sub.low : Math.min(st.legPhaseLow, sub.low);
+
+        if (dtfxIdx > 0 && st.prevSubClose !== null) {
+            const xUp = st.legT !== null && st.prevSubClose <= st.legT.price && sub.close > st.legT.price;
+            const xDn = st.legB !== null && st.prevSubClose >= st.legB.price && sub.close < st.legB.price;
+            const cUp = xUp && st.legTDir <= 0;
+            const cDn = xDn && st.legTDir >= 0;
+            if (cUp) st.legTDir = 1;
+            if (cDn) st.legTDir = -1;
+            const bUp = xUp && st.legBosUpCheck && st.legTDir >= 0;
+            const bDn = xDn && st.legBosDownCheck && st.legTDir <= 0;
+
+            if ((bUp || cUp) && st.legT !== null) {
+                st.legBosUpCheck = false;
+                const zBot = st.legDir === -1 ? st.legPhaseLow : (st.legB !== null ? st.legB.price : st.legPhaseLow);
+                if (zBot !== null && st.legT.price > zBot) {
+                    st.dtfxZoneSeq++;
+                    const dZoneId = `CBC_DTFX_5m_BULL_${st.dtfxZoneSeq}_${chartTimeMs}`;
+                    const top = st.legT.price;
+                    dtfxCreated = {
+                        zoneId: dZoneId,
+                        phlLegId: st.activePhl.zoneId,
+                        dir: 1,
+                        top,
+                        bot: zBot,
+                        fib05: zBot + (top - zBot) * 0.5,
+                        isChoch: cUp,
+                        startBar: st.legT.barIndex
+                    };
+                }
+            } else if ((bDn || cDn) && st.legB !== null) {
+                st.legBosDownCheck = false;
+                const zTop = st.legDir === 1 ? st.legPhaseHigh : (st.legT !== null ? st.legT.price : st.legPhaseHigh);
+                if (zTop !== null && zTop > st.legB.price) {
+                    st.dtfxZoneSeq++;
+                    const dZoneId = `CBC_DTFX_5m_BEAR_${st.dtfxZoneSeq}_${chartTimeMs}`;
+                    const bot = st.legB.price;
+                    dtfxCreated = {
+                        zoneId: dZoneId,
+                        phlLegId: st.activePhl.zoneId,
+                        dir: -1,
+                        top: zTop,
+                        bot,
+                        fib05: zTop - (zTop - bot) * 0.5,
+                        isChoch: cDn,
+                        startBar: st.legB.barIndex
+                    };
+                }
+            }
+
+            if (
+                dtfxCreated !== null &&
+                dtfxCreated.dir === st.activePhl.dir &&
+                chartHigh >= st.activePhl.bot &&
+                chartLow <= st.activePhl.top
+            ) {
+                flipTriggered = {
+                    phlZoneId: st.activePhl.zoneId,
+                    dtfxZoneId: dtfxCreated.zoneId,
+                    dir: dtfxCreated.dir,
+                    zoneTop: dtfxCreated.top,
+                    zoneBot: dtfxCreated.bot,
+                    swingCount: st.activePhl.swingCount
+                };
+            }
+        }
+    }
+
+    st.prevSubClose = sub.close;
+    return { phlCreatedEvent, phlTerminated, phlCreatedInfo, dtfxCreated, flipTriggered };
 }

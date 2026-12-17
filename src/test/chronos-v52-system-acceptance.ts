@@ -264,6 +264,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
 
             const ind = new ChronosV52SystemIndicator();
             ind.currentSymbol = 'SOLUSDT';
+            ind.updateParams({ phlPivotEngine: 'Strength=8' });
             ind.calculate(ds);
             assert(ind.isSupportedTimeframe === true, `Expected tfMs=${tfMs} supported`);
 
@@ -697,6 +698,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         dsWave.setAll(wave.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
 
         const seqInd = new ChronosV52SystemIndicator();
+        seqInd.updateParams({ phlPivotEngine: 'Strength=8' });
         seqInd.calculate(dsWave);
         assert(seqInd.allFlips.length > 0, 'Expected flips on 1600-bar wave for trade test');
         assert(seqInd.historyTrades.length + seqInd.activeTrades.length > 0, 'Expected at least 1 trade opened on 1600-bar wave');
@@ -720,7 +722,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
 
         // allowOverlappingTrades = true & onlyFirstFlipPerZone = true checks
         const overlapInd = new ChronosV52SystemIndicator();
-        overlapInd.updateParams({ allowOverlappingTrades: true });
+        overlapInd.updateParams({ phlPivotEngine: 'Strength=8', allowOverlappingTrades: true });
         overlapInd.calculate(dsWave);
         assert(
             overlapInd.historyTrades.length + overlapInd.activeTrades.length >= seqInd.historyTrades.length + seqInd.activeTrades.length,
@@ -728,14 +730,14 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         );
 
         const firstOnlyInd = new ChronosV52SystemIndicator();
-        firstOnlyInd.updateParams({ onlyFirstFlipPerZone: true, allowOverlappingTrades: true });
+        firstOnlyInd.updateParams({ phlPivotEngine: 'Strength=8', onlyFirstFlipPerZone: true, allowOverlappingTrades: true });
         firstOnlyInd.calculate(dsWave);
         const combinedFirst = [...firstOnlyInd.historyTrades, ...firstOnlyInd.activeTrades];
         assert(combinedFirst.every(t => t.isFirstFlipForZone), 'onlyFirstFlipPerZone=true must only open first-flip trades');
 
         // censorOnPhlLegEnd = true closes trades early vs false
         const censorInd = new ChronosV52SystemIndicator();
-        censorInd.updateParams({ censorOnPhlLegEnd: true, allowOverlappingTrades: true });
+        censorInd.updateParams({ phlPivotEngine: 'Strength=8', censorOnPhlLegEnd: true, allowOverlappingTrades: true });
         censorInd.calculate(dsWave);
         if (overlapInd.historyTrades.length > 0) {
             const uncensoredGap = overlapInd.historyTrades.filter(t => t.status === 'GAP_RESET').length;
@@ -750,6 +752,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
             const dsPrev = new DataStore(prefix.length + 5);
             dsPrev.setAll(prefix.slice(0, prefix.length - 1).map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
             const livePreviewInd = new ChronosV52SystemIndicator();
+            livePreviewInd.updateParams({ phlPivotEngine: 'Strength=8' });
             livePreviewInd.update(dsPrev, true);
 
             const sigCandle = prefix[prefix.length - 1];
@@ -774,6 +777,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
             livePreviewInd.update(dsPrev, true);
 
             const freshNextInd = new ChronosV52SystemIndicator();
+            freshNextInd.updateParams({ phlPivotEngine: 'Strength=8' });
             freshNextInd.calculate(dsPrev);
             assert(
                 livePreviewInd.activeTrades.length === freshNextInd.activeTrades.length &&
@@ -793,7 +797,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         const dsGap = new DataStore(gapCombined.length);
         dsGap.setAll(gapCombined.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
         const gapTradeInd = new ChronosV52SystemIndicator();
-        gapTradeInd.updateParams({ allowOverlappingTrades: true });
+        gapTradeInd.updateParams({ phlPivotEngine: 'Strength=8', allowOverlappingTrades: true });
         gapTradeInd.calculate(dsGap);
         for (const gt of gapTradeInd.historyTrades.filter(t => t.status === 'GAP_RESET')) {
             assert(gt.exitBarIndex < gapPre.length, `GAP_RESET trade exitBarIndex (${gt.exitBarIndex}) must precede gap bar (${gapPre.length})`);
@@ -850,7 +854,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         dsTrend.setAll(trend.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
 
         const indDefault = new ChronosV52SystemIndicator();
-        indDefault.updateParams({ allowOverlappingTrades: true });
+        indDefault.updateParams({ phlPivotEngine: 'Strength=8', allowOverlappingTrades: true });
         indDefault.calculate(dsTrend);
 
         assert(
@@ -878,7 +882,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
 
         // When blockExhaustionTrades=false, S5+ flips are unblocked and open trades
         const indAllowS5 = new ChronosV52SystemIndicator();
-        indAllowS5.updateParams({ blockExhaustionTrades: false, allowOverlappingTrades: true });
+        indAllowS5.updateParams({ phlPivotEngine: 'Strength=8', blockExhaustionTrades: false, allowOverlappingTrades: true });
         indAllowS5.calculate(dsTrend);
         assert(
             indAllowS5.allFlips.filter(f => f.swingCount >= 5).every(f => f.blockedReason === null),
@@ -895,7 +899,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         assert(s1FlipsExist, 'Expected S1 (MSS) flips in trend dataset for skipMssUntilBos verification');
 
         const indSkipMss = new ChronosV52SystemIndicator();
-        indSkipMss.updateParams({ skipMssUntilBos: true, allowOverlappingTrades: true });
+        indSkipMss.updateParams({ phlPivotEngine: 'Strength=8', skipMssUntilBos: true, allowOverlappingTrades: true });
         indSkipMss.calculate(dsTrend);
 
         const s1FlipsSkipped = indSkipMss.allFlips.filter(f => f.swingCount === 1);
@@ -972,7 +976,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         );
 
         const indNoProt = new ChronosV52SystemIndicator();
-        indNoProt.updateParams({ allowOverlappingTrades: true, showProtectedLine: false });
+        indNoProt.updateParams({ phlPivotEngine: 'Strength=8', allowOverlappingTrades: true, showProtectedLine: false });
         indNoProt.calculate(dsTrend);
         const spyNoProt = new GraphicsSpy();
         indNoProt.render(mockRendererAll, layout, spyNoProt as any);
@@ -982,7 +986,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         );
 
         const indNoArrows = new ChronosV52SystemIndicator();
-        indNoArrows.updateParams({ allowOverlappingTrades: true, showDirectionSignals: false });
+        indNoArrows.updateParams({ phlPivotEngine: 'Strength=8', allowOverlappingTrades: true, showDirectionSignals: false });
         indNoArrows.calculate(dsTrend);
         const spyNoArrows = new GraphicsSpy();
         indNoArrows.render(mockRendererAll, layout, spyNoArrows as any);
@@ -995,6 +999,71 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         assert(indDefault.protectedTrailSegments.length === 0, 'reset() must clear protectedTrailSegments');
         indDefault.destroy();
         assert(indDefault.protectedTrailSegments.length === 0, 'destroy() must clear protectedTrailSegments');
+    });
+
+    runTest('10. StrictCBC (PB) default engine, 0.40% Synth3 split, onlyMssS1, and weekdayOnly filter', () => {
+        const def = new ChronosV52SystemIndicator();
+        assert(def.getParam('phlPivotEngine') === 'StrictCBC (PB)', 'phlPivotEngine must default to StrictCBC (PB)');
+        assert(def.getParam('largeCandleSplit') === 'Off', 'largeCandleSplit must default to Off');
+        assert(def.getParam('onlyMssS1') === false, 'onlyMssS1 must default to false');
+        assert(def.getParam('weekdayOnly') === false, 'weekdayOnly must default to false');
+
+        // A. StrictCBC (PB) on 1m wave data emits PHL zones, DTFX zones, and protected trail segments
+        const candles = makeWaveCandles(1500, t0, 60_000);
+        const ds = new DataStore(candles.length);
+        ds.setAll(candles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+
+        const indStrict = new ChronosV52SystemIndicator();
+        indStrict.calculate(ds);
+        assert(indStrict.phlZones.length > 0, 'StrictCBC (PB) must detect PHL zones');
+        assert(indStrict.protectedTrailSegments.length > 0, 'StrictCBC (PB) must emit protectedTrailSegments');
+
+        // B. 0.40% (Synth3) split processes large bars without breaking determinism or throwing
+        const indSplit = new ChronosV52SystemIndicator();
+        indSplit.updateParams({ largeCandleSplit: '0.40% (Synth3)' });
+        indSplit.calculate(ds);
+        assert(indSplit.phlZones.length >= indStrict.phlZones.length, '0.40% Synth3 split should preserve or refine PHL detections');
+
+        // C. onlyMssS1 blocks S2+ BOS trades (tested non-vacuously on Strength=8 S1..S4+ trend data)
+        const trend = makeExhaustionTrendCandles(t0, 60_000);
+        const dsTrend = new DataStore(trend.length);
+        dsTrend.setAll(trend.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        const indS1Only = new ChronosV52SystemIndicator();
+        indS1Only.updateParams({ phlPivotEngine: 'Strength=8', onlyMssS1: true, allowOverlappingTrades: true });
+        indS1Only.calculate(dsTrend);
+        const s1Trades = [...indS1Only.historyTrades, ...indS1Only.activeTrades];
+        assert(s1Trades.length > 0, 'onlyMssS1=true must still open S1 (MSS) trades on trend dataset');
+        assert(s1Trades.every(t => t.swingCount === 1), 'onlyMssS1=true must only open S1 (MSS) trades');
+        assert(
+            indS1Only.allFlips.some(f => f.swingCount >= 2 && f.blockedReason === 'WAIT_FOR_S1_MSS'),
+            'S2+ flips must be marked WAIT_FOR_S1_MSS when onlyMssS1=true'
+        );
+
+        // D. S1+S2+S5 conflict resolution: S1-only wins over skipMssUntilBos for S2+ blocking (0 trades when S1 is also skipped)
+        const indConflict = new ChronosV52SystemIndicator();
+        indConflict.updateParams({ phlPivotEngine: 'Strength=8', onlyMssS1: true, skipMssUntilBos: true, allowOverlappingTrades: true });
+        indConflict.calculate(dsTrend);
+        const conflictTrades = [...indConflict.historyTrades, ...indConflict.activeTrades];
+        assert(
+            indConflict.allFlips.some(f => f.swingCount >= 2 && f.blockedReason === 'WAIT_FOR_S1_MSS'),
+            'S2+ flips must carry blockedReason=WAIT_FOR_S1_MSS when both onlyMssS1 and skipMssUntilBos are enabled'
+        );
+        assert(conflictTrades.every(t => t.swingCount === 1), 'When both onlyMssS1 and skipMssUntilBos are enabled, onlyMssS1 must take precedence (no S2+ trades)');
+
+        // E. Weekday Only filter (blocks Sat/Sun UTC entries while still opening weekday trades)
+        const friStart = Date.UTC(2026, 9, 16, 12, 0, 0); // Friday Oct 16, 2026 12:00 UTC through Sunday
+        const wkndCandles = makeWaveCandles(2880, friStart, 60_000);
+        const dsWknd = new DataStore(wkndCandles.length);
+        dsWknd.setAll(wkndCandles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        const indWkday = new ChronosV52SystemIndicator();
+        indWkday.updateParams({ phlPivotEngine: 'Strength=8', weekdayOnly: true, allowOverlappingTrades: true });
+        indWkday.calculate(dsWknd);
+        const wkndBlocked = indWkday.allFlips.filter(f => f.blockedReason === 'WEEKEND');
+        assert(wkndBlocked.length > 0, 'Expected WEEKEND-blocked flips on Fri..Sun dataset');
+        for (const tr of [...indWkday.historyTrades, ...indWkday.activeTrades]) {
+            const d = new Date(dsWknd.data[tr.entryBar * 6]).getUTCDay();
+            assert(d !== 0 && d !== 6, `weekdayOnly=true must block Sat/Sun trade entries, got UTC day=${d}`);
+        }
     });
 
     console.log(`\nChronos V5.2 System Suite Results: ${passed} passed, ${failed} failed\n`);
