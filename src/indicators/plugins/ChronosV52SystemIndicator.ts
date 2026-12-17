@@ -1580,8 +1580,8 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
             g.fill({ color: clr, alpha: 0.95 });
         };
 
-        // 4a. Protected High / Protected Low causal step-trail line
-        if (showProtectedLine && this.protectedTrailSegments.length > 0) {
+        // 4a. Protected High / Protected Low causal step-trail line + ▲/▼ Direction Signal at the Protected Line candle
+        if ((showProtectedLine || showDirectionSignals) && this.protectedTrailSegments.length > 0) {
             let prevDrawnSeg: ChronosProtectedTrailSegment | null = null;
             for (const seg of this.protectedTrailSegments) {
                 if (seg.endBar < visStart || seg.startBar > visEnd) {
@@ -1602,34 +1602,44 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                 const clr = seg.dir === 1 ? bullClr.color : bearClr.color;
                 const isActive = seg.status === 'ACTIVE';
 
-                if (prevDrawnSeg && prevDrawnSeg.status !== 'GAP_RESET' && prevDrawnSeg.endBar >= visStart && prevDrawnSeg.endBar <= visEnd) {
-                    const yPrev = r.priceToY(prevDrawnSeg.price);
-                    const xStep = r.getCandleCenterX(prevDrawnSeg.endBar);
-                    if (yPrev >= 0 && yPrev <= layout.mainChartHeight && Math.abs(x1 - xStep) <= sp * 1.5) {
-                        StrokeEngine.drawLine(g, xStep, yPrev, xStep, y, {
-                            color: clr,
-                            width: 1.2,
-                            alpha: isActive ? 0.65 : 0.3,
-                            style: 'dashed',
-                            dashLength: 2,
-                            gapLength: 2
-                        });
+                if (showProtectedLine) {
+                    if (prevDrawnSeg && prevDrawnSeg.status !== 'GAP_RESET' && prevDrawnSeg.endBar >= visStart && prevDrawnSeg.endBar <= visEnd) {
+                        const yPrev = r.priceToY(prevDrawnSeg.price);
+                        const xStep = r.getCandleCenterX(prevDrawnSeg.endBar);
+                        if (yPrev >= 0 && yPrev <= layout.mainChartHeight && Math.abs(x1 - xStep) <= sp * 1.5) {
+                            StrokeEngine.drawLine(g, xStep, yPrev, xStep, y, {
+                                color: clr,
+                                width: 1.2,
+                                alpha: isActive ? 0.65 : 0.3,
+                                style: 'dashed',
+                                dashLength: 2,
+                                gapLength: 2
+                            });
+                        }
                     }
+
+                    StrokeEngine.drawLine(g, x1, y, x2, y, {
+                        color: clr,
+                        width: isActive ? 2.0 : 1.3,
+                        alpha: isActive ? 0.92 : 0.45,
+                        style: isActive ? 'solid' : 'dashed',
+                        dashLength: 4,
+                        gapLength: 3
+                    });
                 }
 
-                StrokeEngine.drawLine(g, x1, y, x2, y, {
-                    color: clr,
-                    width: isActive ? 2.0 : 1.3,
-                    alpha: isActive ? 0.92 : 0.45,
-                    style: isActive ? 'solid' : 'dashed',
-                    dashLength: 4,
-                    gapLength: 3
-                });
+                if (showDirectionSignals && seg.startBar >= visStart && seg.startBar <= visEnd && x1 >= -20 && x1 <= layout.chartWidth + 20) {
+                    const arrowY = seg.dir === 1
+                        ? Math.min(layout.mainChartHeight - 8, y + 6)
+                        : Math.max(8, y - 6);
+                    drawDirectionArrow(x1, arrowY, seg.dir, 5.5, clr);
+                }
+
                 prevDrawnSeg = seg;
             }
         }
 
-        // 4b. BOS/MSS lines, Swing Counts (S1..S4, red S5+ STOP), and 5m MSS/BOS Directional Signal Arrows
+        // 4b. BOS/MSS lines, Swing Counts (S1..S4, red S5+ STOP)
         for (const bl of this.phlBreakLabels) {
             if (bl.barIndex < visStart || bl.sourceBarIndex > visEnd) continue;
             const x1 = r.getCandleCenterX(bl.sourceBarIndex);
@@ -1652,16 +1662,6 @@ export class ChronosV52SystemIndicator extends BaseIndicator {
                 const yStop = bl.dir === 1 ? Math.max(12, y - 9) : Math.min(layout.mainChartHeight - 12, y + 9);
                 if (x2 >= -20 && x2 <= layout.chartWidth + 20) {
                     drawStopBadge(x2, yStop, 5.5);
-                }
-            } else if (showDirectionSignals && bl.barIndex >= visStart && bl.barIndex <= visEnd) {
-                const cBase = bl.barIndex * 6;
-                const barPrice = bl.dir === 1 ? r.dataStore.data[cBase + 3] : r.dataStore.data[cBase + 2];
-                const barY = Number.isFinite(barPrice) && barPrice > 0 ? r.priceToY(barPrice) : y;
-                const arrowY = bl.dir === 1
-                    ? Math.min(layout.mainChartHeight - 12, barY + 11)
-                    : Math.max(12, barY - 11);
-                if (x2 >= -20 && x2 <= layout.chartWidth + 20 && arrowY >= 4 && arrowY <= layout.mainChartHeight - 4) {
-                    drawDirectionArrow(x2, arrowY, bl.dir, 5.5, clr);
                 }
             }
 
