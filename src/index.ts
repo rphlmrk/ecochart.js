@@ -284,24 +284,6 @@ export async function exportV51SplitToFolderOrOpfs(params: {
 }
 import { BackgroundDataMiner } from './data/BackgroundDataMiner';
 import { AlertUI } from './alerts/AlertUI';
-import { runMilestone1AcceptanceSuite } from './test/milestone1-acceptance';
-export { runMilestone1AcceptanceSuite };
-import { runPhase2ATests } from './test/milestone2a-acceptance';
-export { runPhase2ATests };
-import { runPhase3ATests } from './test/milestone3a-acceptance';
-import { runPhase3BTests } from './test/milestone3b-acceptance';
-import { runPhase3CTests } from './test/milestone3c-acceptance';
-import { runPhase3DTests } from './test/milestone3d-acceptance';
-import { runPhase3ETests } from './test/milestone3e-acceptance';
-import { runPhase5CAcceptanceSuite } from './test/milestone5c-acceptance';
-export {
-    runPhase3ATests,
-    runPhase3BTests,
-    runPhase3CTests,
-    runPhase3DTests,
-    runPhase3ETests,
-    runPhase5CAcceptanceSuite
-};
 export * from './indicators/mlr1/mtf/MTFTypes';
 export * from './indicators/mlr1/mtf/MTFConfig';
 export * from './indicators/mlr1/mtf/MTFState';
@@ -321,20 +303,6 @@ export * from './indicators/mlr1/dataset/ObservationBackbone';
 
 // Milestone 5: Integration Contracts
 export * from './indicators/mlr1/integration/ML1IntegrationTypes';
-export * from './indicators/mlr1/integration/ML1DatasetProcessor';
-import { runPhase4BTests } from './test/milestone4b-acceptance';
-
-import { runPhase2JTests } from './test/milestone2j-acceptance';
-import { generatePhase2JReports } from './analysis/ML1FeatureAuditGenerator';
-import { runMilestone2AcceptanceSuite } from './test/run-milestone2';
-export { runMilestone2AcceptanceSuite };
-export { runPhase2JTests, generatePhase2JReports };
-import { runPhase5DPhase1Tests } from './test/milestone5d-phase1-acceptance';
-export { runPhase5DPhase1Tests };
-import { runPhase5DPhase2Gate1Tests, runPhase5DPhase2Tests } from './test/milestone5d-phase2-acceptance';
-export { runPhase5DPhase2Gate1Tests, runPhase5DPhase2Tests };
-import { runPhase5DPhase5Tests } from './test/milestone5d-phase5-acceptance';
-export { runPhase5DPhase5Tests };
 import { runPhase1V6AcceptanceTests } from './test/phase1-v6-acceptance';
 import { runPhase2V4MTFAcceptanceTests } from './test/phase2-v4-mtf-acceptance';
 import { runPhase3V4TeachersAcceptanceTests } from './test/phase3-v4-teachers-acceptance';
@@ -6216,22 +6184,6 @@ export class WorkspaceManager {
         });
 
         window.addEventListener('online', triggerAggressiveWakeup);
-        (window as any).runMilestone1AcceptanceSuite = runMilestone1AcceptanceSuite;
-        (window as any).runMilestone2AcceptanceSuite = runMilestone2AcceptanceSuite;
-        (window as any).runPhase2ATests = runPhase2ATests;
-        (window as any).runPhase3ATests = runPhase3ATests;
-        (window as any).runPhase3BTests = runPhase3BTests;
-        (window as any).runPhase3CTests = runPhase3CTests;
-        (window as any).runPhase3DTests = runPhase3DTests;
-        (window as any).runPhase3ETests = runPhase3ETests;
-        (window as any).runPhase4BTests = runPhase4BTests;
-        (window as any).runPhase2JTests = runPhase2JTests;
-        (window as any).generatePhase2JReports = generatePhase2JReports;
-        (window as any).runPhase5CAcceptanceSuite = runPhase5CAcceptanceSuite;
-        (window as any).runPhase5DPhase1Tests = runPhase5DPhase1Tests;
-        (window as any).runPhase5DPhase2Gate1Tests = runPhase5DPhase2Gate1Tests;
-        (window as any).runPhase5DPhase2Tests = runPhase5DPhase2Tests;
-        (window as any).runPhase5DPhase5Tests = runPhase5DPhase5Tests;
         (window as any).runPhase1V6AcceptanceTests = runPhase1V6AcceptanceTests;
         (window as any).runPhase2V4MTFAcceptanceTests = runPhase2V4MTFAcceptanceTests;
         (window as any).runPhase3V4TeachersAcceptanceTests = runPhase3V4TeachersAcceptanceTests;

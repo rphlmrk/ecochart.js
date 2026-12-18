@@ -17,7 +17,6 @@ export { PullbackDoubleTopBottomIndicator, type DoublePattern, type PullbackZone
 export { VolumeCandleSizeIndicator } from './VolumeCandleSizeIndicator';
 export { VolatilityAdjustedMeanIndicator } from './VolatilityAdjustedMeanIndicator';
 export { ProtectedHighsLowsIndicator } from './ProtectedHighsLowsIndicator';
-export { DTFXAlgoZonesIndicator } from './DTFXAlgoZonesIndicator';
 export {
     DTFXStrictCBCIndicator,
     type DTFXStrictCBCLineStyle,
