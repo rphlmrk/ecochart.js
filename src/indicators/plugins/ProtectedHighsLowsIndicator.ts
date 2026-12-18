@@ -1,9 +1,15 @@
 import { BitmapText, Container, Graphics } from 'pixi.js';
-import { BaseIndicator, parseColor, parseColorAndAlpha, type IndicatorLayout } from '../Indicator';
+import { parseColor, parseColorAndAlpha, type IndicatorLayout } from '../Indicator';
 import type { DataStore } from '../../data/DataStore';
 import type { ChartRenderer } from '../../renderer/ChartRenderer';
-import { StrokeEngine } from '../../renderer/StrokeEngine';
 import { TimeframeResampler } from '../../data/TimeframeResampler';
+import { StrokeEngine } from '../../renderer/StrokeEngine';
+import {
+    CausalTeacherIndicator,
+    type CausalTeacherBar,
+    type CausalTeacherEvent,
+    type CausalTeacherStepResult
+} from '../CausalTeacherIndicator';
 import {
     createDefaultPHLConfig,
     createDefaultPHLV4Config,
@@ -11,12 +17,24 @@ import {
     createInitialV5PHLState,
     stepPHL,
     stepPHLV5,
+    type PHLConfig,
+    type PHLState,
     type V5PHLState
 } from '../mlr1/teachers/ProtectedHighsLowsTeacher';
+import {
+    cloneStrictCbcPhlStandaloneState,
+    createInitialStrictCbcPhlStandaloneState,
+    splitLarge5mCandleInto3Synth,
+    stepStrictCbcPhlSubBar,
+    type ChronosLargeCandleSplitMode,
+    type StrictCbcPhlStandaloneState
+} from '../mlr1/teachers/StrictCBCCore';
 import type { V5ZoneTimeframe } from '../mlr1/pipeline/V5OutcomeContracts';
 import { updateWilderATR } from '../mlr1/volatility/ATR';
 import type { ATRPeriodState } from '../mlr1/ML1FeatureTypes';
-import type { StrategyEvent } from '../mlr1/teachers/StrategyEventTypes';
+import type { StrategyEvent, StrategyEventType } from '../mlr1/teachers/StrategyEventTypes';
+
+export type PhlPivotEngineMode = 'StrictCBC (PB)' | 'Strength=8';
 
 export interface PHLV5ChartEntryZone {
     readonly zoneId: string;
@@ -46,7 +64,150 @@ export interface PHLTargetSegment {
     readonly hit: boolean;
 }
 
-export class ProtectedHighsLowsIndicator extends BaseIndicator {
+export interface PHLChartConfig {
+    readonly symbol: string;
+    readonly timeframe: string;
+    readonly baseIntervalMs: number;
+    readonly zoneIntervalMs: number;
+    readonly expectedBarsPerBucket: number;
+    readonly isHTF: boolean;
+    readonly phlPivotEngine: PhlPivotEngineMode;
+    readonly largeCandleSplit: ChronosLargeCandleSplitMode;
+    readonly pivotStrength: number;
+    readonly useValidPullbacks: boolean;
+    readonly extraValidPullbacks: boolean;
+    readonly targetReset: string;
+    readonly targetTrigger: string;
+    readonly targetAtrLen: number;
+    readonly targetStepMult: number;
+    readonly showEntryZones: boolean;
+}
+
+interface PHLChartHtfBucket {
+    readonly time: number;
+    readonly open: number;
+    readonly high: number;
+    readonly low: number;
+    readonly close: number;
+    readonly volume: number;
+    readonly firstChartBar: number;
+    readonly lastChartBar: number;
+    readonly peakChartBar: number;
+    readonly troughChartBar: number;
+    readonly peakChartTime: number;
+    readonly troughChartTime: number;
+    readonly barCount: number;
+    readonly isCorrupt: boolean;
+}
+
+interface PHLActiveTargetState {
+    readonly startBar: number;
+    readonly price: number;
+    readonly anchorPrice: number;
+    readonly stepNum: number;
+    readonly dir: 1 | -1;
+}
+
+interface PHLChartStateZone {
+    readonly zoneId: string;
+    readonly dir: 1 | -1;
+    readonly top: number;
+    readonly bot: number;
+    readonly startBar: number;
+}
+
+export interface PHLChartState {
+    readonly prevTimestamp: number | null;
+    readonly prevChartClose: number | null;
+    readonly chartAtr14State: ATRPeriodState | undefined;
+    readonly chartTargetAtrState: ATRPeriodState | undefined;
+    readonly htfAtrState: ATRPeriodState | undefined;
+    readonly prevHtfClose: number | null;
+    readonly prevBucketTime: number;
+    readonly curTrailPrice: number;
+    readonly curTrailDir: 1 | -1 | 0;
+    readonly bullDir: 1 | -1 | 0;
+    readonly eventSeq: number;
+    readonly activeTarget: PHLActiveTargetState | null;
+
+    // Strength=8 V4 state
+    readonly v4PhlState: PHLState;
+    readonly v4AcceptedIdx: number;
+    readonly htfIdx: number;
+    readonly htfBarAnchors: ReadonlyArray<readonly [number, { readonly peak: number; readonly trough: number }]>;
+    readonly htfBucket: PHLChartHtfBucket | null;
+
+    // Strength=8 V5 entry-zone state
+    readonly v5PhlState: V5PHLState;
+    readonly v5Idx: number;
+    readonly v5PrevClose: number | null;
+    readonly v5AtrState: ATRPeriodState | undefined;
+    readonly v5ActiveZones: readonly PHLChartStateZone[];
+
+    // StrictCBC (PB) state
+    readonly cbcPhlState: StrictCbcPhlStandaloneState;
+    readonly cbcBucket: PHLChartHtfBucket | null;
+    readonly cbcActiveZones: readonly PHLChartStateZone[];
+}
+
+interface PHLStrategyOp {
+    readonly eventType: StrategyEventType;
+    readonly eventDirection: 'bull' | 'bear';
+    readonly sourceBarIndex: number;
+    readonly sourceTimestamp: number;
+    readonly confirmationBarIndex: number;
+    readonly confirmationTimestamp: number;
+    readonly breakType: 'BOS' | 'MSS';
+    readonly brokenLevelPrice: number;
+    readonly hasProtectedLevel: boolean;
+    readonly protectedLevelPrice: number | null;
+    readonly barIndex: number | null; // Protected pivot chart bar index (POST_GAP_INDEX_KEYS compatible)
+    readonly protectedLevelTimestamp: number | null;
+    readonly atr14Valid: boolean;
+    readonly distToProtectedAtr: number | null;
+    readonly pbFromLowValid: boolean;
+    readonly pbFromHighValid: boolean;
+    readonly swingCount: number;
+    readonly isExhaustion: boolean;
+}
+
+interface PHLTargetOp {
+    readonly kind: 'SET_ACTIVE' | 'CLOSE_ACTIVE';
+    readonly startBar: number;
+    readonly endBar: number;
+    readonly price: number;
+    readonly anchorPrice: number;
+    readonly stepNum: number;
+    readonly dir: 1 | -1;
+    readonly hit: boolean;
+}
+
+interface PHLV5ZoneOp {
+    readonly kind: 'CREATED' | 'RETESTED' | 'BROKEN' | 'SUPERSEDED' | 'GAP_RESET' | 'GAP_RESET_ALL';
+    readonly zoneId: string;
+    readonly dir: 1 | -1;
+    readonly top: number;
+    readonly bot: number;
+    readonly barIndex: number;
+}
+
+export interface PHLChartTelemetry {
+    readonly barIndex: number;
+    readonly timestamp: number;
+    readonly bullState: 1 | -1 | 0;
+    readonly trailPrice: number;
+    readonly trailDir: 1 | -1 | 0;
+    readonly pivotOps: readonly PHLConfirmedPivotMarker[];
+    readonly strategyOps: readonly PHLStrategyOp[];
+    readonly targetOps: readonly PHLTargetOp[];
+    readonly v5ZoneOps: readonly PHLV5ZoneOp[];
+}
+
+export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
+    PHLChartConfig,
+    PHLChartState,
+    PHLChartTelemetry
+> {
     public cachedEvents: StrategyEvent[] = [];
     public confirmedPivots: PHLConfirmedPivotMarker[] = [];
     public targetSegments: PHLTargetSegment[] = [];
@@ -55,59 +216,19 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
     public trailDirs = new Int8Array(20000);
     public bullStates = new Int8Array(20000);
     public discontinuityBreaks = new Uint8Array(20000);
-    public currentSymbol = 'SOLUSDT';
 
+    private runtimeBaseIntervalMs: number | null = null;
     private lastCalculatedLength = -1;
-    private lastStateHash = '';
+    private lastSyncedRenderKey = '';
     private labelContainer: Container | null = null;
     private labelPool: BitmapText[] = [];
     private gpuZoneData = new Float32Array(0);
     private gpuZoneCount = 0;
     private gpuZoneKey = '';
 
-    // Incremental closed-bar V5 cache (keyed by immutable closed-bar timestamps/close, not ds.revision)
-    private v5CacheKey = '';
-    private v5ClosedCount = 0;
-    private v5ClosedLastTs = -1;
-    private v5ClosedLastClose = -1;
-    private v5ClosedState: V5PHLState = createInitialV5PHLState();
-    private v5ClosedIdx = 0;
-    private v5ClosedAtrState: ATRPeriodState | undefined;
-    private v5ClosedPrevClose: number | null = null;
-    private v5ClosedPrevTime = -1;
-    private v5ClosedActiveMap = new Map<string, {
-        zoneId: string;
-        direction: 1 | -1;
-        top: number;
-        bot: number;
-        startBar: number;
-        endBar: number;
-        status: 'ACTIVE' | 'BROKEN' | 'SUPERSEDED' | 'GAP_RESET';
-        retestBars: number[];
-    }>();
-    private v5ClosedZones: Array<{
-        zoneId: string;
-        direction: 1 | -1;
-        top: number;
-        bot: number;
-        startBar: number;
-        endBar: number;
-        status: 'ACTIVE' | 'BROKEN' | 'SUPERSEDED' | 'GAP_RESET';
-        retestBars: number[];
-    }> = [];
-
-    // Incremental closed-bar V4 cache (avoids full 0..N-1 stepPHL validation on live ticks)
-    private v4CacheKey = '';
-    private v4ClosedCount = 0;
-    private v4ClosedLastTs = -1;
-    private v4ClosedLastClose = -1;
-    private v4ClosedEvCount = 0;
-    private v4ClosedPivotCount = 0;
-    private v4ClosedTargetCount = 0;
-    private v4ClosedSnap: any = null;
-
     constructor() {
         super('PHL_BOS_MSS', 'Protected Highs/Lows');
+        this.currentSymbol = 'SOLUSDT';
         this.isOscillator = false;
         this.layerType = 'main';
 
@@ -120,6 +241,20 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
                 options: ['Current', '3m', '5m', 'Custom HTF']
             },
             { id: 'customTfMins', name: 'Custom HTF Minutes', type: 'number', value: 5, min: 1, max: 43200, step: 1 },
+            {
+                id: 'phlPivotEngine',
+                name: 'PHL Pivot Engine',
+                type: 'select',
+                value: 'StrictCBC (PB)',
+                options: ['StrictCBC (PB)', 'Strength=8']
+            },
+            {
+                id: 'largeCandleSplit',
+                name: 'Large Candle Split (Synth3)',
+                type: 'select',
+                value: '0.40% (Synth3)',
+                options: ['Off', '0.40% (Synth3)', '1.00% (Synth3)']
+            },
             { id: 'pivotStrength', name: 'Pivot Strength (Default: 8)', type: 'number', value: 8, min: 1, max: 50, step: 1 },
             { id: 'useValidPullbacks', name: 'Use Valid Pullback Criteria', type: 'boolean', value: true },
             { id: 'extraValidPullbacks', name: 'Specific Pullback Candle', type: 'boolean', value: false },
@@ -166,7 +301,7 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
             }
             const customMs = rawMins * 60_000;
             if (customMs <= chartTfMs || customMs % chartTfMs !== 0) {
-                return chartTfMs; // Option A: disallow partial/non-multiple custom HTF
+                return chartTfMs;
             }
             return customMs;
         }
@@ -175,25 +310,130 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
         return parsedMs;
     }
 
+    private inferBaseIntervalMs(ds: DataStore): number {
+        const len = ds.length;
+        if (len >= 2) {
+            let minDt = Infinity;
+            const limit = Math.min(len, 128);
+            for (let i = 1; i < limit; i++) {
+                const dt = ds.data[i * 6] - ds.data[(i - 1) * 6];
+                if (Number.isFinite(dt) && dt > 0 && dt < minDt) {
+                    minDt = dt;
+                }
+            }
+            if (Number.isFinite(minDt)) return minDt;
+        }
+        const parsed = TimeframeResampler.parseMs((ds.interval || '1m').toLowerCase());
+        return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 60_000;
+    }
+
+    private syncRuntimeBaseInterval(ds: DataStore): void {
+        const nextMs = this.inferBaseIntervalMs(ds);
+        if (this.runtimeBaseIntervalMs !== nextMs) {
+            this.runtimeBaseIntervalMs = nextMs;
+        }
+    }
+
+    public override createConfig(): PHLChartConfig {
+        const baseIntervalMs = this.runtimeBaseIntervalMs ?? 60_000;
+        const zoneIntervalMs = this.getEffectiveTfMs(baseIntervalMs);
+        const rawEngine = this.getParam<string>('phlPivotEngine', 'StrictCBC (PB)');
+        const phlPivotEngine: PhlPivotEngineMode = rawEngine === 'Strength=8' ? 'Strength=8' : 'StrictCBC (PB)';
+        const rawSplit = this.getParam<string>('largeCandleSplit', '0.40% (Synth3)');
+        const largeCandleSplit: ChronosLargeCandleSplitMode =
+            rawSplit === 'Off' || rawSplit === '1.00% (Synth3)' ? rawSplit : '0.40% (Synth3)';
+
+        return {
+            symbol: this.currentSymbol,
+            timeframe: this.getParam<string>('timeframe', 'Current'),
+            baseIntervalMs,
+            zoneIntervalMs,
+            expectedBarsPerBucket: Math.max(1, Math.round(zoneIntervalMs / baseIntervalMs)),
+            isHTF: zoneIntervalMs > baseIntervalMs,
+            phlPivotEngine,
+            largeCandleSplit,
+            pivotStrength: Math.max(1, Math.round(this.getParam<number>('pivotStrength', 8))),
+            useValidPullbacks: this.getParam<boolean>('useValidPullbacks', true),
+            extraValidPullbacks: this.getParam<boolean>('extraValidPullbacks', false),
+            targetReset: this.getParam<string>('targetReset', 'MSS & BOS'),
+            targetTrigger: this.getParam<string>('targetTrigger', 'Close Only'),
+            targetAtrLen: Math.max(2, Math.round(this.getParam<number>('targetAtrLen', 14))),
+            targetStepMult: Math.max(0.1, this.getParam<number>('targetStepMult', 2.0)),
+            showEntryZones: this.getParam<boolean>('showEntryZones', true)
+        };
+    }
+
+    protected override onStateHashKey(): string {
+        const baseMs = this.runtimeBaseIntervalMs ?? 60_000;
+        const tfMs = this.getEffectiveTfMs(baseMs);
+        return [
+            this.currentSymbol,
+            baseMs,
+            tfMs,
+            this.getParam<string>('phlPivotEngine', 'StrictCBC (PB)'),
+            this.getParam<string>('largeCandleSplit', '0.40% (Synth3)'),
+            this.getParam<boolean>('showEntryZones', true)
+        ].join(':');
+    }
+
+    public override createInitialTeacherState(_config: PHLChartConfig): PHLChartState {
+        return {
+            prevTimestamp: null,
+            prevChartClose: null,
+            chartAtr14State: undefined,
+            chartTargetAtrState: undefined,
+            htfAtrState: undefined,
+            prevHtfClose: null,
+            prevBucketTime: -1,
+            curTrailPrice: 0,
+            curTrailDir: 0,
+            bullDir: 0,
+            eventSeq: 0,
+            activeTarget: null,
+            v4PhlState: createInitialPHLState(),
+            v4AcceptedIdx: 0,
+            htfIdx: 0,
+            htfBarAnchors: [],
+            htfBucket: null,
+            v5PhlState: createInitialV5PHLState(),
+            v5Idx: 0,
+            v5PrevClose: null,
+            v5AtrState: undefined,
+            v5ActiveZones: [],
+            cbcPhlState: createInitialStrictCbcPhlStandaloneState(0),
+            cbcBucket: null,
+            cbcActiveZones: []
+        };
+    }
+
+    protected override mapTelemetryToBarValue(telemetry: PHLChartTelemetry): number {
+        return telemetry.trailPrice;
+    }
+
     protected override onParamsUpdated(): void {
+        super.onParamsUpdated();
+        this.clearChartCaches();
+        const tf = this.getParam<string>('timeframe', 'Current');
+        this.name = tf === 'Current' ? 'Protected Highs/Lows' : `Protected Highs/Lows [${tf}]`;
+    }
+
+    protected override onResetTeacher(): void {
+        this.clearChartCaches();
+    }
+
+    private clearChartCaches(): void {
         this.lastCalculatedLength = -1;
-        this.lastStateHash = '';
+        this.lastSyncedRenderKey = '';
         this.cachedEvents = [];
         this.confirmedPivots = [];
         this.targetSegments = [];
         this.entryZones = [];
-        this.v5CacheKey = '';
-        this.v5ClosedCount = 0;
-        this.v5ClosedLastClose = -1;
-        this.v5ClosedZones = [];
-        this.v5ClosedActiveMap.clear();
-        this.v4CacheKey = '';
-        this.v4ClosedCount = 0;
-        this.v4ClosedLastClose = -1;
-        this.v4ClosedSnap = null;
         this.gpuZoneKey = '';
-        const tf = this.getParam<string>('timeframe', 'Current');
-        this.name = tf === 'Current' ? 'Protected Highs/Lows' : `Protected Highs/Lows [${tf}]`;
+        this.trailPrices.fill(0);
+        this.trailDirs.fill(0);
+        this.bullStates.fill(0);
+        this.discontinuityBreaks.fill(0);
+        this.hideLabels();
     }
 
     private ensureCapacity(len: number): void {
@@ -211,43 +451,1568 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
         }
     }
 
-    public override reset(): void {
-        this.lastCalculatedLength = -1;
-        this.lastStateHash = '';
-        this.cachedEvents = [];
-        this.confirmedPivots = [];
-        this.targetSegments = [];
-        this.entryZones = [];
-        this.v5CacheKey = '';
-        this.v5ClosedCount = 0;
-        this.v5ClosedLastClose = -1;
-        this.v5ClosedZones = [];
-        this.v5ClosedActiveMap.clear();
-        this.v4CacheKey = '';
-        this.v4ClosedCount = 0;
-        this.v4ClosedLastClose = -1;
-        this.v4ClosedSnap = null;
-        this.gpuZoneKey = '';
-        this.trailPrices.fill(0);
-        this.trailDirs.fill(0);
-        this.bullStates.fill(0);
-        this.discontinuityBreaks.fill(0);
-        this.hideLabels();
-        super.reset();
+    public override stepBar(
+        candle: CausalTeacherBar,
+        barIndex: number,
+        prevState: PHLChartState,
+        config: PHLChartConfig,
+        isDiscontinuity: boolean
+    ): CausalTeacherStepResult<PHLChartState, PHLChartTelemetry> {
+        const t = candle.time;
+        const o = candle.open;
+        const h = candle.high;
+        const l = candle.low;
+        const c = candle.close;
+        const v = candle.volume;
+        const baseMs = config.baseIntervalMs;
+        const tfMs = config.zoneIntervalMs;
+
+        const validOhlcv =
+            Number.isSafeInteger(t) && t > 0 &&
+            Number.isFinite(o) && o > 0 &&
+            Number.isFinite(h) && h > 0 &&
+            Number.isFinite(l) && l > 0 &&
+            Number.isFinite(c) && c > 0 &&
+            Number.isFinite(v) && v >= 0 &&
+            h >= l && h >= Math.max(o, c) && l <= Math.min(o, c);
+
+        const pivotOps: PHLConfirmedPivotMarker[] = [];
+        const strategyOps: PHLStrategyOp[] = [];
+        const targetOps: PHLTargetOp[] = [];
+        const v5ZoneOps: PHLV5ZoneOp[] = [];
+        const teacherEvents: CausalTeacherEvent[] = [];
+
+        if (config.phlPivotEngine === 'Strength=8') {
+            return this.stepBarStrength8(
+                candle, barIndex, prevState, config, isDiscontinuity, validOhlcv,
+                pivotOps, strategyOps, targetOps, v5ZoneOps, teacherEvents
+            );
+        }
+
+        // =====================================================================
+        // Engine 1 (Default): StrictCBC (PB=True) + Large Candle Split (Synth3)
+        // =====================================================================
+        let prevTimestamp = prevState.prevTimestamp;
+        let prevChartClose = prevState.prevChartClose;
+        let chartAtr14State = prevState.chartAtr14State;
+        let chartTargetAtrState = prevState.chartTargetAtrState;
+        let htfAtrState = prevState.htfAtrState;
+        let prevHtfClose = prevState.prevHtfClose;
+        let prevBucketTime = prevState.prevBucketTime;
+        let curTrailPrice = prevState.curTrailPrice;
+        let curTrailDir = prevState.curTrailDir;
+        let bullDir = prevState.bullDir;
+        let eventSeq = prevState.eventSeq;
+        let activeTarget = prevState.activeTarget ? { ...prevState.activeTarget } : null;
+        let cbcPhlState = cloneStrictCbcPhlStandaloneState(prevState.cbcPhlState);
+        let cbcBucket = prevState.cbcBucket ? { ...prevState.cbcBucket } : null;
+        let cbcActiveZones = prevState.cbcActiveZones.map(z => ({ ...z }));
+
+        const timeBackwardOrInvalid = !validOhlcv || (prevTimestamp !== null && t <= prevTimestamp);
+        const missingBaseBar = prevTimestamp !== null && t !== prevTimestamp + baseMs;
+        const resetRequested = barIndex === 0 || isDiscontinuity || missingBaseBar || timeBackwardOrInvalid;
+
+        const pushCbcGapResetEvent = (endBarVal: number, isCorrupt = false) => {
+            eventSeq++;
+            teacherEvents.push({
+                eventId: `PHL_GAP_${eventSeq}`,
+                eventType: 'GAP_RESET',
+                direction: 'bull',
+                sourceBarIndex: barIndex,
+                sourceTimestamp: t,
+                confirmationBarIndex: barIndex,
+                confirmationTimestamp: t,
+                structuralContext: { isCorrupt, zoneEndBar: endBarVal }
+            });
+        };
+
+        if (timeBackwardOrInvalid) {
+            if (cbcBucket !== null) {
+                cbcBucket = { ...cbcBucket, isCorrupt: true };
+            }
+            activeTarget = null;
+            cbcActiveZones = [];
+            cbcPhlState = createInitialStrictCbcPhlStandaloneState(cbcPhlState.zoneSeq);
+            prevChartClose = null;
+            chartAtr14State = undefined;
+            chartTargetAtrState = undefined;
+            htfAtrState = undefined;
+            prevHtfClose = null;
+            prevBucketTime = -1;
+            curTrailPrice = 0;
+            curTrailDir = 0;
+            bullDir = 0;
+            pushCbcGapResetEvent(Math.max(0, barIndex - 1), true);
+
+            return {
+                nextState: {
+                    ...prevState,
+                    prevTimestamp,
+                    prevChartClose: null,
+                    chartAtr14State: undefined,
+                    chartTargetAtrState: undefined,
+                    htfAtrState,
+                    prevHtfClose,
+                    prevBucketTime,
+                    curTrailPrice: 0,
+                    curTrailDir: 0,
+                    bullDir: 0,
+                    eventSeq,
+                    activeTarget: null,
+                    cbcPhlState,
+                    cbcBucket,
+                    cbcActiveZones: []
+                },
+                telemetry: {
+                    barIndex,
+                    timestamp: t,
+                    bullState: 0,
+                    trailPrice: 0,
+                    trailDir: 0,
+                    pivotOps,
+                    strategyOps,
+                    targetOps,
+                    v5ZoneOps
+                },
+                events: teacherEvents
+            };
+        }
+
+        const discFlag = isDiscontinuity || missingBaseBar;
+        if (discFlag) {
+            curTrailPrice = 0;
+            curTrailDir = 0;
+            bullDir = 0;
+            prevChartClose = null;
+            chartAtr14State = undefined;
+            chartTargetAtrState = undefined;
+            htfAtrState = undefined;
+            prevHtfClose = null;
+            prevBucketTime = -1;
+            cbcBucket = null;
+            activeTarget = null;
+            cbcActiveZones = [];
+            cbcPhlState = createInitialStrictCbcPhlStandaloneState(cbcPhlState.zoneSeq);
+            pushCbcGapResetEvent(Math.max(0, barIndex - 1), false);
+        }
+
+        const atr14Res = updateWilderATR(h, l, prevChartClose, 14, chartAtr14State, resetRequested);
+        chartAtr14State = atr14Res.nextState;
+        const tAtrRes = config.targetAtrLen === 14
+            ? atr14Res
+            : updateWilderATR(h, l, prevChartClose, config.targetAtrLen, chartTargetAtrState, resetRequested);
+        if (config.targetAtrLen !== 14) {
+            chartTargetAtrState = tAtrRes.nextState;
+        }
+        prevChartClose = c;
+        prevTimestamp = t;
+
+        const chartAtr14Val = atr14Res.isValid && atr14Res.atrValue > 0 ? atr14Res.atrValue : null;
+        const chartStepAtr = (tAtrRes.isValid && tAtrRes.atrValue > 0 ? tAtrRes.atrValue : null) ?? (h - l);
+        const zoneTfLabel: V5ZoneTimeframe =
+            tfMs === 60_000 ? '1m' : tfMs === 180_000 ? '3m' : '5m';
+
+        const applySubBarStep = (
+            completedTime: number,
+            completedOpen: number,
+            completedHigh: number,
+            completedLow: number,
+            completedClose: number,
+            peakChartBar: number,
+            troughChartBar: number,
+            peakChartTime: number,
+            troughChartTime: number,
+            atrVal: number | null,
+            stepAtr: number
+        ) => {
+            const subCandles = splitLarge5mCandleInto3Synth({
+                time: completedTime,
+                open: completedOpen,
+                high: completedHigh,
+                low: completedLow,
+                close: completedClose,
+                peakChartBar,
+                troughChartBar,
+                peakChartTime,
+                troughChartTime,
+                splitMode: config.largeCandleSplit
+            });
+
+            const atr14Valid = atrVal !== null;
+            for (const sub of subCandles) {
+                const subRes = stepStrictCbcPhlSubBar({
+                    st: cbcPhlState,
+                    sub,
+                    chartBarIdx: barIndex,
+                    chartTimeMs: t,
+                    chartClose: c,
+                    zoneTfLabel,
+                    useValidPullbacks: config.useValidPullbacks,
+                    symbol: config.symbol
+                });
+
+                if (subRes.phlTerminated) {
+                    const term = subRes.phlTerminated;
+                    const idx = cbcActiveZones.findIndex(z => z.zoneId === term.zoneId);
+                    if (idx !== -1) {
+                        const existing = cbcActiveZones[idx];
+                        cbcActiveZones.splice(idx, 1);
+                        if (config.showEntryZones) {
+                            v5ZoneOps.push({
+                                kind: term.status,
+                                zoneId: term.zoneId,
+                                dir: existing.dir,
+                                top: existing.top,
+                                bot: existing.bot,
+                                barIndex
+                            });
+                        }
+                    }
+                }
+
+                if (subRes.phlCreatedInfo) {
+                    const info = subRes.phlCreatedInfo;
+                    const isBull = info.dir === 1;
+                    const evType: StrategyEventType = isBull
+                        ? (info.breakType === 'BOS' ? 'PHL_BOS_BULL' : 'PHL_MSS_BULL')
+                        : (info.breakType === 'BOS' ? 'PHL_BOS_BEAR' : 'PHL_MSS_BEAR');
+                    const distProtAtr = atrVal !== null
+                        ? (isBull ? (completedClose - info.protPrice) / atrVal : (info.protPrice - completedClose) / atrVal)
+                        : null;
+
+                    strategyOps.push({
+                        eventType: evType,
+                        eventDirection: isBull ? 'bull' : 'bear',
+                        sourceBarIndex: info.sourceBar,
+                        sourceTimestamp: info.sourceTime,
+                        confirmationBarIndex: barIndex,
+                        confirmationTimestamp: t,
+                        breakType: info.breakType,
+                        brokenLevelPrice: info.brokenPrice,
+                        hasProtectedLevel: true,
+                        protectedLevelPrice: info.protPrice,
+                        barIndex: info.protBar,
+                        protectedLevelTimestamp: info.protTime,
+                        atr14Valid,
+                        distToProtectedAtr: distProtAtr !== null && Number.isFinite(distProtAtr) ? distProtAtr : null,
+                        pbFromLowValid: cbcPhlState.pbFromLow.valid,
+                        pbFromHighValid: cbcPhlState.pbFromHigh.valid,
+                        swingCount: info.swingCount,
+                        isExhaustion: info.isExhaustion
+                    });
+
+                    eventSeq++;
+                    teacherEvents.push({
+                        eventId: `PHL_${eventSeq}`,
+                        eventType: evType,
+                        direction: isBull ? 'bull' : 'bear',
+                        sourceBarIndex: info.sourceBar,
+                        sourceTimestamp: info.sourceTime,
+                        confirmationBarIndex: barIndex,
+                        confirmationTimestamp: t,
+                        structuralContext: {
+                            breakType: info.breakType,
+                            brokenLevelPrice: info.brokenPrice,
+                            hasProtectedLevel: true,
+                            protectedLevelPrice: info.protPrice,
+                            barIndex: info.protBar,
+                            protectedLevelTimestamp: info.protTime,
+                            atr14Valid,
+                            distToProtectedAtr: distProtAtr !== null && Number.isFinite(distProtAtr) ? distProtAtr : null
+                        }
+                    });
+
+                    pivotOps.push({
+                        barIndex: info.protBar,
+                        confirmedBarIndex: barIndex,
+                        price: info.protPrice,
+                        type: isBull ? 'low' : 'high'
+                    });
+
+                    curTrailPrice = info.protPrice;
+                    curTrailDir = info.dir;
+                    bullDir = info.dir;
+
+                    if (config.targetReset === 'MSS & BOS' || info.breakType === 'MSS' || !activeTarget) {
+                        if (activeTarget) {
+                            targetOps.push({
+                                kind: 'CLOSE_ACTIVE',
+                                startBar: activeTarget.startBar,
+                                endBar: barIndex,
+                                price: activeTarget.price,
+                                anchorPrice: activeTarget.anchorPrice,
+                                stepNum: activeTarget.stepNum,
+                                dir: activeTarget.dir,
+                                hit: false
+                            });
+                        }
+                        const targetPrice = info.brokenPrice + info.dir * stepAtr * config.targetStepMult;
+                        if (Number.isFinite(targetPrice) && targetPrice > 0) {
+                            activeTarget = {
+                                startBar: barIndex,
+                                price: targetPrice,
+                                anchorPrice: info.brokenPrice,
+                                stepNum: 1,
+                                dir: info.dir
+                            };
+                            targetOps.push({
+                                kind: 'SET_ACTIVE',
+                                startBar: barIndex,
+                                endBar: barIndex,
+                                price: targetPrice,
+                                anchorPrice: info.brokenPrice,
+                                stepNum: 1,
+                                dir: info.dir,
+                                hit: false
+                            });
+                        }
+                    }
+
+                    if (config.showEntryZones) {
+                        cbcActiveZones.push({
+                            zoneId: info.zoneId,
+                            dir: info.dir,
+                            top: info.top,
+                            bot: info.bot,
+                            startBar: barIndex
+                        });
+                        v5ZoneOps.push({
+                            kind: 'CREATED',
+                            zoneId: info.zoneId,
+                            dir: info.dir,
+                            top: info.top,
+                            bot: info.bot,
+                            barIndex
+                        });
+                    }
+                }
+            }
+        };
+
+        // 1m / Chart-bar retest check BEFORE stepping HTF or current bar (matches ChronosV52/V5_TIMEFRAME_EVALUATION_CONTRACT)
+        if (config.showEntryZones && cbcPhlState.activePhl !== null && !discFlag) {
+            const ap = cbcPhlState.activePhl;
+            if (barIndex > ap.startBar) {
+                const wouldBreakOnCurrentClose = !config.isHTF &&
+                    ((ap.dir === 1 && c < ap.bot) || (ap.dir === -1 && c > ap.top));
+                const touched = h >= ap.bot && l <= ap.top;
+                const outsideNow = ap.dir === 1 ? l > ap.top : h < ap.bot;
+                if (!wouldBreakOnCurrentClose && touched && ap.wasOutsideSinceLastEvent && barIndex > ap.lastRetestBar) {
+                    v5ZoneOps.push({
+                        kind: 'RETESTED',
+                        zoneId: ap.zoneId,
+                        dir: ap.dir,
+                        top: ap.top,
+                        bot: ap.bot,
+                        barIndex
+                    });
+                    cbcPhlState.activePhl = { ...ap, wasOutsideSinceLastEvent: false, lastRetestBar: barIndex };
+                } else if (outsideNow && !ap.wasOutsideSinceLastEvent) {
+                    cbcPhlState.activePhl = { ...ap, wasOutsideSinceLastEvent: true };
+                }
+            }
+        }
+
+        if (!config.isHTF) {
+            const prevEventsLen = strategyOps.length;
+            applySubBarStep(t, o, h, l, c, barIndex, barIndex, t, t, chartAtr14Val, chartStepAtr);
+            if (strategyOps.length === prevEventsLen && activeTarget && barIndex > activeTarget.startBar) {
+                const hit = config.targetTrigger === 'Wick (High/Low)'
+                    ? (activeTarget.dir === 1 ? h >= activeTarget.price : l <= activeTarget.price)
+                    : (activeTarget.dir === 1 ? c >= activeTarget.price : c <= activeTarget.price);
+                if (hit) {
+                    targetOps.push({
+                        kind: 'CLOSE_ACTIVE',
+                        startBar: activeTarget.startBar,
+                        endBar: barIndex,
+                        price: activeTarget.price,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum,
+                        dir: activeTarget.dir,
+                        hit: true
+                    });
+                    const nextPrice = activeTarget.price + activeTarget.dir * chartStepAtr * config.targetStepMult;
+                    activeTarget = {
+                        startBar: barIndex,
+                        price: nextPrice,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum + 1,
+                        dir: activeTarget.dir
+                    };
+                    targetOps.push({
+                        kind: 'SET_ACTIVE',
+                        startBar: barIndex,
+                        endBar: barIndex,
+                        price: nextPrice,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum,
+                        dir: activeTarget.dir,
+                        hit: false
+                    });
+                }
+            }
+        } else {
+            // HTF bucket aggregation for StrictCBC (PB)
+            const bStart = TimeframeResampler.getBucketStart(t, tfMs);
+            if (cbcBucket !== null && bStart !== cbcBucket.time) {
+                // Incomplete prior bucket flushed by newer bucket -> reset HTF engine & targets
+                const flushedLastBar = cbcBucket.lastChartBar;
+                htfAtrState = undefined;
+                prevHtfClose = null;
+                prevBucketTime = -1;
+                curTrailPrice = 0;
+                curTrailDir = 0;
+                bullDir = 0;
+                activeTarget = null;
+                cbcActiveZones = [];
+                cbcPhlState = createInitialStrictCbcPhlStandaloneState(cbcPhlState.zoneSeq);
+                cbcBucket = null;
+                pushCbcGapResetEvent(Math.max(0, flushedLastBar), false);
+            }
+
+            if (cbcBucket === null) {
+                if (t === bStart) {
+                    cbcBucket = {
+                        time: bStart,
+                        open: o,
+                        high: h,
+                        low: l,
+                        close: c,
+                        volume: v,
+                        firstChartBar: barIndex,
+                        lastChartBar: barIndex,
+                        peakChartBar: barIndex,
+                        troughChartBar: barIndex,
+                        peakChartTime: t,
+                        troughChartTime: t,
+                        barCount: 1,
+                        isCorrupt: false
+                    };
+                }
+            } else {
+                const newHigh = h > cbcBucket.high;
+                const newLow = l < cbcBucket.low;
+                cbcBucket = {
+                    time: cbcBucket.time,
+                    open: cbcBucket.open,
+                    high: newHigh ? h : cbcBucket.high,
+                    low: newLow ? l : cbcBucket.low,
+                    close: c,
+                    volume: cbcBucket.volume + v,
+                    firstChartBar: cbcBucket.firstChartBar,
+                    lastChartBar: barIndex,
+                    peakChartBar: newHigh ? barIndex : cbcBucket.peakChartBar,
+                    troughChartBar: newLow ? barIndex : cbcBucket.troughChartBar,
+                    peakChartTime: newHigh ? t : cbcBucket.peakChartTime,
+                    troughChartTime: newLow ? t : cbcBucket.troughChartTime,
+                    barCount: cbcBucket.barCount + 1,
+                    isCorrupt: cbcBucket.isCorrupt
+                };
+            }
+
+            if (
+                cbcBucket !== null &&
+                !cbcBucket.isCorrupt &&
+                cbcBucket.barCount === config.expectedBarsPerBucket &&
+                t === bStart + tfMs - baseMs
+            ) {
+                const completed = cbcBucket;
+                cbcBucket = null;
+
+                const isHtfReset = prevBucketTime === -1;
+                prevBucketTime = completed.time;
+                const hAtrRes = updateWilderATR(completed.high, completed.low, prevHtfClose, 14, htfAtrState, isHtfReset);
+                htfAtrState = hAtrRes.nextState;
+                prevHtfClose = completed.close;
+                const hAtrVal = hAtrRes.isValid && hAtrRes.atrValue > 0 ? hAtrRes.atrValue : null;
+                const hStepAtr = hAtrVal ?? (completed.high - completed.low);
+
+                applySubBarStep(
+                    completed.time,
+                    completed.open,
+                    completed.high,
+                    completed.low,
+                    completed.close,
+                    completed.peakChartBar,
+                    completed.troughChartBar,
+                    completed.peakChartTime,
+                    completed.troughChartTime,
+                    hAtrVal,
+                    hStepAtr
+                );
+            } else if (activeTarget && barIndex > activeTarget.startBar) {
+                const hit = config.targetTrigger === 'Wick (High/Low)'
+                    ? (activeTarget.dir === 1 ? h >= activeTarget.price : l <= activeTarget.price)
+                    : (activeTarget.dir === 1 ? c >= activeTarget.price : c <= activeTarget.price);
+                if (hit) {
+                    targetOps.push({
+                        kind: 'CLOSE_ACTIVE',
+                        startBar: activeTarget.startBar,
+                        endBar: barIndex,
+                        price: activeTarget.price,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum,
+                        dir: activeTarget.dir,
+                        hit: true
+                    });
+                    const nextPrice = activeTarget.price + activeTarget.dir * chartStepAtr * config.targetStepMult;
+                    activeTarget = {
+                        startBar: barIndex,
+                        price: nextPrice,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum + 1,
+                        dir: activeTarget.dir
+                    };
+                    targetOps.push({
+                        kind: 'SET_ACTIVE',
+                        startBar: barIndex,
+                        endBar: barIndex,
+                        price: nextPrice,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum,
+                        dir: activeTarget.dir,
+                        hit: false
+                    });
+                }
+            }
+        }
+
+        if (cbcPhlState.bull !== null) {
+            bullDir = cbcPhlState.bull ? 1 : -1;
+        }
+
+        const nextState: PHLChartState = {
+            ...prevState,
+            prevTimestamp,
+            prevChartClose,
+            chartAtr14State,
+            chartTargetAtrState,
+            htfAtrState,
+            prevHtfClose,
+            prevBucketTime,
+            curTrailPrice,
+            curTrailDir,
+            bullDir,
+            eventSeq,
+            activeTarget,
+            cbcPhlState,
+            cbcBucket,
+            cbcActiveZones
+        };
+
+        return {
+            nextState,
+            telemetry: {
+                barIndex,
+                timestamp: t,
+                bullState: bullDir,
+                trailPrice: curTrailPrice,
+                trailDir: curTrailDir,
+                pivotOps,
+                strategyOps,
+                targetOps,
+                v5ZoneOps
+            },
+            events: teacherEvents
+        };
     }
 
-    /**
-     * Validates all inputs/events and precomputes the complete commit plan
-     * (`preparedCachedEvents`, `preparedPivots`, `preparedClosedTargets`, `simActiveTarget`,
-     * `simTrailPrice`, `simTrailDir`) before any array mutation.
-     *
-     * Contracts:
-     * - Rollback guarantees apply to ordinary mutable arrays (`length` writable, not frozen/sealed),
-     *   not arbitrary proxies or hostile custom array overrides.
-     * - `distToProtectedAtr` is intentionally recomputed at confirmation close using `closePrice` and `atrVal`.
-     * - Prospective target prices are pre-checked to be finite and positive (> 0) defensively on every event.
-     * - Optional `protectedLevelTimestamp` is validated as a positive safe integer (bar-index helper has no wall-clock confirmation timestamp).
-     */
+    // =========================================================================
+    // Engine 2: Exact Frozen Strength=8 Teacher Path (V4 & V5.1 Parity)
+    // =========================================================================
+    private stepBarStrength8(
+        candle: CausalTeacherBar,
+        barIndex: number,
+        prevState: PHLChartState,
+        config: PHLChartConfig,
+        isDiscontinuity: boolean,
+        validOhlcv: boolean,
+        pivotOps: PHLConfirmedPivotMarker[],
+        strategyOps: PHLStrategyOp[],
+        targetOps: PHLTargetOp[],
+        v5ZoneOps: PHLV5ZoneOp[],
+        teacherEvents: CausalTeacherEvent[]
+    ): CausalTeacherStepResult<PHLChartState, PHLChartTelemetry> {
+        const t = candle.time;
+        const o = candle.open;
+        const h = candle.high;
+        const l = candle.low;
+        const c = candle.close;
+        const v = candle.volume;
+        const baseMs = config.baseIntervalMs;
+        const tfMs = config.zoneIntervalMs;
+        const discThresholdMs = Math.max(300_000, tfMs * 5);
+
+        let prevTimestamp = prevState.prevTimestamp;
+        let prevChartClose = prevState.prevChartClose;
+        let chartAtr14State = prevState.chartAtr14State;
+        let chartTargetAtrState = prevState.chartTargetAtrState;
+        let htfAtrState = prevState.htfAtrState;
+        let prevHtfClose = prevState.prevHtfClose;
+        let prevBucketTime = prevState.prevBucketTime;
+        let curTrailPrice = prevState.curTrailPrice;
+        let curTrailDir = prevState.curTrailDir;
+        let bullDir = prevState.bullDir;
+        let eventSeq = prevState.eventSeq;
+        let activeTarget = prevState.activeTarget ? { ...prevState.activeTarget } : null;
+
+        let v4PhlState = prevState.v4PhlState;
+        let v4AcceptedIdx = prevState.v4AcceptedIdx;
+        let htfIdx = prevState.htfIdx;
+        let htfAnchorMap = new Map<number, { peak: number; trough: number }>(prevState.htfBarAnchors);
+        let htfBucket = prevState.htfBucket ? { ...prevState.htfBucket } : null;
+
+        let v5PhlState = prevState.v5PhlState;
+        let v5Idx = prevState.v5Idx;
+        let v5PrevClose = prevState.v5PrevClose;
+        let v5AtrState = prevState.v5AtrState;
+        let v5ActiveZones = prevState.v5ActiveZones.map(z => ({ ...z }));
+
+        let emittedGapResetEvent = false;
+        const pushStrength8GapResetEvent = (endBarVal: number, isCorrupt = false) => {
+            if (emittedGapResetEvent) return;
+            emittedGapResetEvent = true;
+            eventSeq++;
+            teacherEvents.push({
+                eventId: `PHL_GAP_${eventSeq}`,
+                eventType: 'GAP_RESET',
+                direction: 'bull',
+                sourceBarIndex: barIndex,
+                sourceTimestamp: t,
+                confirmationBarIndex: barIndex,
+                confirmationTimestamp: t,
+                structuralContext: { isCorrupt, zoneEndBar: endBarVal }
+            });
+        };
+
+        // --- A. Exact V5.1 Entry Zones (`stepPHLV5` untouched) ---
+        const v5Enabled =
+            config.showEntryZones &&
+            baseMs === 60_000 &&
+            (tfMs === 60_000 || tfMs === 180_000 || tfMs === 300_000);
+
+        if (v5Enabled) {
+            const v5ValidOhlcv =
+                validOhlcv &&
+                t % 60_000 === 0;
+            const v5Backward = prevTimestamp !== null && t <= prevTimestamp;
+
+            if (!v5ValidOhlcv || v5Backward) {
+                v5ActiveZones = [];
+                v5PhlState = createInitialV5PHLState();
+                v5Idx = 0;
+                v5AtrState = undefined;
+                v5PrevClose = null;
+                pushStrength8GapResetEvent(Math.max(0, barIndex - 1), true);
+            } else {
+                const v5Disc = isDiscontinuity || (prevTimestamp !== null && t !== prevTimestamp + 60_000);
+                if (v5Disc) {
+                    v5AtrState = undefined;
+                    v5PrevClose = null;
+                    pushStrength8GapResetEvent(barIndex, false);
+                }
+                const v5AtrRes = updateWilderATR(h, l, v5PrevClose, 14, v5AtrState, v5Disc || v5Idx === 0);
+                v5AtrState = v5AtrRes.nextState;
+                v5PrevClose = c;
+                const v5AtrVal = v5AtrRes.isValid && v5AtrRes.atrValue > 0 ? v5AtrRes.atrValue : null;
+                const zoneTf: V5ZoneTimeframe = tfMs === 60_000 ? '1m' : tfMs === 180_000 ? '3m' : '5m';
+                const v5Cfg = createDefaultPHLV4Config(config.symbol, '1m', 60_000, zoneTf, {
+                    pivotStrength: config.pivotStrength,
+                    useValidPullbacks: config.useValidPullbacks,
+                    extraValidPullbacks: config.extraValidPullbacks
+                });
+
+                const v5Step = stepPHLV5(
+                    { time: t, open: o, high: h, low: l, close: c, volume: v, isSynthetic: false },
+                    v5Idx,
+                    v5PhlState,
+                    v5Cfg,
+                    v5Disc,
+                    v5AtrVal
+                );
+                v5PhlState = v5Step.nextState;
+                v5Idx++;
+
+                for (const ev of v5Step.lifecycleEvents) {
+                    const evDir: 1 | -1 = ev.zoneDirection === 'bull' ? 1 : -1;
+                    if (ev.eventType === 'CREATED') {
+                        v5ActiveZones.push({
+                            zoneId: ev.zoneId,
+                            dir: evDir,
+                            top: ev.zoneTop,
+                            bot: ev.zoneBot,
+                            startBar: barIndex
+                        });
+                        v5ZoneOps.push({
+                            kind: 'CREATED',
+                            zoneId: ev.zoneId,
+                            dir: evDir,
+                            top: ev.zoneTop,
+                            bot: ev.zoneBot,
+                            barIndex
+                        });
+                    } else if (ev.eventType === 'RETESTED') {
+                        v5ZoneOps.push({
+                            kind: 'RETESTED',
+                            zoneId: ev.zoneId,
+                            dir: evDir,
+                            top: ev.zoneTop,
+                            bot: ev.zoneBot,
+                            barIndex
+                        });
+                    } else if (ev.eventType === 'GAP_RESET') {
+                        v5ActiveZones = v5ActiveZones.filter(z => z.zoneId !== ev.zoneId);
+                        pushStrength8GapResetEvent(barIndex, false);
+                    } else if (ev.eventType === 'BROKEN' || ev.eventType === 'SUPERSEDED') {
+                        v5ActiveZones = v5ActiveZones.filter(z => z.zoneId !== ev.zoneId);
+                        v5ZoneOps.push({
+                            kind: ev.eventType,
+                            zoneId: ev.zoneId,
+                            dir: evDir,
+                            top: ev.zoneTop,
+                            bot: ev.zoneBot,
+                            barIndex
+                        });
+                    }
+                }
+            }
+        }
+
+        // --- B. Exact V4 Structural Events / Targets / Trail (`stepPHL` untouched) ---
+        const badOrderOrOhlcv = !validOhlcv || (prevTimestamp !== null && t <= prevTimestamp);
+
+        if (config.isHTF) {
+            const resetAllHtf = (resetEndBar: number) => {
+                v4PhlState = createInitialPHLState();
+                htfAtrState = undefined;
+                prevHtfClose = null;
+                htfIdx = 0;
+                htfAnchorMap.clear();
+                curTrailPrice = 0;
+                curTrailDir = 0;
+                bullDir = 0;
+                activeTarget = null;
+                pushStrength8GapResetEvent(Math.max(0, resetEndBar), badOrderOrOhlcv);
+            };
+
+            if (badOrderOrOhlcv) {
+                if (htfBucket !== null) htfBucket = { ...htfBucket, isCorrupt: true };
+                prevChartClose = null;
+                chartAtr14State = undefined;
+                chartTargetAtrState = undefined;
+                resetAllHtf(barIndex - 1);
+                return {
+                    nextState: {
+                        ...prevState,
+                        prevTimestamp,
+                        prevChartClose: null,
+                        chartAtr14State: undefined,
+                        chartTargetAtrState: undefined,
+                        htfAtrState,
+                        prevHtfClose,
+                        prevBucketTime,
+                        curTrailPrice: 0,
+                        curTrailDir: 0,
+                        bullDir: 0,
+                        eventSeq,
+                        activeTarget: null,
+                        v4PhlState,
+                        v4AcceptedIdx,
+                        htfIdx,
+                        htfBarAnchors: [],
+                        htfBucket,
+                        v5PhlState,
+                        v5Idx,
+                        v5PrevClose,
+                        v5AtrState,
+                        v5ActiveZones
+                    },
+                    telemetry: {
+                        barIndex,
+                        timestamp: t,
+                        bullState: 0,
+                        trailPrice: 0,
+                        trailDir: 0,
+                        pivotOps,
+                        strategyOps,
+                        targetOps,
+                        v5ZoneOps
+                    },
+                    events: teacherEvents
+                };
+            }
+
+            const missingRaw = isDiscontinuity || (prevTimestamp !== null && t !== prevTimestamp + baseMs);
+            if (missingRaw) {
+                prevChartClose = null;
+                chartAtr14State = undefined;
+                chartTargetAtrState = undefined;
+            }
+            prevTimestamp = t;
+            const tAtrRes = updateWilderATR(h, l, prevChartClose, config.targetAtrLen, chartTargetAtrState, missingRaw);
+            chartTargetAtrState = tAtrRes.nextState;
+            prevChartClose = c;
+            const chartStepAtr = (tAtrRes.isValid && tAtrRes.atrValue > 0 ? tAtrRes.atrValue : null) ?? (h - l);
+
+            const htfCfg: PHLConfig = {
+                ...createDefaultPHLConfig(config.symbol, `${Math.round(tfMs / 60_000)}m`, tfMs),
+                pivotStrength: config.pivotStrength,
+                useValidPullbacks: config.useValidPullbacks,
+                extraValidPullbacks: config.extraValidPullbacks
+            };
+
+            const flushBucket = (b: PHLChartHtfBucket) => {
+                const isComplete = !b.isCorrupt &&
+                    b.barCount === config.expectedBarsPerBucket &&
+                    b.peakChartTime >= 0 &&
+                    (t === b.time + tfMs - baseMs || b.lastChartBar !== barIndex);
+                if (!isComplete || b.barCount !== config.expectedBarsPerBucket) {
+                    resetAllHtf(b.lastChartBar);
+                    return;
+                }
+                const isHtfDisc = prevBucketTime !== -1 && (b.time - prevBucketTime) >= discThresholdMs;
+                if (isHtfDisc) {
+                    resetAllHtf(b.firstChartBar - 1);
+                }
+                prevBucketTime = b.time;
+                htfAnchorMap.set(htfIdx, { peak: b.peakChartBar, trough: b.troughChartBar });
+
+                const isResetStep = isHtfDisc || htfIdx === 0;
+                const atrRes = updateWilderATR(b.high, b.low, prevHtfClose, 14, htfAtrState, isResetStep);
+                htfAtrState = atrRes.nextState;
+                prevHtfClose = b.close;
+                const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
+
+                const step = stepPHL(
+                    { time: b.time, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume },
+                    htfIdx,
+                    v4PhlState,
+                    htfCfg,
+                    isResetStep,
+                    atrVal,
+                    null
+                );
+                v4PhlState = step.nextState;
+                htfIdx++;
+
+                if (step.events.length > 0) {
+                    const atr14Valid = atrVal !== null;
+                    for (const ev of step.events) {
+                        const isBullEv = ev.eventDirection === 'bull';
+                        const dir: 1 | -1 = isBullEv ? 1 : -1;
+                        const srcA = htfAnchorMap.get(ev.sourceBarIndex);
+                        const mappedSrcBar = srcA ? (isBullEv ? srcA.peak : srcA.trough) : b.firstChartBar;
+                        const mappedSrcTime = isBullEv && srcA?.peak === b.peakChartBar ? b.peakChartTime
+                            : (!isBullEv && srcA?.trough === b.troughChartBar ? b.troughChartTime : ev.sourceTimestamp);
+
+                        const protSlot = isBullEv ? step.activeProtectedLow : step.activeProtectedHigh;
+                        const pa = protSlot ? htfAnchorMap.get(protSlot.barIndex) : undefined;
+                        const protBar = protSlot ? (pa ? (isBullEv ? pa.trough : pa.peak) : b.lastChartBar) : null;
+                        const protTime = protSlot ? protSlot.time : null;
+                        const distProtAtr = protSlot && atr14Valid
+                            ? (isBullEv ? (b.close - protSlot.price) / atrVal! : (protSlot.price - b.close) / atrVal!)
+                            : null;
+                        const breakType = (ev.structuralContext['breakType'] === 'MSS' ? 'MSS' : 'BOS') as 'BOS' | 'MSS';
+                        const brokenPrice = Number(ev.structuralContext['brokenLevelPrice']);
+
+                        strategyOps.push({
+                            eventType: ev.eventType,
+                            eventDirection: ev.eventDirection,
+                            sourceBarIndex: mappedSrcBar,
+                            sourceTimestamp: mappedSrcTime,
+                            confirmationBarIndex: b.lastChartBar,
+                            confirmationTimestamp: t,
+                            breakType,
+                            brokenLevelPrice: brokenPrice,
+                            hasProtectedLevel: protSlot !== null,
+                            protectedLevelPrice: protSlot ? protSlot.price : null,
+                            barIndex: protBar,
+                            protectedLevelTimestamp: protTime,
+                            atr14Valid,
+                            distToProtectedAtr: distProtAtr,
+                            pbFromLowValid: Boolean(ev.structuralContext['pbFromLowValid']),
+                            pbFromHighValid: Boolean(ev.structuralContext['pbFromHighValid']),
+                            swingCount: 1,
+                            isExhaustion: false
+                        });
+
+                        eventSeq++;
+                        teacherEvents.push({
+                            eventId: `PHL_${eventSeq}`,
+                            eventType: ev.eventType,
+                            direction: ev.eventDirection,
+                            sourceBarIndex: mappedSrcBar,
+                            sourceTimestamp: mappedSrcTime,
+                            confirmationBarIndex: b.lastChartBar,
+                            confirmationTimestamp: t,
+                            structuralContext: {
+                                breakType,
+                                brokenLevelPrice: brokenPrice,
+                                hasProtectedLevel: protSlot !== null,
+                                protectedLevelPrice: protSlot ? protSlot.price : null,
+                                barIndex: protBar,
+                                protectedLevelTimestamp: protTime,
+                                atr14Valid,
+                                distToProtectedAtr: distProtAtr
+                            }
+                        });
+
+                        if (protSlot && protBar !== null) {
+                            pivotOps.push({
+                                barIndex: protBar,
+                                confirmedBarIndex: b.lastChartBar,
+                                price: protSlot.price,
+                                type: isBullEv ? 'low' : 'high'
+                            });
+                            curTrailPrice = protSlot.price;
+                            curTrailDir = dir;
+                        }
+
+                        if (config.targetReset === 'MSS & BOS' || breakType === 'MSS' || !activeTarget) {
+                            if (activeTarget) {
+                                targetOps.push({
+                                    kind: 'CLOSE_ACTIVE',
+                                    startBar: activeTarget.startBar,
+                                    endBar: b.lastChartBar,
+                                    price: activeTarget.price,
+                                    anchorPrice: activeTarget.anchorPrice,
+                                    stepNum: activeTarget.stepNum,
+                                    dir: activeTarget.dir,
+                                    hit: false
+                                });
+                            }
+                            const stepAtr = atrVal ?? (b.high - b.low);
+                            const nextPrice = brokenPrice + dir * stepAtr * config.targetStepMult;
+                            activeTarget = {
+                                startBar: b.lastChartBar,
+                                price: nextPrice,
+                                anchorPrice: brokenPrice,
+                                stepNum: 1,
+                                dir
+                            };
+                            targetOps.push({
+                                kind: 'SET_ACTIVE',
+                                startBar: b.lastChartBar,
+                                endBar: b.lastChartBar,
+                                price: nextPrice,
+                                anchorPrice: brokenPrice,
+                                stepNum: 1,
+                                dir,
+                                hit: false
+                            });
+                        }
+                    }
+                }
+
+                // Prune old anchors
+                const keepMin: number[] = [];
+                if (v4PhlState.window.length > 0) keepMin.push(v4PhlState.window[0].barIndex);
+                if (v4PhlState.ph) keepMin.push(v4PhlState.ph.barIndex);
+                if (v4PhlState.pl) keepMin.push(v4PhlState.pl.barIndex);
+                if (v4PhlState.trackHighIdx !== null) keepMin.push(v4PhlState.trackHighIdx);
+                if (v4PhlState.trackLowIdx !== null) keepMin.push(v4PhlState.trackLowIdx);
+                if (v4PhlState.lastHighIdx !== null) keepMin.push(v4PhlState.lastHighIdx);
+                if (v4PhlState.lastLowIdx !== null) keepMin.push(v4PhlState.lastLowIdx);
+                const minKeep = keepMin.length > 0 ? Math.min(...keepMin) : htfIdx;
+                for (const k of Array.from(htfAnchorMap.keys())) {
+                    if (k < minKeep) htfAnchorMap.delete(k);
+                }
+            };
+
+            const bStart = TimeframeResampler.getBucketStart(t, tfMs);
+            if (htfBucket !== null && bStart !== htfBucket.time) {
+                resetAllHtf(htfBucket.lastChartBar);
+                htfBucket = null;
+            }
+            if (missingRaw) {
+                resetAllHtf(barIndex - 1);
+                htfBucket = t === bStart
+                    ? {
+                        time: bStart, open: o, high: h, low: l, close: c, volume: v,
+                        firstChartBar: barIndex, lastChartBar: barIndex,
+                        peakChartBar: barIndex, troughChartBar: barIndex,
+                        peakChartTime: t, troughChartTime: t,
+                        barCount: 1, isCorrupt: false
+                    }
+                    : null;
+            } else if (htfBucket === null) {
+                if (t === bStart) {
+                    htfBucket = {
+                        time: bStart, open: o, high: h, low: l, close: c, volume: v,
+                        firstChartBar: barIndex, lastChartBar: barIndex,
+                        peakChartBar: barIndex, troughChartBar: barIndex,
+                        peakChartTime: t, troughChartTime: t,
+                        barCount: 1, isCorrupt: false
+                    };
+                }
+            } else {
+                const newHigh = h > htfBucket.high;
+                const newLow = l < htfBucket.low;
+                htfBucket = {
+                    time: htfBucket.time,
+                    open: htfBucket.open,
+                    high: newHigh ? h : htfBucket.high,
+                    low: newLow ? l : htfBucket.low,
+                    close: c,
+                    volume: htfBucket.volume + v,
+                    firstChartBar: htfBucket.firstChartBar,
+                    lastChartBar: barIndex,
+                    peakChartBar: newHigh ? barIndex : htfBucket.peakChartBar,
+                    troughChartBar: newLow ? barIndex : htfBucket.troughChartBar,
+                    peakChartTime: newHigh ? t : htfBucket.peakChartTime,
+                    troughChartTime: newLow ? t : htfBucket.troughChartTime,
+                    barCount: htfBucket.barCount + 1,
+                    isCorrupt: htfBucket.isCorrupt
+                };
+            }
+
+            if (htfBucket !== null && htfBucket.barCount === config.expectedBarsPerBucket && t === bStart + tfMs - baseMs) {
+                flushBucket(htfBucket);
+                htfBucket = null;
+            } else if (activeTarget && barIndex > activeTarget.startBar) {
+                const hit = config.targetTrigger === 'Wick (High/Low)'
+                    ? (activeTarget.dir === 1 ? h >= activeTarget.price : l <= activeTarget.price)
+                    : (activeTarget.dir === 1 ? c >= activeTarget.price : c <= activeTarget.price);
+                if (hit) {
+                    targetOps.push({
+                        kind: 'CLOSE_ACTIVE',
+                        startBar: activeTarget.startBar,
+                        endBar: barIndex,
+                        price: activeTarget.price,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum,
+                        dir: activeTarget.dir,
+                        hit: true
+                    });
+                    const nextPrice = activeTarget.price + activeTarget.dir * chartStepAtr * config.targetStepMult;
+                    activeTarget = {
+                        startBar: barIndex,
+                        price: nextPrice,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum + 1,
+                        dir: activeTarget.dir
+                    };
+                    targetOps.push({
+                        kind: 'SET_ACTIVE',
+                        startBar: barIndex,
+                        endBar: barIndex,
+                        price: nextPrice,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum,
+                        dir: activeTarget.dir,
+                        hit: false
+                    });
+                }
+            }
+
+            bullDir = v4PhlState.bull === true ? 1 : v4PhlState.bull === false ? -1 : 0;
+
+            return {
+                nextState: {
+                    ...prevState,
+                    prevTimestamp,
+                    prevChartClose,
+                    chartAtr14State,
+                    chartTargetAtrState,
+                    htfAtrState,
+                    prevHtfClose,
+                    prevBucketTime,
+                    curTrailPrice,
+                    curTrailDir,
+                    bullDir,
+                    eventSeq,
+                    activeTarget,
+                    v4PhlState,
+                    v4AcceptedIdx,
+                    htfIdx,
+                    htfBarAnchors: Array.from(htfAnchorMap.entries()),
+                    htfBucket,
+                    v5PhlState,
+                    v5Idx,
+                    v5PrevClose,
+                    v5AtrState,
+                    v5ActiveZones
+                },
+                telemetry: {
+                    barIndex,
+                    timestamp: t,
+                    bullState: bullDir,
+                    trailPrice: curTrailPrice,
+                    trailDir: curTrailDir,
+                    pivotOps,
+                    strategyOps,
+                    targetOps,
+                    v5ZoneOps
+                },
+                events: teacherEvents
+            };
+        }
+
+        // --- C. Native Current Chart Timeframe V4 (`stepPHL` untouched) ---
+        if (!badOrderOrOhlcv) {
+            const disc = isDiscontinuity || (prevTimestamp !== null && (t - prevTimestamp) >= discThresholdMs);
+            if (disc) {
+                prevChartClose = null;
+                chartAtr14State = undefined;
+                chartTargetAtrState = undefined;
+                curTrailPrice = 0;
+                curTrailDir = 0;
+                activeTarget = null;
+                pushStrength8GapResetEvent(Math.max(0, barIndex - 1), false);
+            }
+            prevTimestamp = t;
+
+            const atrRes = updateWilderATR(h, l, prevChartClose, 14, chartAtr14State, disc);
+            chartAtr14State = atrRes.nextState;
+            const targetAtrRes = config.targetAtrLen === 14
+                ? atrRes
+                : updateWilderATR(h, l, prevChartClose, config.targetAtrLen, chartTargetAtrState, disc);
+            if (config.targetAtrLen !== 14) chartTargetAtrState = targetAtrRes.nextState;
+            prevChartClose = c;
+
+            const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
+            const stepAtr = (targetAtrRes.isValid && targetAtrRes.atrValue > 0 ? targetAtrRes.atrValue : null) ?? (h - l);
+            const baseCfg = createDefaultPHLConfig(config.symbol, `${Math.round(baseMs / 60_000)}m`, baseMs);
+            const phlCfg: PHLConfig = {
+                ...baseCfg,
+                pivotStrength: config.pivotStrength,
+                useValidPullbacks: config.useValidPullbacks,
+                extraValidPullbacks: config.extraValidPullbacks
+            };
+
+            const step = stepPHL({ time: t, open: o, high: h, low: l, close: c, volume: v }, v4AcceptedIdx, v4PhlState, phlCfg, disc, atrVal, null);
+            v4PhlState = step.nextState;
+            v4AcceptedIdx++;
+
+            if (step.events.length > 0) {
+                const atr14Valid = atrVal !== null;
+                for (const ev of step.events) {
+                    const isBullEv = ev.eventDirection === 'bull';
+                    const dir: 1 | -1 = isBullEv ? 1 : -1;
+                    const ctx = ev.structuralContext;
+                    const breakType = (ctx['breakType'] === 'MSS' ? 'MSS' : 'BOS') as 'BOS' | 'MSS';
+                    const brokenPrice = Number(ctx['brokenLevelPrice']);
+                    const hasProt = Boolean(ctx['hasProtectedLevel']);
+                    const stepSlot = isBullEv ? step.activeProtectedLow : step.activeProtectedHigh;
+                    const rawProtPrice = ctx['protectedLevelPrice'];
+                    const evProtPrice = hasProt && typeof rawProtPrice === 'number' && Number.isFinite(rawProtPrice) && rawProtPrice > 0
+                        ? rawProtPrice
+                        : null;
+                    const rawOptBar = (ctx as Record<string, unknown>)['protectedLevelBarIndex'];
+                    const rawOptTime = (ctx as Record<string, unknown>)['protectedLevelTimestamp'];
+                    let protBar: number | null = hasProt && typeof rawOptBar === 'number' ? rawOptBar : null;
+                    let protTime: number | null = hasProt && typeof rawOptTime === 'number' ? rawOptTime : null;
+                    if (hasProt && evProtPrice !== null && stepSlot !== null && stepSlot.price === evProtPrice) {
+                        protBar = protBar ?? stepSlot.barIndex;
+                        protTime = protTime ?? stepSlot.time;
+                    }
+                    const distProtAtr = hasProt && evProtPrice !== null && atr14Valid
+                        ? (isBullEv ? (c - evProtPrice) / atrVal! : (evProtPrice - c) / atrVal!)
+                        : null;
+
+                    strategyOps.push({
+                        eventType: ev.eventType,
+                        eventDirection: ev.eventDirection,
+                        sourceBarIndex: ev.sourceBarIndex,
+                        sourceTimestamp: ev.sourceTimestamp,
+                        confirmationBarIndex: barIndex,
+                        confirmationTimestamp: t,
+                        breakType,
+                        brokenLevelPrice: brokenPrice,
+                        hasProtectedLevel: hasProt,
+                        protectedLevelPrice: evProtPrice,
+                        barIndex: protBar,
+                        protectedLevelTimestamp: protTime,
+                        atr14Valid,
+                        distToProtectedAtr: distProtAtr,
+                        pbFromLowValid: Boolean(ctx['pbFromLowValid']),
+                        pbFromHighValid: Boolean(ctx['pbFromHighValid']),
+                        swingCount: 1,
+                        isExhaustion: false
+                    });
+
+                    eventSeq++;
+                    teacherEvents.push({
+                        eventId: `PHL_${eventSeq}`,
+                        eventType: ev.eventType,
+                        direction: ev.eventDirection,
+                        sourceBarIndex: ev.sourceBarIndex,
+                        sourceTimestamp: ev.sourceTimestamp,
+                        confirmationBarIndex: barIndex,
+                        confirmationTimestamp: t,
+                        structuralContext: {
+                            breakType,
+                            brokenLevelPrice: brokenPrice,
+                            hasProtectedLevel: hasProt,
+                            protectedLevelPrice: evProtPrice,
+                            barIndex: protBar,
+                            protectedLevelTimestamp: protTime,
+                            atr14Valid,
+                            distToProtectedAtr: distProtAtr
+                        }
+                    });
+
+                    if (hasProt && evProtPrice !== null && protBar !== null) {
+                        pivotOps.push({
+                            barIndex: protBar,
+                            confirmedBarIndex: barIndex,
+                            price: evProtPrice,
+                            type: isBullEv ? 'low' : 'high'
+                        });
+                        curTrailPrice = evProtPrice;
+                        curTrailDir = dir;
+                    }
+
+                    if (config.targetReset === 'MSS & BOS' || breakType === 'MSS' || !activeTarget) {
+                        if (activeTarget) {
+                            targetOps.push({
+                                kind: 'CLOSE_ACTIVE',
+                                startBar: activeTarget.startBar,
+                                endBar: barIndex,
+                                price: activeTarget.price,
+                                anchorPrice: activeTarget.anchorPrice,
+                                stepNum: activeTarget.stepNum,
+                                dir: activeTarget.dir,
+                                hit: false
+                            });
+                        }
+                        const targetPrice = brokenPrice + dir * stepAtr * config.targetStepMult;
+                        activeTarget = {
+                            startBar: barIndex,
+                            price: targetPrice,
+                            anchorPrice: brokenPrice,
+                            stepNum: 1,
+                            dir
+                        };
+                        targetOps.push({
+                            kind: 'SET_ACTIVE',
+                            startBar: barIndex,
+                            endBar: barIndex,
+                            price: targetPrice,
+                            anchorPrice: brokenPrice,
+                            stepNum: 1,
+                            dir,
+                            hit: false
+                        });
+                    }
+                }
+            } else if (activeTarget && barIndex > activeTarget.startBar) {
+                const hit = config.targetTrigger === 'Wick (High/Low)'
+                    ? (activeTarget.dir === 1 ? h >= activeTarget.price : l <= activeTarget.price)
+                    : (activeTarget.dir === 1 ? c >= activeTarget.price : c <= activeTarget.price);
+                if (hit) {
+                    targetOps.push({
+                        kind: 'CLOSE_ACTIVE',
+                        startBar: activeTarget.startBar,
+                        endBar: barIndex,
+                        price: activeTarget.price,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum,
+                        dir: activeTarget.dir,
+                        hit: true
+                    });
+                    const nextPrice = activeTarget.price + activeTarget.dir * stepAtr * config.targetStepMult;
+                    activeTarget = {
+                        startBar: barIndex,
+                        price: nextPrice,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum + 1,
+                        dir: activeTarget.dir
+                    };
+                    targetOps.push({
+                        kind: 'SET_ACTIVE',
+                        startBar: barIndex,
+                        endBar: barIndex,
+                        price: nextPrice,
+                        anchorPrice: activeTarget.anchorPrice,
+                        stepNum: activeTarget.stepNum,
+                        dir: activeTarget.dir,
+                        hit: false
+                    });
+                }
+            }
+
+            bullDir = v4PhlState.bull === true ? 1 : v4PhlState.bull === false ? -1 : 0;
+        } else {
+            prevChartClose = null;
+            chartAtr14State = undefined;
+            chartTargetAtrState = undefined;
+            bullDir = 0;
+            curTrailPrice = 0;
+            curTrailDir = 0;
+            activeTarget = null;
+            v4PhlState = createInitialPHLState();
+            v4AcceptedIdx = 0;
+            pushStrength8GapResetEvent(Math.max(0, barIndex - 1), true);
+        }
+
+        return {
+            nextState: {
+                ...prevState,
+                prevTimestamp,
+                prevChartClose,
+                chartAtr14State,
+                chartTargetAtrState,
+                htfAtrState,
+                prevHtfClose,
+                prevBucketTime,
+                curTrailPrice,
+                curTrailDir,
+                bullDir,
+                eventSeq,
+                activeTarget,
+                v4PhlState,
+                v4AcceptedIdx,
+                htfIdx,
+                htfBarAnchors: Array.from(htfAnchorMap.entries()),
+                htfBucket,
+                v5PhlState,
+                v5Idx,
+                v5PrevClose,
+                v5AtrState,
+                v5ActiveZones
+            },
+            telemetry: {
+                barIndex,
+                timestamp: t,
+                bullState: bullDir,
+                trailPrice: curTrailPrice,
+                trailDir: curTrailDir,
+                pivotOps,
+                strategyOps,
+                targetOps,
+                v5ZoneOps
+            },
+            events: teacherEvents
+        };
+    }
+
+    private syncOutputsFromDataStore(ds: DataStore): void {
+        const len = ds.length;
+        if (len === 0) {
+            this.clearChartCaches();
+            this.lastCalculatedLength = 0;
+            return;
+        }
+
+        const renderKey = `${this.revision}:${this.getLastRenderKey()}`;
+        if (this.lastSyncedRenderKey === renderKey && this.lastCalculatedLength === len) {
+            return;
+        }
+
+        this.ensureCapacity(len);
+        this.trailPrices.fill(0, 0, len);
+        this.trailDirs.fill(0, 0, len);
+        this.bullStates.fill(0, 0, len);
+        this.discontinuityBreaks.fill(0, 0, len);
+
+        const telemetry = this.getCachedTelemetry();
+        const gapResetEndByBar = new Map<number, number>();
+        for (const ev of this.getCachedEvents()) {
+            if (ev.eventType === 'GAP_RESET') {
+                const rawEnd = ev.structuralContext?.['zoneEndBar'];
+                const endBar = typeof rawEnd === 'number' && Number.isFinite(rawEnd)
+                    ? rawEnd
+                    : Math.max(0, ev.confirmationBarIndex - 1);
+                gapResetEndByBar.set(ev.confirmationBarIndex, endBar);
+            }
+        }
+        const cfg = this.createConfig();
+        const strategyEvents: StrategyEvent[] = [];
+        const pivots: PHLConfirmedPivotMarker[] = [];
+        const pivotDedup = new Set<string>();
+        const closedTargets: PHLTargetSegment[] = [];
+        let openTarget: PHLActiveTargetState | null = null;
+
+        interface MutableChartZone {
+            zoneId: string;
+            direction: 1 | -1;
+            top: number;
+            bot: number;
+            startBar: number;
+            endBar: number;
+            status: 'ACTIVE' | 'BROKEN' | 'SUPERSEDED' | 'GAP_RESET';
+            retestBars: number[];
+        }
+        const activeZones = new Map<string, MutableChartZone>();
+        const allZones: MutableChartZone[] = [];
+
+        const tfMs = cfg.zoneIntervalMs;
+        const baseMs = cfg.baseIntervalMs;
+        const tfLabel = cfg.isHTF ? `${Math.round(tfMs / 60_000)}m` : `${Math.round(baseMs / 60_000)}m`;
+        let stratSeq = 0;
+
+        for (let idx = 0; idx < telemetry.length; idx++) {
+            const tm = telemetry[idx];
+            const gapEndBar = gapResetEndByBar.get(tm.barIndex);
+            if (gapEndBar !== undefined) {
+                this.discontinuityBreaks[tm.barIndex] = 1;
+                if (openTarget) {
+                    closedTargets.push({
+                        startBar: openTarget.startBar,
+                        endBar: Math.max(openTarget.startBar, tm.barIndex - 1),
+                        price: openTarget.price,
+                        entryPrice: openTarget.anchorPrice,
+                        stepNum: openTarget.stepNum,
+                        dir: openTarget.dir,
+                        hit: false
+                    });
+                    openTarget = null;
+                }
+                for (const az of activeZones.values()) {
+                    az.status = 'GAP_RESET';
+                    az.endBar = Math.max(az.startBar, gapEndBar);
+                }
+                activeZones.clear();
+            }
+
+            this.trailPrices[idx] = tm.trailPrice;
+            this.trailDirs[idx] = tm.trailDir;
+            this.bullStates[idx] = tm.bullState;
+
+            for (const p of tm.pivotOps) {
+                const pk = `${p.barIndex}|${p.confirmedBarIndex}|${p.type}`;
+                if (!pivotDedup.has(pk)) {
+                    pivotDedup.add(pk);
+                    pivots.push(p);
+                }
+            }
+
+            for (const op of tm.strategyOps) {
+                stratSeq++;
+                const confBar = op.confirmationBarIndex;
+                const obsIdx = Math.min(len - 1, confBar);
+                const obsTs = obsIdx * 6 < ds.data.length ? ds.data[obsIdx * 6] : op.confirmationTimestamp;
+                const lag = Math.max(0, confBar - op.sourceBarIndex);
+                const eventId = `PHL_${cfg.symbol}_${tfLabel}_${op.eventType}_${stratSeq}_${op.confirmationTimestamp}`;
+                const disc = `${cfg.symbol}::PHL_BOS_MSS_v1::${tfLabel}::${op.eventType}::${op.confirmationTimestamp}::${stratSeq}`;
+                strategyEvents.push({
+                    eventId,
+                    eventDiscriminator: disc,
+                    strategyId: 'PHL_BOS_MSS',
+                    strategyVersion: 'PHL_BOS_MSS_v1',
+                    symbol: cfg.symbol,
+                    timeframe: tfLabel,
+                    eventType: op.eventType,
+                    eventDirection: op.eventDirection,
+                    sourceBarIndex: op.sourceBarIndex,
+                    sourceTimestamp: op.sourceTimestamp,
+                    confirmationBarIndex: confBar,
+                    confirmationTimestamp: op.confirmationTimestamp,
+                    confirmationLagBars: lag,
+                    observationBarIndex: obsIdx,
+                    observationTimestamp: obsTs,
+                    entryBarIndex: confBar + 1,
+                    entryTimestamp: confBar + 1 < len ? ds.data[(confBar + 1) * 6] : null,
+                    structuralContext: {
+                        breakType: op.breakType,
+                        brokenLevelPrice: op.brokenLevelPrice,
+                        hasProtectedLevel: op.hasProtectedLevel,
+                        protectedLevelPrice: op.protectedLevelPrice as any,
+                        protectedLevelBarIndex: op.barIndex as any,
+                        protectedLevelTimestamp: op.protectedLevelTimestamp as any,
+                        atr14Valid: op.atr14Valid,
+                        distToProtectedAtr: op.distToProtectedAtr as any,
+                        pbFromLowValid: op.pbFromLowValid,
+                        pbFromHighValid: op.pbFromHighValid,
+                        swingCount: op.swingCount,
+                        isExhaustion: op.isExhaustion
+                    }
+                } as unknown as StrategyEvent);
+            }
+
+            for (const top of tm.targetOps) {
+                if (top.kind === 'CLOSE_ACTIVE') {
+                    closedTargets.push({
+                        startBar: top.startBar,
+                        endBar: top.endBar,
+                        price: top.price,
+                        entryPrice: top.anchorPrice,
+                        stepNum: top.stepNum,
+                        dir: top.dir,
+                        hit: top.hit
+                    });
+                    openTarget = null;
+                } else {
+                    openTarget = {
+                        startBar: top.startBar,
+                        price: top.price,
+                        anchorPrice: top.anchorPrice,
+                        stepNum: top.stepNum,
+                        dir: top.dir
+                    };
+                }
+            }
+
+            for (const zop of tm.v5ZoneOps) {
+                if (zop.kind === 'GAP_RESET_ALL') {
+                    for (const az of activeZones.values()) {
+                        az.status = 'GAP_RESET';
+                        az.endBar = Math.max(az.startBar, zop.barIndex);
+                    }
+                    activeZones.clear();
+                } else if (zop.kind === 'CREATED') {
+                    const mz: MutableChartZone = {
+                        zoneId: zop.zoneId,
+                        direction: zop.dir,
+                        top: zop.top,
+                        bot: zop.bot,
+                        startBar: zop.barIndex,
+                        endBar: zop.barIndex,
+                        status: 'ACTIVE',
+                        retestBars: []
+                    };
+                    activeZones.set(zop.zoneId, mz);
+                    allZones.push(mz);
+                } else if (zop.kind === 'RETESTED') {
+                    activeZones.get(zop.zoneId)?.retestBars.push(zop.barIndex);
+                } else {
+                    const existing = activeZones.get(zop.zoneId);
+                    if (existing) {
+                        existing.status = zop.kind;
+                        existing.endBar = zop.barIndex;
+                        activeZones.delete(zop.zoneId);
+                    }
+                }
+            }
+        }
+
+        if (openTarget) {
+            closedTargets.push({
+                startBar: openTarget.startBar,
+                endBar: len - 1 + 10,
+                price: openTarget.price,
+                entryPrice: openTarget.anchorPrice,
+                stepNum: openTarget.stepNum,
+                dir: openTarget.dir,
+                hit: false
+            });
+        }
+
+        for (const az of activeZones.values()) {
+            az.endBar = len - 1;
+        }
+
+        this.cachedEvents = strategyEvents;
+        this.confirmedPivots = pivots;
+        this.targetSegments = closedTargets;
+        this.entryZones = cfg.showEntryZones ? allZones : [];
+        this.lastCalculatedLength = len;
+        this.lastSyncedRenderKey = renderKey;
+    }
+
+    public override calculate(ds: DataStore): void {
+        this.syncRuntimeBaseInterval(ds);
+        super.calculate(ds);
+        this.syncOutputsFromDataStore(ds);
+    }
+
+    public override update(ds: DataStore, isClosedTick: boolean): void {
+        this.syncRuntimeBaseInterval(ds);
+        super.update(ds, isClosedTick);
+        this.syncOutputsFromDataStore(ds);
+    }
+
     public static applyBarEvents(params: {
         events: readonly StrategyEvent[];
         activeProtectedLow: { barIndex: number; price: number; time: number } | null;
@@ -308,7 +2073,6 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
             throw new Error('PHL Indicator Error: stepAtr and targetStepMult must be finite positive numbers.');
         }
 
-        // Copy & validate initial caller-owned activeTarget before simulation (never read during commit)
         let simActiveTarget: { startBar: number; price: number; entryPrice: number; stepNum: number; dir: 1 | -1 } | null = null;
         if (params.activeTarget !== null) {
             const at = params.activeTarget;
@@ -497,7 +2261,6 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
             }
         }
 
-        // Pure commit phase: appends precomputed objects only (no caller-object property reads or validation)
         const origCachedLen = params.cachedEvents.length;
         const origPivotsLen = params.confirmedPivots.length;
         const origTargetsLen = params.targetSegments.length;
@@ -522,622 +2285,7 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
         return { activeTarget: simActiveTarget, curTrailPrice: simTrailPrice, curTrailDir: simTrailDir };
     }
 
-    private computeV5EntryZones(
-        ds: DataStore,
-        chartTfMs: number,
-        tfMs: number,
-        pivotStrength: number,
-        useValidPullbacks: boolean,
-        extraValidPullbacks: boolean
-    ): PHLV5ChartEntryZone[] {
-        if (!this.getParam<boolean>('showEntryZones', true)) return [];
-        if (chartTfMs !== 60_000 || (tfMs !== 60_000 && tfMs !== 180_000 && tfMs !== 300_000)) return [];
-
-        const len = ds.length;
-        if (len === 0) return [];
-
-        const zoneTf: V5ZoneTimeframe = tfMs === 60_000 ? '1m' : tfMs === 180_000 ? '3m' : '5m';
-        const v5Cfg = createDefaultPHLV4Config(this.currentSymbol, '1m', 60_000, zoneTf, {
-            pivotStrength,
-            useValidPullbacks,
-            extraValidPullbacks
-        });
-        const cacheKey = `${this.currentSymbol}:${tfMs}:${pivotStrength}:${useValidPullbacks}:${extraValidPullbacks}:${ds.data[0]}`;
-        const closedTarget = len - 1;
-        const closedLastTs = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6] : -1;
-        const closedLastClose = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6 + 4] : -1;
-
-        interface MutableChartZone {
-            zoneId: string;
-            direction: 1 | -1;
-            top: number;
-            bot: number;
-            startBar: number;
-            endBar: number;
-            status: 'ACTIVE' | 'BROKEN' | 'SUPERSEDED' | 'GAP_RESET';
-            retestBars: number[];
-        }
-
-        const stepOneBar = (
-            i: number,
-            st: {
-                v5State: V5PHLState;
-                v5BarIdx: number;
-                atrState: ATRPeriodState | undefined;
-                prevClose: number | null;
-                prevTime: number;
-                activeMap: Map<string, MutableChartZone>;
-                allZones: MutableChartZone[];
-            }
-        ) => {
-            const base = i * 6;
-            const t = ds.data[base], o = ds.data[base + 1], h = ds.data[base + 2];
-            const l = ds.data[base + 3], c = ds.data[base + 4], v = ds.data[base + 5];
-            const validOhlcv = Number.isSafeInteger(t) && t > 0 && t % 60_000 === 0 &&
-                Number.isFinite(o) && o > 0 && Number.isFinite(h) && h > 0 &&
-                Number.isFinite(l) && l > 0 && Number.isFinite(c) && c > 0 &&
-                Number.isFinite(v) && v >= 0 && h >= l && h >= Math.max(o, c) && l <= Math.min(o, c);
-
-            if (!validOhlcv || (st.prevTime !== -1 && t <= st.prevTime)) {
-                for (const az of st.activeMap.values()) {
-                    az.status = 'GAP_RESET';
-                    az.endBar = Math.max(az.startBar, i - 1);
-                }
-                st.activeMap.clear();
-                st.v5State = createInitialV5PHLState();
-                st.v5BarIdx = 0;
-                st.atrState = undefined;
-                st.prevClose = null;
-                return;
-            }
-
-            const isDisc = st.prevTime !== -1 && t !== st.prevTime + 60_000;
-            const atrRes = updateWilderATR(h, l, st.prevClose, 14, st.atrState, isDisc || st.v5BarIdx === 0);
-            st.atrState = atrRes.nextState;
-            st.prevClose = c;
-            st.prevTime = t;
-            const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
-
-            const step = stepPHLV5(
-                { time: t, open: o, high: h, low: l, close: c, volume: v, isSynthetic: false },
-                st.v5BarIdx,
-                st.v5State,
-                v5Cfg,
-                isDisc,
-                atrVal
-            );
-            st.v5State = step.nextState;
-            st.v5BarIdx++;
-
-            for (const ev of step.lifecycleEvents) {
-                if (ev.eventType === 'CREATED') {
-                    const mz: MutableChartZone = {
-                        zoneId: ev.zoneId,
-                        direction: ev.zoneDirection === 'bull' ? 1 : -1,
-                        top: ev.zoneTop,
-                        bot: ev.zoneBot,
-                        startBar: i,
-                        endBar: i,
-                        status: 'ACTIVE',
-                        retestBars: []
-                    };
-                    st.activeMap.set(ev.zoneId, mz);
-                    st.allZones.push(mz);
-                } else if (ev.eventType === 'RETESTED') {
-                    st.activeMap.get(ev.zoneId)?.retestBars.push(i);
-                } else if (ev.eventType === 'BROKEN' || ev.eventType === 'SUPERSEDED' || ev.eventType === 'GAP_RESET') {
-                    const existing = st.activeMap.get(ev.zoneId);
-                    if (existing) {
-                        existing.status = ev.eventType;
-                        existing.endBar = i;
-                        st.activeMap.delete(ev.zoneId);
-                    }
-                }
-            }
-        };
-
-        const canReuseClosed = this.v5CacheKey === cacheKey &&
-            (this.v5ClosedCount === closedTarget || (this.v5ClosedCount === closedTarget - 1 && closedTarget > 0)) &&
-            (this.v5ClosedCount === 0 ||
-                (ds.data[(this.v5ClosedCount - 1) * 6] === this.v5ClosedLastTs &&
-                 ds.data[(this.v5ClosedCount - 1) * 6 + 4] === this.v5ClosedLastClose));
-
-        let startClosedIdx = 0;
-        if (!canReuseClosed) {
-            this.v5CacheKey = cacheKey;
-            this.v5ClosedCount = 0;
-            this.v5ClosedLastTs = -1;
-            this.v5ClosedLastClose = -1;
-            this.v5ClosedState = createInitialV5PHLState();
-            this.v5ClosedIdx = 0;
-            this.v5ClosedAtrState = undefined;
-            this.v5ClosedPrevClose = null;
-            this.v5ClosedPrevTime = -1;
-            this.v5ClosedActiveMap.clear();
-            this.v5ClosedZones = [];
-        } else {
-            startClosedIdx = this.v5ClosedCount;
-        }
-
-        if (startClosedIdx < closedTarget) {
-            const closedCtx = {
-                v5State: this.v5ClosedState,
-                v5BarIdx: this.v5ClosedIdx,
-                atrState: this.v5ClosedAtrState,
-                prevClose: this.v5ClosedPrevClose,
-                prevTime: this.v5ClosedPrevTime,
-                activeMap: this.v5ClosedActiveMap,
-                allZones: this.v5ClosedZones
-            };
-            for (let i = startClosedIdx; i < closedTarget; i++) {
-                stepOneBar(i, closedCtx);
-            }
-            this.v5ClosedState = closedCtx.v5State;
-            this.v5ClosedIdx = closedCtx.v5BarIdx;
-            this.v5ClosedAtrState = closedCtx.atrState;
-            this.v5ClosedPrevClose = closedCtx.prevClose;
-            this.v5ClosedPrevTime = closedCtx.prevTime;
-            this.v5ClosedCount = closedTarget;
-            this.v5ClosedLastTs = closedLastTs;
-            this.v5ClosedLastClose = closedLastClose;
-        }
-
-        const liveActiveMap = new Map<string, MutableChartZone>();
-        const activeOldToClone = new Map<MutableChartZone, MutableChartZone>();
-        for (const [zid, az] of this.v5ClosedActiveMap.entries()) {
-            const c: MutableChartZone = { ...az, retestBars: [...az.retestBars] };
-            liveActiveMap.set(zid, c);
-            activeOldToClone.set(az, c);
-        }
-        const finalZones = this.v5ClosedZones.map(z => activeOldToClone.get(z) ?? z);
-        const liveCtx = {
-            v5State: this.v5ClosedState,
-            v5BarIdx: this.v5ClosedIdx,
-            atrState: this.v5ClosedAtrState,
-            prevClose: this.v5ClosedPrevClose,
-            prevTime: this.v5ClosedPrevTime,
-            activeMap: liveActiveMap,
-            allZones: finalZones
-        };
-        stepOneBar(len - 1, liveCtx);
-
-        for (const az of liveCtx.activeMap.values()) {
-            az.endBar = len - 1;
-        }
-        return finalZones;
-    }
-
-    public calculate(ds: DataStore): void {
-        const len = ds.length;
-        if (len === 0) return;
-        this.ensureCapacity(len);
-
-        const pivotStrength = Math.max(1, Math.round(this.getParam<number>('pivotStrength', 8)));
-        const useValidPullbacks = this.getParam<boolean>('useValidPullbacks', true);
-        const extraValidPullbacks = this.getParam<boolean>('extraValidPullbacks', false);
-        const targetReset = this.getParam<string>('targetReset', 'MSS & BOS');
-        const targetTrigger = this.getParam<string>('targetTrigger', 'Close Only');
-        const targetAtrLen = Math.max(2, Math.round(this.getParam<number>('targetAtrLen', 14)));
-        const targetStepMult = Math.max(0.1, this.getParam<number>('targetStepMult', 2.0));
-        const showEntryZones = this.getParam<boolean>('showEntryZones', true);
-        const chartTfMs = (len >= 2 && ds.data[6] > ds.data[0]) ? (ds.data[6] - ds.data[0]) : 60_000;
-        const tfMs = this.getEffectiveTfMs(chartTfMs);
-        const isHTF = tfMs > chartTfMs;
-        const discThresholdMs = Math.max(300_000, tfMs * 5);
-
-        const lastBase = (len - 1) * 6;
-        const rev = (ds as any).revision ?? 0;
-        const hash = `${this.currentSymbol}:${chartTfMs}:${tfMs}:${pivotStrength}:${useValidPullbacks}:${extraValidPullbacks}:${targetReset}:${targetTrigger}:${targetAtrLen}:${targetStepMult}:${showEntryZones}:${len}:${rev}:${ds.data[0]}:${ds.data[lastBase]}:${ds.data[lastBase + 4]}`;
-        if (this.lastStateHash === hash && this.lastCalculatedLength === len) return;
-
-        this.cachedEvents = [];
-        this.confirmedPivots = [];
-        this.targetSegments = [];
-        this.entryZones = [];
-        this.trailPrices.fill(0, 0, len);
-        this.trailDirs.fill(0, 0, len);
-        this.bullStates.fill(0, 0, len);
-        this.discontinuityBreaks.fill(0, 0, len);
-
-        this.entryZones = this.computeV5EntryZones(ds, chartTfMs, tfMs, pivotStrength, useValidPullbacks, extraValidPullbacks);
-
-        if (isHTF) {
-            interface HtfPhlBucket {
-                time: number;
-                open: number;
-                high: number;
-                low: number;
-                close: number;
-                volume: number;
-                firstChartBar: number;
-                lastChartBar: number;
-                peakChartBar: number;
-                troughChartBar: number;
-                barCount: number;
-                isCorrupt: boolean;
-            }
-            const htfCfg = {
-                ...createDefaultPHLConfig(this.currentSymbol, `${Math.round(tfMs / 60_000)}m`, tfMs),
-                pivotStrength,
-                useValidPullbacks,
-                extraValidPullbacks
-            };
-            const expectedPerBucket = tfMs / chartTfMs; // Guaranteed positive integer by getEffectiveTfMs
-
-            let phlState = createInitialPHLState();
-            let htfAtrState: ATRPeriodState | undefined;
-            let chartTargetAtrState: ATRPeriodState | undefined;
-            let prevChartClose: number | null = null;
-            let prevHtfClose: number | null = null;
-            let prevChartTime = -1;
-            let prevBucketTime = -1;
-            let htfIdx = 0;
-            const anchors = new Map<number, { peak: number; trough: number }>();
-
-            let curTrailPrice = 0;
-            let curTrailDir: 1 | -1 | 0 = 0;
-            let activeTarget: { startBar: number; price: number; entryPrice: number; stepNum: number; dir: 1 | -1 } | null = null;
-            let activeBucket: HtfPhlBucket | null = null;
-
-            const resetAllHtfState = (resetEndBar: number) => {
-                phlState = createInitialPHLState();
-                htfAtrState = undefined;
-                prevHtfClose = null;
-                htfIdx = 0;
-                anchors.clear();
-                curTrailPrice = 0;
-                curTrailDir = 0;
-                if (activeTarget) {
-                    this.targetSegments.push({ ...activeTarget, endBar: Math.max(activeTarget.startBar, resetEndBar), hit: false });
-                    activeTarget = null;
-                }
-            };
-
-            const flushBucket = (b: HtfPhlBucket) => {
-                const isComplete = !b.isCorrupt &&
-                    b.barCount === expectedPerBucket &&
-                    ds.data[b.lastChartBar * 6] === b.time + tfMs - chartTfMs;
-                if (!isComplete) {
-                    resetAllHtfState(b.lastChartBar);
-                    return;
-                }
-                const isHtfDisc = prevBucketTime !== -1 && (b.time - prevBucketTime) >= discThresholdMs;
-                if (isHtfDisc) {
-                    this.discontinuityBreaks[b.firstChartBar] = 1;
-                    resetAllHtfState(b.firstChartBar - 1);
-                }
-                prevBucketTime = b.time;
-                anchors.set(htfIdx, { peak: b.peakChartBar, trough: b.troughChartBar });
-
-                const isResetStep = isHtfDisc || htfIdx === 0;
-                const atrRes = updateWilderATR(b.high, b.low, prevHtfClose, 14, htfAtrState, isResetStep);
-                htfAtrState = atrRes.nextState;
-                prevHtfClose = b.close;
-                const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
-
-                const step = stepPHL(
-                    { time: b.time, open: b.open, high: b.high, low: b.low, close: b.close, volume: b.volume },
-                    htfIdx,
-                    phlState,
-                    htfCfg,
-                    isResetStep,
-                    atrVal,
-                    null
-                );
-                phlState = step.nextState;
-                htfIdx++;
-
-                if (step.events.length > 0) {
-                    const atr14Valid = atrVal !== null;
-                    for (const ev of step.events) {
-                        const isBullEv = ev.eventDirection === 'bull';
-                        const srcA = anchors.get(ev.sourceBarIndex);
-                        const mappedSrcBar = srcA ? (isBullEv ? srcA.peak : srcA.trough) : b.firstChartBar;
-
-                        const protSlot = isBullEv ? step.activeProtectedLow : step.activeProtectedHigh;
-                        const pa = protSlot ? anchors.get(protSlot.barIndex) : undefined;
-                        const protBar = protSlot ? (pa ? (isBullEv ? pa.trough : pa.peak) : b.lastChartBar) : null;
-                        const protTime = protBar !== null ? ds.data[protBar * 6] : null;
-                        const distProtAtr = protSlot && atr14Valid
-                            ? (isBullEv ? (b.close - protSlot.price) / atrVal! : (protSlot.price - b.close) / atrVal!)
-                            : null;
-
-                        this.cachedEvents.push({
-                            ...ev,
-                            sourceBarIndex: mappedSrcBar,
-                            sourceTimestamp: ds.data[mappedSrcBar * 6],
-                            confirmationBarIndex: b.lastChartBar,
-                            confirmationTimestamp: ds.data[b.lastChartBar * 6],
-                            structuralContext: {
-                                ...ev.structuralContext,
-                                hasProtectedLevel: protSlot !== null,
-                                protectedLevelPrice: protSlot ? protSlot.price : (null as any),
-                                protectedLevelBarIndex: protBar as any,
-                                protectedLevelTimestamp: protTime as any,
-                                atr14Valid,
-                                distToProtectedAtr: distProtAtr as any
-                            }
-                        });
-
-                        const brokenPrice = Number(ev.structuralContext['brokenLevelPrice']);
-                        if (isBullEv && step.activeProtectedLow && protBar !== null) {
-                            this.confirmedPivots.push({ barIndex: protBar, confirmedBarIndex: b.lastChartBar, price: step.activeProtectedLow.price, type: 'low' });
-                            curTrailPrice = step.activeProtectedLow.price;
-                            curTrailDir = 1;
-                        } else if (!isBullEv && step.activeProtectedHigh && protBar !== null) {
-                            this.confirmedPivots.push({ barIndex: protBar, confirmedBarIndex: b.lastChartBar, price: step.activeProtectedHigh.price, type: 'high' });
-                            curTrailPrice = step.activeProtectedHigh.price;
-                            curTrailDir = -1;
-                        }
-
-                        const isMss = ev.structuralContext['breakType'] === 'MSS';
-                        if (targetReset === 'MSS & BOS' || isMss || !activeTarget) {
-                            if (activeTarget) this.targetSegments.push({ ...activeTarget, endBar: b.lastChartBar, hit: false });
-                            const dir: 1 | -1 = isBullEv ? 1 : -1;
-                            const stepAtr = atrVal ?? (b.high - b.low);
-                            activeTarget = { startBar: b.lastChartBar, price: brokenPrice + dir * stepAtr * targetStepMult, entryPrice: brokenPrice, stepNum: 1, dir };
-                        }
-                    }
-                }
-
-                // Prune anchors strictly older than any active PHL reference or retained window bar
-                const keepMin: number[] = [];
-                if (phlState.window.length > 0) keepMin.push(phlState.window[0].barIndex);
-                if (phlState.ph) keepMin.push(phlState.ph.barIndex);
-                if (phlState.pl) keepMin.push(phlState.pl.barIndex);
-                if (phlState.trackHighIdx !== null) keepMin.push(phlState.trackHighIdx);
-                if (phlState.trackLowIdx !== null) keepMin.push(phlState.trackLowIdx);
-                if (phlState.lastHighIdx !== null) keepMin.push(phlState.lastHighIdx);
-                if (phlState.lastLowIdx !== null) keepMin.push(phlState.lastLowIdx);
-                const minKeep = keepMin.length > 0 ? Math.min(...keepMin) : htfIdx;
-                for (const k of anchors.keys()) {
-                    if (k < minKeep) anchors.delete(k);
-                }
-            };
-
-            for (let i = 0; i < len; i++) {
-                const base = i * 6;
-                const t = ds.data[base], o = ds.data[base + 1], h = ds.data[base + 2], l = ds.data[base + 3], c = ds.data[base + 4], v = ds.data[base + 5];
-                const validOhlcv = Number.isFinite(t) && t >= 0 && Number.isFinite(o) && o > 0 && Number.isFinite(h) && h > 0 &&
-                    Number.isFinite(l) && l > 0 && Number.isFinite(c) && c > 0 && Number.isFinite(v) && v >= 0 &&
-                    h >= l && h >= Math.max(o, c) && l <= Math.min(o, c);
-                if (!validOhlcv || (prevChartTime !== -1 && t <= prevChartTime)) {
-                    if (activeBucket !== null) activeBucket.isCorrupt = true;
-                    resetAllHtfState(i - 1);
-                    this.trailPrices[i] = 0;
-                    this.trailDirs[i] = 0;
-                    this.bullStates[i] = 0;
-                    continue;
-                }
-
-                const missingRaw = prevChartTime !== -1 && t !== prevChartTime + chartTfMs;
-                prevChartTime = t;
-
-                const tAtrRes = updateWilderATR(h, l, prevChartClose, targetAtrLen, chartTargetAtrState, missingRaw);
-                chartTargetAtrState = tAtrRes.nextState;
-                prevChartClose = c;
-                const chartStepAtr = (tAtrRes.isValid && tAtrRes.atrValue > 0 ? tAtrRes.atrValue : null) ?? (h - l);
-
-                const bStart = TimeframeResampler.getBucketStart(t, tfMs);
-                if (activeBucket !== null && bStart !== activeBucket.time) {
-                    flushBucket(activeBucket);
-                    activeBucket = null;
-                }
-                if (missingRaw) {
-                    this.discontinuityBreaks[i] = 1;
-                    resetAllHtfState(i - 1);
-                    activeBucket = t === bStart
-                        ? { time: bStart, open: o, high: h, low: l, close: c, volume: v, firstChartBar: i, lastChartBar: i, peakChartBar: i, troughChartBar: i, barCount: 1, isCorrupt: false }
-                        : null;
-                } else if (activeBucket === null) {
-                    if (t === bStart) {
-                        activeBucket = { time: bStart, open: o, high: h, low: l, close: c, volume: v, firstChartBar: i, lastChartBar: i, peakChartBar: i, troughChartBar: i, barCount: 1, isCorrupt: false };
-                    }
-                } else {
-                    if (h > activeBucket.high) { activeBucket.high = h; activeBucket.peakChartBar = i; }
-                    if (l < activeBucket.low) { activeBucket.low = l; activeBucket.troughChartBar = i; }
-                    activeBucket.close = c;
-                    activeBucket.volume += v;
-                    activeBucket.lastChartBar = i;
-                    activeBucket.barCount++;
-                }
-
-                if (activeBucket !== null && activeBucket.barCount === expectedPerBucket && t === bStart + tfMs - chartTfMs) {
-                    flushBucket(activeBucket);
-                    activeBucket = null;
-                } else if (activeTarget && i > activeTarget.startBar) {
-                    const hit = targetTrigger === 'Wick (High/Low)'
-                        ? (activeTarget.dir === 1 ? h >= activeTarget.price : l <= activeTarget.price)
-                        : (activeTarget.dir === 1 ? c >= activeTarget.price : c <= activeTarget.price);
-                    if (hit) {
-                        this.targetSegments.push({ ...activeTarget, endBar: i, hit: true });
-                        activeTarget = {
-                            startBar: i,
-                            price: activeTarget.price + activeTarget.dir * chartStepAtr * targetStepMult,
-                            entryPrice: activeTarget.entryPrice,
-                            stepNum: activeTarget.stepNum + 1,
-                            dir: activeTarget.dir
-                        };
-                    }
-                }
-
-                this.trailPrices[i] = curTrailPrice;
-                this.trailDirs[i] = curTrailDir;
-                this.bullStates[i] = phlState.bull === true ? 1 : phlState.bull === false ? -1 : 0;
-            }
-            if (activeTarget) {
-                this.targetSegments.push({ ...activeTarget, endBar: len - 1 + 10, hit: false });
-            }
-            this.lastCalculatedLength = len;
-            this.lastStateHash = hash;
-            return;
-        }
-
-        const intervalMs = chartTfMs;
-        const baseCfg = createDefaultPHLConfig(this.currentSymbol, `${Math.round(intervalMs / 60000)}m`, intervalMs);
-        const phlCfg = { ...baseCfg, pivotStrength, useValidPullbacks, extraValidPullbacks };
-
-        const v4Key = `${this.currentSymbol}:${chartTfMs}:${tfMs}:${pivotStrength}:${useValidPullbacks}:${extraValidPullbacks}:${targetReset}:${targetTrigger}:${targetAtrLen}:${targetStepMult}:${ds.data[0]}`;
-        const closedTarget = len - 1;
-        const closedLastTs = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6] : -1;
-        const closedLastClose = closedTarget > 0 ? ds.data[(closedTarget - 1) * 6 + 4] : -1;
-        const canReuseV4 = this.v4CacheKey === v4Key &&
-            this.v4ClosedSnap !== null &&
-            (this.v4ClosedCount === closedTarget || (this.v4ClosedCount === closedTarget - 1 && closedTarget > 0)) &&
-            (this.v4ClosedCount === 0 ||
-                (ds.data[(this.v4ClosedCount - 1) * 6] === this.v4ClosedLastTs &&
-                 ds.data[(this.v4ClosedCount - 1) * 6 + 4] === this.v4ClosedLastClose));
-
-        let phlState = canReuseV4 ? this.v4ClosedSnap.phlState : createInitialPHLState();
-        let atrState: ATRPeriodState | undefined = canReuseV4 ? this.v4ClosedSnap.atrState : undefined;
-        let targetAtrState: ATRPeriodState | undefined = canReuseV4 ? this.v4ClosedSnap.targetAtrState : undefined;
-        let prevClose: number | null = canReuseV4 ? this.v4ClosedSnap.prevClose : null;
-        let prevTime: number = canReuseV4 ? this.v4ClosedSnap.prevTime : -1;
-        let acceptedIdx: number = canReuseV4 ? this.v4ClosedSnap.acceptedIdx : 0;
-        let curTrailPrice: number = canReuseV4 ? this.v4ClosedSnap.curTrailPrice : 0;
-        let curTrailDir: 1 | -1 | 0 = canReuseV4 ? this.v4ClosedSnap.curTrailDir : 0;
-        let activeTarget: { startBar: number; price: number; entryPrice: number; stepNum: number; dir: 1 | -1 } | null =
-            canReuseV4 && this.v4ClosedSnap.activeTarget ? { ...this.v4ClosedSnap.activeTarget } : null;
-
-        let startIdx = 0;
-        if (canReuseV4) {
-            this.cachedEvents = this.v4ClosedSnap.cachedEvents.slice(0, this.v4ClosedEvCount);
-            this.confirmedPivots = this.v4ClosedSnap.confirmedPivots.slice(0, this.v4ClosedPivotCount);
-            this.targetSegments = this.v4ClosedSnap.targetSegments.slice(0, this.v4ClosedTargetCount);
-            this.trailPrices.set(this.v4ClosedSnap.trailPrices.subarray(0, this.v4ClosedCount));
-            this.trailDirs.set(this.v4ClosedSnap.trailDirs.subarray(0, this.v4ClosedCount));
-            this.bullStates.set(this.v4ClosedSnap.bullStates.subarray(0, this.v4ClosedCount));
-            this.discontinuityBreaks.set(this.v4ClosedSnap.discontinuityBreaks.subarray(0, this.v4ClosedCount));
-            startIdx = this.v4ClosedCount;
-        }
-
-        for (let i = startIdx; i < len; i++) {
-            const base = i * 6;
-            const t = ds.data[base], o = ds.data[base + 1], h = ds.data[base + 2];
-            const l = ds.data[base + 3], c = ds.data[base + 4], v = ds.data[base + 5];
-
-            const validOhlcv =
-                Number.isFinite(t) && t >= 0 &&
-                Number.isFinite(o) && o > 0 && Number.isFinite(h) && h > 0 &&
-                Number.isFinite(l) && l > 0 && Number.isFinite(c) && c > 0 &&
-                Number.isFinite(v) && v >= 0 &&
-                h >= l && h >= Math.max(o, c) && l <= Math.min(o, c);
-
-            if (validOhlcv && (prevTime === -1 || t > prevTime)) {
-                const isDiscontinuity = prevTime !== -1 && (t - prevTime) >= discThresholdMs;
-                if (isDiscontinuity) {
-                    this.discontinuityBreaks[i] = 1;
-                    curTrailPrice = 0;
-                    curTrailDir = 0;
-                    if (activeTarget) {
-                        this.targetSegments.push({ ...activeTarget, endBar: Math.max(activeTarget.startBar, i - 1), hit: false });
-                        activeTarget = null;
-                    }
-                }
-                prevTime = t;
-
-                const atrRes = updateWilderATR(h, l, prevClose, 14, atrState, isDiscontinuity);
-                atrState = atrRes.nextState;
-                const targetAtrRes = targetAtrLen === 14
-                    ? atrRes
-                    : updateWilderATR(h, l, prevClose, targetAtrLen, targetAtrState, isDiscontinuity);
-                if (targetAtrLen !== 14) targetAtrState = targetAtrRes.nextState;
-                prevClose = c;
-                const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
-                const stepAtr = (targetAtrRes.isValid && targetAtrRes.atrValue > 0 ? targetAtrRes.atrValue : null) ?? (h - l);
-
-                const step = stepPHL({ time: t, open: o, high: h, low: l, close: c, volume: v }, acceptedIdx, phlState, phlCfg, isDiscontinuity, atrVal, null);
-                phlState = step.nextState;
-                acceptedIdx++;
-
-                if (step.events.length > 0) {
-                    const applied = ProtectedHighsLowsIndicator.applyBarEvents({
-                        events: step.events,
-                        activeProtectedLow: step.activeProtectedLow,
-                        activeProtectedHigh: step.activeProtectedHigh,
-                        confirmationBar: i,
-                        closePrice: c,
-                        atrVal,
-                        stepAtr,
-                        targetReset,
-                        targetStepMult,
-                        cachedEvents: this.cachedEvents,
-                        confirmedPivots: this.confirmedPivots,
-                        targetSegments: this.targetSegments,
-                        activeTarget,
-                        curTrailPrice,
-                        curTrailDir
-                    });
-                    activeTarget = applied.activeTarget;
-                    curTrailPrice = applied.curTrailPrice;
-                    curTrailDir = applied.curTrailDir;
-                } else if (activeTarget && i > activeTarget.startBar) {
-                    const hit = targetTrigger === 'Wick (High/Low)'
-                        ? (activeTarget.dir === 1 ? h >= activeTarget.price : l <= activeTarget.price)
-                        : (activeTarget.dir === 1 ? c >= activeTarget.price : c <= activeTarget.price);
-                    if (hit) {
-                        this.targetSegments.push({ ...activeTarget, endBar: i, hit: true });
-                        activeTarget = {
-                            startBar: i,
-                            price: activeTarget.price + activeTarget.dir * stepAtr * targetStepMult,
-                            entryPrice: activeTarget.entryPrice,
-                            stepNum: activeTarget.stepNum + 1,
-                            dir: activeTarget.dir
-                        };
-                    }
-                }
-
-                this.trailPrices[i] = curTrailPrice;
-                this.trailDirs[i] = curTrailDir;
-                this.bullStates[i] = phlState.bull === true ? 1 : phlState.bull === false ? -1 : 0;
-            }
-
-            if (i === closedTarget - 1 && closedTarget > 0) {
-                this.v4CacheKey = v4Key;
-                this.v4ClosedCount = closedTarget;
-                this.v4ClosedLastTs = closedLastTs;
-                this.v4ClosedLastClose = closedLastClose;
-                this.v4ClosedEvCount = this.cachedEvents.length;
-                this.v4ClosedPivotCount = this.confirmedPivots.length;
-                this.v4ClosedTargetCount = this.targetSegments.length;
-                this.v4ClosedSnap = {
-                    phlState,
-                    atrState,
-                    targetAtrState,
-                    prevClose,
-                    prevTime,
-                    acceptedIdx,
-                    curTrailPrice,
-                    curTrailDir,
-                    activeTarget: activeTarget ? { ...activeTarget } : null,
-                    cachedEvents: [...this.cachedEvents],
-                    confirmedPivots: [...this.confirmedPivots],
-                    targetSegments: [...this.targetSegments],
-                    trailPrices: this.trailPrices.slice(0, closedTarget),
-                    trailDirs: this.trailDirs.slice(0, closedTarget),
-                    bullStates: this.bullStates.slice(0, closedTarget),
-                    discontinuityBreaks: this.discontinuityBreaks.slice(0, closedTarget)
-                };
-            }
-        }
-
-        if (activeTarget) {
-            this.targetSegments.push({ ...activeTarget, endBar: len - 1 + 10, hit: false });
-        }
-
-        this.lastCalculatedLength = len;
-        this.lastStateHash = hash;
-    }
-
-    public override update(ds: DataStore, isClosedTick: boolean): void {
-        if (this.lastCalculatedLength !== -1 && (ds.length > this.lastCalculatedLength + 2 || ds.length <= this.lastCalculatedLength)) {
-            this.lastCalculatedLength = -1;
-        }
-        this.calculate(ds);
-        super.update(ds, isClosedTick);
-    }
-
-    public render(r: ChartRenderer, layout: IndicatorLayout, g: Graphics): void {
+    public override render(r: ChartRenderer, layout: IndicatorLayout, g: Graphics): void {
         if (!this.visible || r.dataStore.length === 0) {
             this.hideLabels();
             return;
@@ -1157,7 +2305,7 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
         const visStart = Math.max(0, Math.floor(r.cameraX / sp) - 2);
         const visEnd = Math.min(r.dataStore.length - 1, Math.floor((r.cameraX + layout.chartWidth) / sp) + 2);
 
-        // 0. V5 PHL Directional Buy/Sell Entry Zones (GPU Instanced on live WebGL, Graphics fallback for headless spy tests)
+        // 0. V5 PHL Directional Buy/Sell Entry Zones
         if (this.getParam<boolean>('showEntryZones', true) && this.entryZones.length > 0) {
             const showHistZones = this.getParam<boolean>('showEntryZoneHistory', true);
             const showZoneRetests = this.getParam<boolean>('showZoneRetests', true);
@@ -1167,7 +2315,7 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
             if (useGpu) {
                 const bR = ((bullClr.color >> 16) & 0xff) / 255, bG = ((bullClr.color >> 8) & 0xff) / 255, bB = (bullClr.color & 0xff) / 255;
                 const rR = ((bearClr.color >> 16) & 0xff) / 255, rG = ((bearClr.color >> 8) & 0xff) / 255, rB = (bearClr.color & 0xff) / 255;
-                const gpuKey = `${this.lastStateHash}:${bullClr.color}:${bearClr.color}:${showHistZones}:${zoneAlpha}:${this.entryZones.length}`;
+                const gpuKey = `${this.getLastRenderKey()}:${bullClr.color}:${bearClr.color}:${showHistZones}:${zoneAlpha}:${this.entryZones.length}`;
                 if (this.gpuZoneKey !== gpuKey) {
                     if (this.gpuZoneData.length < this.entryZones.length * 12) {
                         this.gpuZoneData = new Float32Array(Math.max(256, this.entryZones.length * 2) * 12);
@@ -1198,7 +2346,6 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
                 (r as any).drawGPUZoneBoxes(this.id + '_PHL_ZONES', this.gpuZoneData, this.gpuZoneCount, this.gpuZoneKey, layout);
             }
 
-            // Batched viewport-culled break X and retest diamonds (fast CPU overlay)
             for (const [dir, clr] of [[1, bullClr.color], [-1, bearClr.color]] as const) {
                 if (!useGpu) {
                     for (const ez of this.entryZones) {
@@ -1252,7 +2399,7 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
             }
         }
 
-        // 1. Unified Protected Trail (Pine blue=PL / red=PH)
+        // 1. Unified Protected Trail
         if (showTrail) {
             for (const [dir, clr] of [[1, plClr], [-1, phClr]] as const) {
                 g.beginPath();
@@ -1278,7 +2425,7 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
             }
         };
 
-        // 2. Batched BOS / MSS Dashed Break Lines + Diamonds (4 GPU draw calls total instead of hundreds)
+        // 2. BOS / MSS Dashed Break Lines + Diamonds
         for (const [isBullDir, clr] of [[true, bullClr.color], [false, bearClr.color]] as const) {
             g.beginPath();
             let hasLines = false;
@@ -1338,7 +2485,7 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
             if (hasPl) g.fill({ color: plClr.color, alpha: 0.9 });
         }
 
-        // 3. ATR Targets (Pine live solid + historical hit dashed + TP labels)
+        // 3. ATR Targets
         if (!showTargets) {
             this.hideLabels();
         } else {
@@ -1439,7 +2586,7 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
         };
     }
 
-    public destroy(): void {
+    public override destroy(): void {
         if (this.labelContainer) {
             this.labelContainer.destroy({ children: true });
             this.labelContainer = null;
@@ -1453,5 +2600,6 @@ export class ProtectedHighsLowsIndicator extends BaseIndicator {
         this.trailDirs = new Int8Array(0);
         this.bullStates = new Int8Array(0);
         this.discontinuityBreaks = new Uint8Array(0);
+        super.destroy();
     }
 }

@@ -86,6 +86,7 @@ export function runPhase5DPhase5Tests(): boolean {
         const indCbc = new StrictCBCZigZagIndicator();
 
         indPhl.currentSymbol = 'SOLUSDT';
+        indPhl.updateParams({ phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' });
         indDtfx.currentSymbol = 'SOLUSDT';
         indCbc.currentSymbol = 'SOLUSDT';
 
@@ -180,7 +181,7 @@ export function runPhase5DPhase5Tests(): boolean {
         const wickDs = buildDataStore(wickSubset);
         const phlWickTest = new ProtectedHighsLowsIndicator();
         phlWickTest.currentSymbol = 'SOLUSDT';
-        phlWickTest.updateParams({ pivotStrength: 3, targetTrigger: 'Close Only' });
+        phlWickTest.updateParams({ phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off', pivotStrength: 3, targetTrigger: 'Close Only' });
         phlWickTest.calculate(wickDs);
         const openSeg = phlWickTest.targetSegments.find(s => !s.hit);
         assert(openSeg !== undefined, 'Expected an open trailing ATR target segment for wick test');

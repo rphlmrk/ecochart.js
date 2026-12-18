@@ -492,7 +492,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         for (const tf of ['1m', '3m', '5m'] as const) {
             const ind = new ProtectedHighsLowsIndicator();
             ind.currentSymbol = 'SOLUSDT';
-            ind.updateParams({ timeframe: tf === '1m' ? 'Current' : tf });
+            ind.updateParams({ timeframe: tf === '1m' ? 'Current' : tf, phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' });
             ind.calculate(ds);
 
             const cfg = createDefaultPHLV4Config('SOLUSDT', '1m', dt, tf);
@@ -529,7 +529,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
             gapDs.setAll(gappedStream.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
             const indGap = new ProtectedHighsLowsIndicator();
             indGap.currentSymbol = 'SOLUSDT';
-            indGap.updateParams({ timeframe: '5m' });
+            indGap.updateParams({ timeframe: '5m', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' });
             indGap.calculate(gapDs);
 
             const cfg5 = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '5m');
@@ -564,7 +564,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         corruptDs.setAll(corruptCandles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
         const indCorrupt = new ProtectedHighsLowsIndicator();
         indCorrupt.currentSymbol = 'SOLUSDT';
-        indCorrupt.updateParams({ timeframe: '5m' });
+        indCorrupt.updateParams({ timeframe: '5m', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' });
         indCorrupt.calculate(corruptDs);
 
         // Teacher processes accepted valid candles (skipping corrupt bar 451 upstream)

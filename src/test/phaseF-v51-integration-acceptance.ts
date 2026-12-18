@@ -309,7 +309,7 @@ async function verifyTeacherChartArtifactParity(candles: readonly ML1Candle[], r
         // PHL Chart <-> Teacher <-> CSV
         const phlInd = new ProtectedHighsLowsIndicator();
         phlInd.currentSymbol = 'SOLUSDT';
-        phlInd.updateParams({ timeframe: tf === '1m' ? 'Current' : tf, pivotStrength: 8, showEntryZones: true });
+        phlInd.updateParams({ timeframe: tf === '1m' ? 'Current' : tf, phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off', pivotStrength: 8, showEntryZones: true });
         phlInd.calculate(ds);
         const chartPhlById = new Map<string, (typeof phlInd.entryZones)[number]>();
         for (const cz of phlInd.entryZones) {
@@ -328,6 +328,7 @@ async function verifyTeacherChartArtifactParity(candles: readonly ML1Candle[], r
         const dtfxInd = new DTFXStrictCBCIndicator();
         dtfxInd.updateParams({
             timeframe: tf === '1m' ? 'Current' : tf, dispAll: true,
+            v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off',
             v5ExtendUntilBroken: true, v5EnableBodyMitigation: true,
             v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5PhlPivotStrength: 8
         });

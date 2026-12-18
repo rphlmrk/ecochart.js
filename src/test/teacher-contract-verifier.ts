@@ -12,6 +12,8 @@ import { TIER_C_V5_1_QUARANTINE_LIST } from '../indicators/mlr1/pipeline/V5Outco
 import { TemplateTeacherIndicator } from '../indicators/plugins/TemplateTeacherIndicator';
 import { StrictCBCZigZagIndicator } from '../indicators/plugins/StrictCBCZigZagIndicator';
 import { ChronosV52SystemIndicator } from '../indicators/plugins/ChronosV52SystemIndicator';
+import { ProtectedHighsLowsIndicator } from '../indicators/plugins/ProtectedHighsLowsIndicator';
+import { DTFXStrictCBCIndicator } from '../indicators/plugins/DTFXStrictCBCIndicator';
 
 function assert(condition: boolean, msg: string): asserts condition {
     if (!condition) throw new Error(`[TeacherContractViolation] ${msg}`);
@@ -920,6 +922,40 @@ function makeChronosContractCandles(
     return out;
 }
 
+function makeStrength8DtfxContractCandles(
+    count: number,
+    startTimeMs = Date.UTC(2026, 9, 15, 0, 0, 0),
+    intervalMs = 60_000
+): CausalTeacherBar[] {
+    const out: CausalTeacherBar[] = [];
+    let p = 100;
+    for (let i = 0; i < count; i++) {
+        const mod = i % 120;
+        const leg = Math.floor(i / 120) % 2 === 0 ? 1 : -1;
+        const delta =
+            mod < 12 ? leg * 1.1 :
+            mod < 24 ? -leg * 0.9 :
+            mod < 48 ? leg * 1.0 :
+            mod < 60 ? -leg * 0.7 :
+            mod < 84 ? leg * 0.9 :
+            mod < 96 ? -leg * 0.65 :
+            leg * 0.9;
+        const open = p;
+        const close = Math.max(20, open + delta);
+        out.push({
+            time: startTimeMs + i * intervalMs,
+            open,
+            high: Math.max(open, close) + 0.45,
+            low: Math.min(open, close) - 0.45,
+            close,
+            volume: 120 + (i % 9) * 15,
+            isSynthetic: false
+        });
+        p = close;
+    }
+    return out;
+}
+
 export function runTeacherContractVerificationTests(): boolean {
     console.log('\n======================================================');
     console.log('🧪 Running 7-Gate CausalTeacherIndicator Contract Suite');
@@ -1003,6 +1039,92 @@ export function runTeacherContractVerificationTests(): boolean {
                     label: '5m HTF',
                     tfMs: 300_000,
                     params: { phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' }
+                }
+            ],
+            expectEvents: true,
+            requireRegistryRoundTrip: true,
+            throwOnFailure: false
+        }),
+        verifyTeacherIndicatorContract({
+            name: 'ProtectedHighsLowsIndicator (StrictCBC PB + 0.40% Synth3)',
+            createIndicator: () => new ProtectedHighsLowsIndicator(),
+            baseIntervalMs: 60_000,
+            baseTimeframeLabel: '1m',
+            barCount: 240,
+            createCandles: makeChronosContractCandles,
+            nativeParams: { timeframe: 'Current', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' },
+            htfConfigs: [
+                {
+                    label: '3m',
+                    tfMs: 180_000,
+                    params: { timeframe: '3m', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' }
+                },
+                {
+                    label: '5m',
+                    tfMs: 300_000,
+                    params: { timeframe: '5m', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' }
+                }
+            ],
+            expectEvents: true,
+            requireRegistryRoundTrip: true,
+            throwOnFailure: false
+        }),
+        verifyTeacherIndicatorContract({
+            name: 'ProtectedHighsLowsIndicator (Strength=8 + Off)',
+            createIndicator: () => new ProtectedHighsLowsIndicator(),
+            baseIntervalMs: 60_000,
+            baseTimeframeLabel: '1m',
+            barCount: 240,
+            createCandles: makeChronosContractCandles,
+            nativeParams: { timeframe: 'Current', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' },
+            htfConfigs: [
+                {
+                    label: '3m',
+                    tfMs: 180_000,
+                    params: { timeframe: '3m', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' }
+                }
+            ],
+            expectEvents: true,
+            requireRegistryRoundTrip: true,
+            throwOnFailure: false
+        }),
+        verifyTeacherIndicatorContract({
+            name: 'DTFXStrictCBCIndicator (StrictCBC PB + 0.40% Synth3)',
+            createIndicator: () => new DTFXStrictCBCIndicator(),
+            baseIntervalMs: 60_000,
+            baseTimeframeLabel: '1m',
+            barCount: 240,
+            createCandles: makeChronosContractCandles,
+            nativeParams: { timeframe: 'Current', v5PhlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' },
+            htfConfigs: [
+                {
+                    label: '3m',
+                    tfMs: 180_000,
+                    params: { timeframe: '3m', v5PhlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' }
+                },
+                {
+                    label: '5m',
+                    tfMs: 300_000,
+                    params: { timeframe: '5m', v5PhlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' }
+                }
+            ],
+            expectEvents: true,
+            requireRegistryRoundTrip: true,
+            throwOnFailure: false
+        }),
+        verifyTeacherIndicatorContract({
+            name: 'DTFXStrictCBCIndicator (Strength=8 + Off)',
+            createIndicator: () => new DTFXStrictCBCIndicator(),
+            baseIntervalMs: 60_000,
+            baseTimeframeLabel: '1m',
+            barCount: 240,
+            createCandles: makeStrength8DtfxContractCandles,
+            nativeParams: { timeframe: 'Current', v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' },
+            htfConfigs: [
+                {
+                    label: '3m',
+                    tfMs: 180_000,
+                    params: { timeframe: '3m', v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' }
                 }
             ],
             expectEvents: true,

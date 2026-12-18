@@ -302,7 +302,7 @@ export abstract class CausalTeacherIndicator<TConfig, TState, TTelemetry> extend
     // Combined view including forming bar len-1 when !isClosedTick
     private liveState: TState | null = null;
     private cachedTelemetry: TTelemetry[] = [];
-    private cachedEvents: CausalTeacherEvent[] = [];
+    private teacherCachedEvents: CausalTeacherEvent[] = [];
     private lastRenderKey = '';
 
     constructor(id: string, name: string, isOscillator = false) {
@@ -522,7 +522,7 @@ export abstract class CausalTeacherIndicator<TConfig, TState, TTelemetry> extend
         this.closedEvents = [];
         this.liveState = null;
         this.cachedTelemetry = [];
-        this.cachedEvents = [];
+        this.teacherCachedEvents = [];
         this.lastCalculatedIdx = -1;
         this.lastRenderKey = '';
     }
@@ -659,14 +659,14 @@ export abstract class CausalTeacherIndicator<TConfig, TState, TTelemetry> extend
 
             this.liveState = liveRes.nextState;
             this.cachedTelemetry = [...this.closedTelemetry.slice(0, targetClosedCount), liveRes.telemetry];
-            this.cachedEvents = liveRes.events && liveRes.events.length > 0
+            this.teacherCachedEvents = liveRes.events && liveRes.events.length > 0
                 ? [...this.closedEvents, ...liveRes.events]
                 : [...this.closedEvents];
             this.values[formingIdx] = this.mapTelemetryToBarValue(liveRes.telemetry, formingIdx);
         } else {
             this.liveState = this.cloneTeacherState(this.closedState);
             this.cachedTelemetry = [...this.closedTelemetry];
-            this.cachedEvents = [...this.closedEvents];
+            this.teacherCachedEvents = [...this.closedEvents];
         }
 
         this.lastCalculatedIdx = len - 1;
@@ -701,7 +701,7 @@ export abstract class CausalTeacherIndicator<TConfig, TState, TTelemetry> extend
     }
 
     public getCachedEvents(): readonly CausalTeacherEvent[] {
-        return this.cachedEvents;
+        return this.teacherCachedEvents;
     }
 
     public getCurrentTeacherState(): Readonly<TState> | null {
