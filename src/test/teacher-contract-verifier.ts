@@ -3,11 +3,15 @@ import type { IndicatorLayout } from '../indicators/Indicator';
 import { IndicatorRegistry } from '../indicators/IndicatorRegistry';
 import {
     CausalTeacherIndicator,
+    deepFreezeValue,
+    stableSerializeState,
     type CausalTeacherBar,
     type CausalTeacherEvent
 } from '../indicators/CausalTeacherIndicator';
 import { TIER_C_V5_1_QUARANTINE_LIST } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
-import { TemplateTeacherIndicator } from '../indicators/plugins/_TemplateTeacherIndicator';
+import { TemplateTeacherIndicator } from '../indicators/plugins/TemplateTeacherIndicator';
+import { StrictCBCZigZagIndicator } from '../indicators/plugins/StrictCBCZigZagIndicator';
+import { ChronosV52SystemIndicator } from '../indicators/plugins/ChronosV52SystemIndicator';
 
 function assert(condition: boolean, msg: string): asserts condition {
     if (!condition) throw new Error(`[TeacherContractViolation] ${msg}`);
@@ -23,17 +27,64 @@ function expectThrows(fn: () => void, label: string): void {
     assert(threw, `${label} must throw`);
 }
 
-function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
-    if (value === null || typeof value !== 'object') return value;
-    const obj = value as unknown as object;
-    if (seen.has(obj) || ArrayBuffer.isView(obj)) return value;
-    seen.add(obj);
-    if (Array.isArray(obj)) {
-        for (let i = 0; i < obj.length; i++) deepFreeze(obj[i], seen);
-    } else {
-        for (const k of Object.keys(obj)) deepFreeze((obj as Record<string, unknown>)[k], seen);
+const POST_GAP_INDEX_KEYS = new Set([
+    'barIndex',
+    'sourceBarIndex',
+    'confirmationBarIndex',
+    'confirmedBarIndex',
+    'candidateBarIndex',
+    'confirmedPivotBarIndex',
+    'confirmedPivotConfirmedBarIndex',
+    'startBar',
+    'endBar',
+    'anchorBar',
+    'entryBar',
+    'exitBarIndex',
+    'signalBarIndex'
+]);
+
+const MONOTONIC_SEQUENCE_OR_ID_KEYS = new Set([
+    'id',
+    'eventId',
+    'zoneId',
+    'phlZoneId',
+    'dtfxZoneId',
+    'phlLegId',
+    'lifecycleId',
+    'flipId',
+    'tradeId',
+    'pivotId',
+    'confirmedPivotId',
+    'eventSeq',
+    'zoneSeq',
+    'dtfxZoneSeq',
+    'tradeSeq',
+    'nextPivotId'
+]);
+
+function normalizeForPostGapEquivalence(value: unknown, barOffset: number): unknown {
+    if (value === null || value === undefined || typeof value !== 'object') {
+        return value;
     }
-    return Object.freeze(value);
+    if (Array.isArray(value)) {
+        return value.map(item => normalizeForPostGapEquivalence(item, barOffset));
+    }
+    const rec = value as Record<string, unknown>;
+    const keys = Object.keys(rec).sort();
+    const out: Record<string, unknown> = {};
+    for (const key of keys) {
+        const val = rec[key];
+        if (MONOTONIC_SEQUENCE_OR_ID_KEYS.has(key)) {
+            out[key] = '<SEQ>';
+        } else if (POST_GAP_INDEX_KEYS.has(key) && typeof val === 'number' && Number.isSafeInteger(val)) {
+            out[key] = val >= barOffset ? val - barOffset : val;
+        } else if (key === 'retestBars' && Array.isArray(val)) {
+            out[key] = val.map(b => (typeof b === 'number' && Number.isSafeInteger(b) && b >= barOffset ? b - barOffset : b));
+        } else {
+            out[key] = normalizeForPostGapEquivalence(val, barOffset);
+        }
+    }
+    return out;
 }
 
 export function makeDefaultContractCandles(
@@ -396,15 +447,21 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
     runGate('Gate 3: Discontinuity & Gap Reset (Explicit, Missing 1m, HTF Gaps)', () => {
         const gapIdx = Math.floor(N / 2);
 
-        // 3a. Explicit discontinuity via stepBarStrict
+        // 3a. Explicit discontinuity via stepBarStrict + fresh post-gap equivalence
         const indExp = buildConfiguredIndicator();
         const cfg = indExp.createConfig();
         let st = indExp.createInitialTeacherState(cfg);
         let prevTime: number | null = null;
+        let preGapStateSerialized = '';
+        let postGapStateSerialized = '';
+        const expTelemetry: TTelemetry[] = [];
         const expEvents: CausalTeacherEvent[] = [];
 
         for (let i = 0; i < N; i++) {
             const c = candles[i];
+            if (i === gapIdx) {
+                preGapStateSerialized = stableSerializeState(st);
+            }
             const res = indExp.stepBarStrict({
                 candle: c,
                 barIndex: i,
@@ -417,7 +474,15 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
                 strictImmutability: true
             });
             st = res.nextState;
+            if (i === gapIdx) {
+                postGapStateSerialized = stableSerializeState(st);
+                assert(
+                    postGapStateSerialized !== preGapStateSerialized,
+                    `Explicit discontinuity at bar ${gapIdx} must reset/transition state (postGapState === preGapState)`
+                );
+            }
             options.assertStateInvariants?.(st, i);
+            expTelemetry.push(res.telemetry);
             if (res.events) expEvents.push(...res.events);
             prevTime = c.time;
         }
@@ -434,7 +499,24 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
             }
         }
 
-        // 3b. Missing 1m bar (implicit gap via missing timestamp)
+        const freshExpInd = buildConfiguredIndicator();
+        const freshExpRun = freshExpInd.runTeacher(candles.slice(gapIdx), undefined, {
+            baseIntervalMs,
+            strictMode: true
+        });
+        assert(
+            JSON.stringify(normalizeForPostGapEquivalence(expTelemetry.slice(gapIdx), gapIdx)) ===
+            JSON.stringify(normalizeForPostGapEquivalence(freshExpRun.telemetry, 0)),
+            '3a: Post-discontinuity telemetry failed fresh post-gap runTeacher equivalence'
+        );
+        const expPostEvents = expEvents.filter(e => e.confirmationBarIndex >= gapIdx && e.eventType !== 'GAP_RESET');
+        assert(
+            JSON.stringify(normalizeForPostGapEquivalence(expPostEvents, gapIdx)) ===
+            JSON.stringify(normalizeForPostGapEquivalence(freshExpRun.events, 0)),
+            '3a: Post-discontinuity events failed fresh post-gap runTeacher equivalence'
+        );
+
+        // 3b. Missing 1m bar (implicit gap via missing timestamp) + fresh post-gap equivalence
         const dropIdx = Math.floor(N / 2);
         const gapped1m = candles.filter((_, i) => i !== dropIdx);
         const indMiss = buildConfiguredIndicator();
@@ -454,7 +536,24 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
             'Chart calculate() on gapped 1m stream diverged from runTeacher()'
         );
 
-        // 3c. HTF mid-bucket & boundary gaps
+        const freshMissInd = buildConfiguredIndicator();
+        const freshMissRun = freshMissInd.runTeacher(gapped1m.slice(dropIdx), undefined, {
+            baseIntervalMs,
+            strictMode: true
+        });
+        assert(
+            JSON.stringify(normalizeForPostGapEquivalence(missRun.telemetry.slice(dropIdx), dropIdx)) ===
+            JSON.stringify(normalizeForPostGapEquivalence(freshMissRun.telemetry, 0)),
+            '3b: Post-missing-1m telemetry failed fresh post-gap runTeacher equivalence'
+        );
+        const missPostEvents = missRun.events.filter(e => e.confirmationBarIndex >= dropIdx && e.eventType !== 'GAP_RESET');
+        assert(
+            JSON.stringify(normalizeForPostGapEquivalence(missPostEvents, dropIdx)) ===
+            JSON.stringify(normalizeForPostGapEquivalence(freshMissRun.events, 0)),
+            '3b: Post-missing-1m events failed fresh post-gap runTeacher equivalence'
+        );
+
+        // 3c. HTF mid-bucket & boundary gaps + fresh post-gap equivalence
         let htfChecked = 0;
         if (options.htfConfigs) {
             for (const htfCfg of options.htfConfigs) {
@@ -484,12 +583,31 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
                             );
                         }
                     }
+
+                    const freshHtfInd = buildConfiguredIndicator(htfCfg.params);
+                    const freshHtfRun = freshHtfInd.runTeacher(corruptHtf.slice(dIdx), htfCfg.configOverride, {
+                        baseIntervalMs,
+                        strictMode: true
+                    });
+                    assert(
+                        JSON.stringify(normalizeForPostGapEquivalence(runHtfGap.telemetry.slice(dIdx), dIdx)) ===
+                        JSON.stringify(normalizeForPostGapEquivalence(freshHtfRun.telemetry, 0)),
+                        `3c: ${htfCfg.label} (${posLabel}) post-gap telemetry failed fresh post-gap runTeacher equivalence`
+                    );
+                    const htfPostEvents = runHtfGap.events.filter(
+                        e => e.confirmationBarIndex >= dIdx && e.eventType !== 'GAP_RESET'
+                    );
+                    assert(
+                        JSON.stringify(normalizeForPostGapEquivalence(htfPostEvents, dIdx)) ===
+                        JSON.stringify(normalizeForPostGapEquivalence(freshHtfRun.events, 0)),
+                        `3c: ${htfCfg.label} (${posLabel}) post-gap events failed fresh post-gap runTeacher equivalence`
+                    );
                 }
                 htfChecked++;
             }
         }
 
-        return `Verified explicit discontinuity, missing 1m bar, and ${htfChecked} HTF gap config(s)`;
+        return `Verified explicit discontinuity, missing 1m bar, ${htfChecked} HTF gap config(s) & fresh post-gap equivalence`;
     });
 
     // -------------------------------------------------------------------------
@@ -626,18 +744,29 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
             'Skipped barIndex'
         );
 
-        // Direct stepBar prevState immutability check with deepFreeze
+        // Direct stepBar prevState immutability check with deepFreezeValue + stableSerializeState
         let directState = indB.createInitialTeacherState(cfgB);
         for (let i = 0; i < Math.min(30, N); i++) {
-            const frozenPrev = deepFreeze(structuredClone(directState));
-            const prevJson = JSON.stringify(frozenPrev);
+            const clonedPrev = (indB as unknown as { cloneTeacherState: (s: TState) => TState }).cloneTeacherState(directState);
+            const frozenPrev = deepFreezeValue(clonedPrev);
+            const prevSerialized = stableSerializeState(frozenPrev);
             const r = indB.stepBar(candles[i], i, frozenPrev, cfgB, false);
             assert(
-                JSON.stringify(frozenPrev) === prevJson,
+                stableSerializeState(frozenPrev) === prevSerialized,
                 `stepBar mutated frozen prevState at bar ${i}`
             );
             directState = r.nextState;
         }
+
+        // Verify frozen Map/Set guards throw inside deepFreezeValue
+        const frozenMap = deepFreezeValue(new Map([['k', { nested: 1 }]]));
+        expectThrows(() => frozenMap.set('k2', { nested: 2 }), 'Frozen Map.set');
+        expectThrows(() => frozenMap.delete('k'), 'Frozen Map.delete');
+        expectThrows(() => frozenMap.clear(), 'Frozen Map.clear');
+        const frozenSet = deepFreezeValue(new Set(['a']));
+        expectThrows(() => frozenSet.add('b'), 'Frozen Set.add');
+        expectThrows(() => frozenSet.delete('a'), 'Frozen Set.delete');
+        expectThrows(() => frozenSet.clear(), 'Frozen Set.clear');
 
         return 'Rejected duplicate, descending, off-grid, skipped barIndex, invalid OHLCV & proved prevState immutability';
     });
@@ -764,49 +893,147 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
     return { name, passed, gateResults };
 }
 
+function makeChronosContractCandles(
+    count: number,
+    startTimeMs = Date.UTC(2026, 9, 15, 0, 0, 0),
+    intervalMs = 60_000
+): CausalTeacherBar[] {
+    const out: CausalTeacherBar[] = [];
+    let p = 100;
+    for (let i = 0; i < count; i++) {
+        const leg = Math.floor(i / 60) % 2 === 0 ? 1 : -1;
+        const swing = (i % 30) < 18 ? leg : -0.68 * leg;
+        const micro = (i % 5 === 0) ? -0.45 * swing : 0.72 * swing;
+        const open = p;
+        const close = Math.max(20, open + micro);
+        out.push({
+            time: startTimeMs + i * intervalMs,
+            open,
+            high: Math.max(open, close) + 0.55,
+            low: Math.min(open, close) - 0.55,
+            close,
+            volume: 120 + (i % 9) * 15,
+            isSynthetic: false
+        });
+        p = close;
+    }
+    return out;
+}
+
 export function runTeacherContractVerificationTests(): boolean {
     console.log('\n======================================================');
     console.log('🧪 Running 7-Gate CausalTeacherIndicator Contract Suite');
     console.log('======================================================\n');
 
-    const res = verifyTeacherIndicatorContract({
-        name: 'TemplateTeacherIndicator',
-        createIndicator: () => new TemplateTeacherIndicator(),
-        baseIntervalMs: 60_000,
-        baseTimeframeLabel: '1m',
-        barCount: 180,
-        nativeParams: { timeframe: 'Current', fastPeriod: 5, slowPeriod: 12 },
-        htfConfigs: [
-            {
-                label: '3m',
-                tfMs: 180_000,
-                params: { timeframe: '3m', fastPeriod: 4, slowPeriod: 9 }
-            },
-            {
-                label: '5m',
-                tfMs: 300_000,
-                params: { timeframe: '5m', fastPeriod: 3, slowPeriod: 6 }
-            }
-        ],
-        expectEvents: true,
-        requireRegistryRoundTrip: true,
-        throwOnFailure: false
-    });
+    const results: TeacherContractVerifyResult[] = [
+        verifyTeacherIndicatorContract({
+            name: 'TemplateTeacherIndicator',
+            createIndicator: () => new TemplateTeacherIndicator(),
+            baseIntervalMs: 60_000,
+            baseTimeframeLabel: '1m',
+            barCount: 180,
+            nativeParams: { timeframe: 'Current', fastPeriod: 5, slowPeriod: 12 },
+            htfConfigs: [
+                {
+                    label: '3m',
+                    tfMs: 180_000,
+                    params: { timeframe: '3m', fastPeriod: 4, slowPeriod: 9 }
+                },
+                {
+                    label: '5m',
+                    tfMs: 300_000,
+                    params: { timeframe: '5m', fastPeriod: 3, slowPeriod: 6 }
+                }
+            ],
+            expectEvents: true,
+            requireRegistryRoundTrip: true,
+            throwOnFailure: false
+        }),
+        verifyTeacherIndicatorContract({
+            name: 'StrictCBCZigZagIndicator (Off)',
+            createIndicator: () => new StrictCBCZigZagIndicator(),
+            baseIntervalMs: 60_000,
+            baseTimeframeLabel: '1m',
+            barCount: 140,
+            nativeParams: { timeframe: 'Current', largeCandleSplit: 'Off' },
+            htfConfigs: [
+                {
+                    label: '3m',
+                    tfMs: 180_000,
+                    params: { timeframe: '3m', largeCandleSplit: 'Off' }
+                },
+                {
+                    label: '5m',
+                    tfMs: 300_000,
+                    params: { timeframe: '5m', largeCandleSplit: 'Off' }
+                }
+            ],
+            expectEvents: true,
+            requireRegistryRoundTrip: true,
+            throwOnFailure: false
+        }),
+        verifyTeacherIndicatorContract({
+            name: 'StrictCBCZigZagIndicator (0.40% Synth3)',
+            createIndicator: () => new StrictCBCZigZagIndicator(),
+            baseIntervalMs: 60_000,
+            baseTimeframeLabel: '1m',
+            barCount: 140,
+            nativeParams: { timeframe: 'Current', largeCandleSplit: '0.40% (Synth3)' },
+            htfConfigs: [
+                {
+                    label: '5m',
+                    tfMs: 300_000,
+                    params: { timeframe: '5m', largeCandleSplit: '0.40% (Synth3)' }
+                }
+            ],
+            expectEvents: true,
+            requireRegistryRoundTrip: true,
+            throwOnFailure: false
+        }),
+        verifyTeacherIndicatorContract({
+            name: 'ChronosV52SystemIndicator (StrictCBC PB + 0.40% Synth3)',
+            createIndicator: () => new ChronosV52SystemIndicator(),
+            baseIntervalMs: 60_000,
+            baseTimeframeLabel: '1m',
+            barCount: 240,
+            createCandles: makeChronosContractCandles,
+            nativeParams: { phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' },
+            htfConfigs: [
+                {
+                    label: '5m HTF',
+                    tfMs: 300_000,
+                    params: { phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' }
+                }
+            ],
+            expectEvents: true,
+            requireRegistryRoundTrip: true,
+            throwOnFailure: false
+        })
+    ];
 
-    let passedCount = 0;
-    let failedCount = 0;
-    for (const g of res.gateResults) {
-        if (g.passed) {
-            passedCount++;
-            console.log(`  ✅ ${g.gate} — ${g.details}`);
-        } else {
-            failedCount++;
-            console.error(`  ❌ ${g.gate} — ${g.details}`);
+    let totalPassed = 0;
+    let totalFailed = 0;
+
+    for (const res of results) {
+        let indPassed = 0;
+        let indFailed = 0;
+        console.log(`--- Target: ${res.name} ---`);
+        for (const g of res.gateResults) {
+            if (g.passed) {
+                indPassed++;
+                totalPassed++;
+                console.log(`  ✅ ${g.gate} — ${g.details}`);
+            } else {
+                indFailed++;
+                totalFailed++;
+                console.error(`  ❌ ${g.gate} — ${g.details}`);
+            }
         }
+        console.log(`  Summary (${res.name}): ${indPassed} passed, ${indFailed} failed.\n`);
     }
 
-    console.log(`\n7-Gate Contract Verifier (${res.name}): ${passedCount} passed, ${failedCount} failed.\n`);
-    return res.passed;
+    console.log(`7-Gate Contract Verifier Total (${results.length} targets): ${totalPassed} passed, ${totalFailed} failed.\n`);
+    return totalFailed === 0;
 }
 
 const nodeProcess = (globalThis as typeof globalThis & { process?: { argv?: string[]; exit?: (code?: number) => never } }).process;

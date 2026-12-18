@@ -523,6 +523,7 @@ export function stepStrictCbcSingleSubBar(params: {
     readonly chartHigh: number;
     readonly chartLow: number;
     readonly chartClose: number;
+    readonly symbol?: string;
 }): {
     readonly phlCreatedEvent: V5PHLLifecycleEvent | null;
     readonly phlTerminated: { readonly zoneId: string; readonly status: 'BROKEN' | 'SUPERSEDED' } | null;
@@ -559,6 +560,9 @@ export function stepStrictCbcSingleSubBar(params: {
     } | null;
 } {
     const { st, sub, chartBarIdx, chartTimeMs, chartHigh, chartLow, chartClose } = params;
+    const sym = (typeof params.symbol === 'string' && params.symbol.trim().length > 0)
+        ? params.symbol.trim()
+        : 'SOLUSDT';
     const candle: StrictCBCCandle = {
         time: sub.time,
         open: sub.open,
@@ -707,7 +711,7 @@ export function stepStrictCbcSingleSubBar(params: {
                 phlCreatedEvent = {
                     lifecycleId: `${zoneId}:CREATED:${chartBarIdx}`,
                     zoneId,
-                    symbol: 'SOLUSDT',
+                    symbol: sym,
                     source: 'PHL',
                     zoneTimeframe: '5m',
                     zoneSide: 'PHL_BUY_ZONE',
@@ -804,7 +808,7 @@ export function stepStrictCbcSingleSubBar(params: {
                 phlCreatedEvent = {
                     lifecycleId: `${zoneId}:CREATED:${chartBarIdx}`,
                     zoneId,
-                    symbol: 'SOLUSDT',
+                    symbol: sym,
                     source: 'PHL',
                     zoneTimeframe: '5m',
                     zoneSide: 'PHL_SELL_ZONE',

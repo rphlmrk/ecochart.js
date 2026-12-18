@@ -44,7 +44,7 @@ export interface CausalTeacherRunOutput<TState, TTelemetry> {
     readonly events: readonly CausalTeacherEvent[];
 }
 
-function deepFreezeValue<T>(value: T, seen = new WeakSet<object>()): T {
+export function deepFreezeValue<T>(value: T, seen = new WeakSet<object>()): T {
     if (value === null || typeof value !== 'object') {
         return value;
     }
@@ -52,6 +52,37 @@ function deepFreezeValue<T>(value: T, seen = new WeakSet<object>()): T {
     if (seen.has(obj)) return value;
     if (ArrayBuffer.isView(obj)) return value;
     seen.add(obj);
+
+    if (obj instanceof Map) {
+        for (const [k, v] of obj.entries()) {
+            deepFreezeValue(k, seen);
+            deepFreezeValue(v, seen);
+        }
+        const throwFrozen = () => {
+            throw new TypeError('Cannot mutate frozen Map/Set inside stepBar');
+        };
+        Object.defineProperties(obj, {
+            set: { value: throwFrozen, configurable: false, writable: false },
+            delete: { value: throwFrozen, configurable: false, writable: false },
+            clear: { value: throwFrozen, configurable: false, writable: false }
+        });
+        return Object.freeze(value);
+    }
+
+    if (obj instanceof Set) {
+        for (const v of obj.values()) {
+            deepFreezeValue(v, seen);
+        }
+        const throwFrozen = () => {
+            throw new TypeError('Cannot mutate frozen Map/Set inside stepBar');
+        };
+        Object.defineProperties(obj, {
+            add: { value: throwFrozen, configurable: false, writable: false },
+            delete: { value: throwFrozen, configurable: false, writable: false },
+            clear: { value: throwFrozen, configurable: false, writable: false }
+        });
+        return Object.freeze(value);
+    }
 
     if (Array.isArray(obj)) {
         for (let i = 0; i < obj.length; i++) {
@@ -65,9 +96,120 @@ function deepFreezeValue<T>(value: T, seen = new WeakSet<object>()): T {
     return Object.freeze(value);
 }
 
+function stableNormalizeValue(value: unknown, ancestors: WeakSet<object>): unknown {
+    if (value === undefined) return { __t: 'undefined' };
+    if (value === null || typeof value === 'boolean' || typeof value === 'string') return value;
+    if (typeof value === 'number') {
+        if (Number.isNaN(value)) return { __t: 'NaN' };
+        if (!Number.isFinite(value)) return { __t: value > 0 ? 'Inf' : '-Inf' };
+        if (Object.is(value, -0)) return 0;
+        return value;
+    }
+    if (typeof value === 'bigint') return { __t: 'bigint', v: value.toString() };
+    if (typeof value !== 'object') return String(value);
+
+    const obj = value as object;
+    if (ancestors.has(obj)) return { __t: 'Circular' };
+    ancestors.add(obj);
+
+    try {
+        if (obj instanceof Date) {
+            return { __t: 'Date', v: obj.getTime() };
+        }
+        if (ArrayBuffer.isView(obj)) {
+            const arr = Array.from(obj as unknown as ArrayLike<number | bigint>, x =>
+                typeof x === 'bigint' ? x.toString() : stableNormalizeValue(x, ancestors)
+            );
+            return { __t: obj.constructor.name, v: arr };
+        }
+        if (obj instanceof Map) {
+            const entries: unknown[] = [];
+            for (const [k, v] of obj.entries()) {
+                entries.push([stableNormalizeValue(k, ancestors), stableNormalizeValue(v, ancestors)]);
+            }
+            return { __t: 'Map', entries };
+        }
+        if (obj instanceof Set) {
+            const values: unknown[] = [];
+            for (const v of obj.values()) {
+                values.push(stableNormalizeValue(v, ancestors));
+            }
+            return { __t: 'Set', values };
+        }
+        if (Array.isArray(obj)) {
+            const out: unknown[] = new Array(obj.length);
+            for (let i = 0; i < obj.length; i++) {
+                out[i] = stableNormalizeValue(obj[i], ancestors);
+            }
+            return out;
+        }
+        const rec = obj as Record<string, unknown>;
+        const keys = Object.keys(rec).sort();
+        const out: Record<string, unknown> = {};
+        for (let i = 0; i < keys.length; i++) {
+            const k = keys[i];
+            out[k] = stableNormalizeValue(rec[k], ancestors);
+        }
+        return out;
+    } finally {
+        ancestors.delete(obj);
+    }
+}
+
+export function stableSerializeState(value: unknown): string {
+    return JSON.stringify(stableNormalizeValue(value, new WeakSet<object>()));
+}
+
+function deepCloneFallback<T>(value: T, cloned = new WeakMap<object, unknown>()): T {
+    if (value === null || typeof value !== 'object') {
+        return value;
+    }
+    const obj = value as unknown as object;
+    if (cloned.has(obj)) return cloned.get(obj) as T;
+
+    if (obj instanceof Date) {
+        return new Date(obj.getTime()) as unknown as T;
+    }
+    if (ArrayBuffer.isView(obj)) {
+        const Ctor = obj.constructor as new (arr: ArrayBufferView) => ArrayBufferView;
+        return new Ctor(obj) as unknown as T;
+    }
+    if (obj instanceof Map) {
+        const copy = new Map<unknown, unknown>();
+        cloned.set(obj, copy);
+        for (const [k, v] of obj.entries()) {
+            copy.set(deepCloneFallback(k, cloned), deepCloneFallback(v, cloned));
+        }
+        return copy as unknown as T;
+    }
+    if (obj instanceof Set) {
+        const copy = new Set<unknown>();
+        cloned.set(obj, copy);
+        for (const v of obj.values()) {
+            copy.add(deepCloneFallback(v, cloned));
+        }
+        return copy as unknown as T;
+    }
+    if (Array.isArray(obj)) {
+        const copy: unknown[] = new Array(obj.length);
+        cloned.set(obj, copy);
+        for (let i = 0; i < obj.length; i++) {
+            copy[i] = deepCloneFallback(obj[i], cloned);
+        }
+        return copy as unknown as T;
+    }
+
+    const out: Record<string, unknown> = {};
+    cloned.set(obj, out);
+    for (const k of Object.keys(obj)) {
+        out[k] = deepCloneFallback((obj as Record<string, unknown>)[k], cloned);
+    }
+    return out as unknown as T;
+}
+
 function inferMinPositiveDeltaFromBars(candles: readonly CausalTeacherBar[]): number {
     let minDt = Infinity;
-    const limit = Math.min(candles.length, 32);
+    const limit = Math.min(candles.length, 128);
     for (let i = 1; i < limit; i++) {
         const dt = candles[i].time - candles[i - 1].time;
         if (Number.isFinite(dt) && dt > 0 && dt < minDt) {
@@ -81,7 +223,7 @@ function inferMinPositiveDeltaFromDataStore(ds: DataStore): number {
     const len = ds.length;
     if (len >= 2) {
         let minDt = Infinity;
-        const limit = Math.min(len, 32);
+        const limit = Math.min(len, 128);
         for (let i = 1; i < limit; i++) {
             const dt = ds.data[i * 6] - ds.data[(i - 1) * 6];
             if (Number.isFinite(dt) && dt > 0 && dt < minDt) {
@@ -194,7 +336,7 @@ export abstract class CausalTeacherIndicator<TConfig, TState, TTelemetry> extend
                 // Fallback for edge objects
             }
         }
-        return JSON.parse(JSON.stringify(state)) as TState;
+        return deepCloneFallback(state);
     }
 
     protected onStateHashKey(): string {
@@ -254,22 +396,22 @@ export abstract class CausalTeacherIndicator<TConfig, TState, TTelemetry> extend
 
         validateCausalTeacherBarBoundary(candle, barIndex, expectedPrevTimestamp, baseIntervalMs);
 
-        let beforeJson: string | null = null;
+        let beforeSerialized: string | null = null;
         let stateInput = prevState;
         if (strictImmutability) {
             stateInput = deepFreezeValue(this.cloneTeacherState(prevState));
             try {
-                beforeJson = JSON.stringify(stateInput);
+                beforeSerialized = stableSerializeState(stateInput);
             } catch {
-                beforeJson = null;
+                beforeSerialized = null;
             }
         }
 
         const result = this.stepBar(candle, barIndex, stateInput, config, isDiscontinuity);
 
-        if (strictImmutability && beforeJson !== null) {
-            const afterJson = JSON.stringify(stateInput);
-            if (afterJson !== beforeJson) {
+        if (strictImmutability && beforeSerialized !== null) {
+            const afterSerialized = stableSerializeState(stateInput);
+            if (afterSerialized !== beforeSerialized) {
                 throw new Error(`Immutability Error: stepBar mutated prevState at barIndex=${barIndex}.`);
             }
         }

@@ -291,12 +291,13 @@ export function stepPullbackBar(params: {
     high: number;
     low: number;
     close: number;
-    ohlcvData: Float64Array;
+    ohlcvData?: Float64Array;
+    barLookup?: (barIdx: number) => { readonly high: number; readonly low: number; readonly close: number } | undefined;
     createdEvents: readonly V5PHLLifecycleEvent[];
     overshootTrigger: string;
     out: ChronosPullbackZone[];
 }): void {
-    const { st, barIdx, high, low, close, ohlcvData, createdEvents, overshootTrigger, out } = params;
+    const { st, barIdx, high, low, close, ohlcvData, barLookup, createdEvents, overshootTrigger, out } = params;
     const useClose = overshootTrigger === 'Close Only';
 
     // 1. Update active pullback leg before any new structure break on this bar
@@ -391,11 +392,26 @@ export function stepPullbackBar(params: {
             let reached27 = false;
             let overshot618 = false;
             const scanStart = Math.max(0, Math.min(protBar, barIdx));
-            const maxBar = Math.min(barIdx, Math.floor(ohlcvData.length / 6) - 1);
+            const maxBar = barLookup
+                ? barIdx
+                : Math.min(barIdx, ohlcvData ? Math.floor(ohlcvData.length / 6) - 1 : -1);
             for (let k = scanStart; k <= maxBar; k++) {
-                const kh = ohlcvData[k * 6 + 2];
-                const kl = ohlcvData[k * 6 + 3];
-                const kc = ohlcvData[k * 6 + 4];
+                let kh: number;
+                let kl: number;
+                let kc: number;
+                if (barLookup) {
+                    const row = barLookup(k);
+                    if (!row) continue;
+                    kh = row.high;
+                    kl = row.low;
+                    kc = row.close;
+                } else if (ohlcvData) {
+                    kh = ohlcvData[k * 6 + 2];
+                    kl = ohlcvData[k * 6 + 3];
+                    kc = ohlcvData[k * 6 + 4];
+                } else {
+                    continue;
+                }
                 if (dir === 1) {
                     if (kh > extremePrice) extremePrice = kh;
                     if (kh >= ext27) reached27 = true;

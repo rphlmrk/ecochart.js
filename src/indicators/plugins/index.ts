@@ -34,4 +34,4 @@ export {
     type TemplateTeacherConfig,
     type TemplateTeacherState,
     type TemplateTeacherTelemetry
-} from './_TemplateTeacherIndicator';
+} from './TemplateTeacherIndicator';
