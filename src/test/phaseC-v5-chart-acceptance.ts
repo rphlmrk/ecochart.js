@@ -1397,6 +1397,20 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
             dtfxAll.cachedZones.some(z => z.isLegEnded === true) &&
             dtfxAll.cachedZones.every(z => z.fibs.length === 5 && typeof z.phlLegId === 'string' && z.phlLegId.length > 0),
             'DTFX default StrictCBC (PB) + 0.40% (Synth3) must produce PHL-leg-bounded MITIGATED & LEG_ENDED zones with fibs');
+
+        const dtfxStrength8Split = new DTFXStrictCBCIndicator();
+        dtfxStrength8Split.updateParams({
+            timeframe: '5m',
+            dispAll: true,
+            v5PhlLegHistoryMode: 'All Legs',
+            v5PhlPivotEngine: 'Strength=8',
+            largeCandleSplit: '0.40% (Synth3)'
+        });
+        dtfxStrength8Split.calculate(ds1m);
+        assert(JSON.stringify(dtfxStrength8Split.cachedZones) === JSON.stringify(dtfxAll.cachedZones) &&
+            JSON.stringify(dtfxStrength8Split.cachedPivots) === JSON.stringify(dtfxAll.cachedPivots),
+            'DTFX Strength=8 with Synth3 must use the same pure StrictCBC-PHL helper output as StrictCBC (PB) with Synth3');
+
         for (const z of dtfxAll.cachedZones) {
             if (z.isLegEnded) {
                 assert(z.rightBar === Math.max(z.leftBar, z.legEndedBar! - 1) && !z.isBroken,

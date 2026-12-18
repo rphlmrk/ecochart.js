@@ -792,7 +792,7 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
         // ---------------------------------------------------------------------
         let phlBoundaryTriggered = false;
         if (isBounded) {
-            if (config.v5PhlPivotEngine === 'StrictCBC (PB)') {
+            if (config.v5PhlPivotEngine === 'StrictCBC (PB)' || config.largeCandleSplit !== 'Off') {
                 const runPhlSubs = (
                     bTime: number, bOpen: number, bHigh: number, bLow: number, bClose: number,
                     peakBar: number, troughBar: number, peakTime: number, troughTime: number
