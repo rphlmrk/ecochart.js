@@ -767,7 +767,6 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
         chartAtr14State = atrRes.nextState;
         prevChartClose = c;
         prevTimestamp = t;
-        const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
 
         // Check incomplete forming HTF buckets on non-discontinuity bar jumps
         if (phlIsHTF && cbcPhlBucket !== null && TimeframeResampler.getBucketStart(t, phlTfMs!) !== cbcPhlBucket.bucketStart) {
@@ -792,124 +791,79 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
         // ---------------------------------------------------------------------
         let phlBoundaryTriggered = false;
         if (isBounded) {
-            if (config.v5PhlPivotEngine === 'StrictCBC (PB)' || config.largeCandleSplit !== 'Off') {
-                const runPhlSubs = (
-                    bTime: number, bOpen: number, bHigh: number, bLow: number, bClose: number,
-                    peakBar: number, troughBar: number, peakTime: number, troughTime: number
-                ) => {
-                    const subs = splitLarge5mCandleInto3Synth({
-                        time: bTime,
-                        open: bOpen,
-                        high: bHigh,
-                        low: bLow,
-                        close: bClose,
-                        peakChartBar: peakBar,
-                        troughChartBar: troughBar,
-                        peakChartTime: peakTime,
-                        troughChartTime: troughTime,
-                        splitMode: config.largeCandleSplit
+            const runPhlSubs = (
+                bTime: number, bOpen: number, bHigh: number, bLow: number, bClose: number,
+                peakBar: number, troughBar: number, peakTime: number, troughTime: number
+            ) => {
+                const subs = splitLarge5mCandleInto3Synth({
+                    time: bTime,
+                    open: bOpen,
+                    high: bHigh,
+                    low: bLow,
+                    close: bClose,
+                    peakChartBar: peakBar,
+                    troughChartBar: troughBar,
+                    peakChartTime: peakTime,
+                    troughChartTime: troughTime,
+                    splitMode: config.largeCandleSplit
+                });
+                for (const sub of subs) {
+                    const res = stepStrictCbcPhlSubBar({
+                        st: cbcPhlState,
+                        sub,
+                        chartBarIdx: barIndex,
+                        chartTimeMs: t,
+                        chartClose: c,
+                        zoneTfLabel: phlZoneLabel,
+                        useValidPullbacks: true,
+                        symbol: config.symbol
                     });
-                    for (const sub of subs) {
-                        const res = stepStrictCbcPhlSubBar({
-                            st: cbcPhlState,
-                            sub,
-                            chartBarIdx: barIndex,
-                            chartTimeMs: t,
-                            chartClose: c,
-                            zoneTfLabel: phlZoneLabel,
-                            useValidPullbacks: true,
-                            symbol: config.symbol
-                        });
-                        if (res.phlTerminated || res.phlCreatedInfo) {
-                            phlBoundaryTriggered = true;
-                        }
-                    }
-                    latestPhlLegId = cbcPhlState.activePhl ? cbcPhlState.activePhl.zoneId : null;
-                    activePhlStartBar = cbcPhlState.activePhl ? cbcPhlState.activePhl.startBar : null;
-                };
-
-                if (!phlIsHTF) {
-                    runPhlSubs(t, o, h, l, c, barIndex, barIndex, t, t);
-                } else {
-                    const bStart = TimeframeResampler.getBucketStart(t, phlTfMs!);
-                    if (cbcPhlBucket === null) {
-                        if (t === bStart) {
-                            cbcPhlBucket = {
-                                bucketStart: bStart, open: o, high: h, low: l, close: c, volume: v,
-                                firstChartBar: barIndex, lastChartBar: barIndex,
-                                peakChartBar: barIndex, troughChartBar: barIndex,
-                                peakChartTime: t, troughChartTime: t,
-                                barCount: 1, isCorrupt: false
-                            };
-                        }
-                    } else {
-                        const newH = h > cbcPhlBucket.high;
-                        const newL = l < cbcPhlBucket.low;
-                        cbcPhlBucket = {
-                            bucketStart: cbcPhlBucket.bucketStart,
-                            open: cbcPhlBucket.open,
-                            high: newH ? h : cbcPhlBucket.high,
-                            low: newL ? l : cbcPhlBucket.low,
-                            close: c,
-                            volume: cbcPhlBucket.volume + v,
-                            firstChartBar: cbcPhlBucket.firstChartBar,
-                            lastChartBar: barIndex,
-                            peakChartBar: newH ? barIndex : cbcPhlBucket.peakChartBar,
-                            troughChartBar: newL ? barIndex : cbcPhlBucket.troughChartBar,
-                            peakChartTime: newH ? t : cbcPhlBucket.peakChartTime,
-                            troughChartTime: newL ? t : cbcPhlBucket.troughChartTime,
-                            barCount: cbcPhlBucket.barCount + 1,
-                            isCorrupt: cbcPhlBucket.isCorrupt
-                        };
-                    }
-                    if (cbcPhlBucket !== null && cbcPhlBucket.barCount === phlExpectedPerBucket && t === bStart + phlTfMs! - baseMs) {
-                        const done = cbcPhlBucket;
-                        cbcPhlBucket = null;
-                        runPhlSubs(done.bucketStart, done.open, done.high, done.low, done.close, done.peakChartBar, done.troughChartBar, done.peakChartTime, done.troughChartTime);
+                    if (res.phlTerminated || res.phlCreatedInfo) {
+                        phlBoundaryTriggered = true;
                     }
                 }
+                latestPhlLegId = cbcPhlState.activePhl ? cbcPhlState.activePhl.zoneId : null;
+                activePhlStartBar = cbcPhlState.activePhl ? cbcPhlState.activePhl.startBar : null;
+            };
+
+            if (!phlIsHTF) {
+                runPhlSubs(t, o, h, l, c, barIndex, barIndex, t, t);
             } else {
-                // Strength=8 PHL coupled with LargeCandleSplit !== 'Off' on DTFX
-                const canUseV5Phl = baseMs === 60_000 && (phlTfMs === 60_000 || phlTfMs === 180_000 || phlTfMs === 300_000);
-                if (canUseV5Phl) {
-                    const v5AtrRes = updateWilderATR(h, l, cbcV5PhlPrevClose, 14, cbcV5PhlAtrState, discFlag || cbcV5PhlIdx === 0);
-                    cbcV5PhlAtrState = v5AtrRes.nextState;
-                    cbcV5PhlPrevClose = c;
-                    const v5AtrVal = v5AtrRes.isValid && v5AtrRes.atrValue > 0 ? v5AtrRes.atrValue : null;
-                    const phlCfg = createDefaultPHLV4Config('CHART', '1m', 60_000, phlZoneLabel, {
-                        pivotStrength: config.v5PhlPivotStrength,
-                        useValidPullbacks: true,
-                        extraValidPullbacks: false
-                    });
-                    const phlStep = stepPHLV5({ time: t, open: o, high: h, low: l, close: c, volume: v, isSynthetic: false }, cbcV5PhlIdx, cbcV5PhlState, phlCfg, discFlag, v5AtrVal);
-                    cbcV5PhlState = phlStep.nextState;
-                    cbcV5PhlIdx++;
-                    phlBoundaryTriggered = phlStep.legContext.phlLegBoundaryTriggered;
-                    latestPhlLegId = phlStep.legContext.currentPhlLegId;
-                    if (phlBoundaryTriggered) {
-                        activePhlStartBar = latestPhlLegId !== null ? barIndex : null;
+                const bStart = TimeframeResampler.getBucketStart(t, phlTfMs!);
+                if (cbcPhlBucket === null) {
+                    if (t === bStart) {
+                        cbcPhlBucket = {
+                            bucketStart: bStart, open: o, high: h, low: l, close: c, volume: v,
+                            firstChartBar: barIndex, lastChartBar: barIndex,
+                            peakChartBar: barIndex, troughChartBar: barIndex,
+                            peakChartTime: t, troughChartTime: t,
+                            barCount: 1, isCorrupt: false
+                        };
                     }
                 } else {
-                    const fbPhlCfg = DTFXStrictCBCIndicator.createFallbackChartPhlConfig(baseMs, config.v5PhlPivotStrength);
-                    const fbStep = stepPHL({ time: t, open: o, high: h, low: l, close: c, volume: v }, cbcFbPhlIdx, cbcFbPhlState, fbPhlCfg, discFlag, atrVal, null);
-                    cbcFbPhlState = fbStep.nextState;
-                    cbcFbPhlIdx++;
-                    for (const phlEv of fbStep.events) {
-                        const evType = phlEv.eventType as string;
-                        const isBreakOnly = evType === 'PHL_PL_BROKEN' || evType === 'PHL_PH_BROKEN';
-                        const isNewLeg = evType === 'PHL_BOS_BULL' || evType === 'PHL_MSS_BULL' ||
-                            evType === 'PHL_BOS_BEAR' || evType === 'PHL_MSS_BEAR';
-                        if (isBreakOnly || isNewLeg) {
-                            phlBoundaryTriggered = true;
-                            if (isNewLeg) {
-                                latestPhlLegId = `CHART_PHL_${baseMs}_LEG_${cbcFbNextLegSeq++}_${barIndex}`;
-                                activePhlStartBar = barIndex;
-                            } else {
-                                latestPhlLegId = null;
-                                activePhlStartBar = null;
-                            }
-                        }
-                    }
+                    const newH = h > cbcPhlBucket.high;
+                    const newL = l < cbcPhlBucket.low;
+                    cbcPhlBucket = {
+                        bucketStart: cbcPhlBucket.bucketStart,
+                        open: cbcPhlBucket.open,
+                        high: newH ? h : cbcPhlBucket.high,
+                        low: newL ? l : cbcPhlBucket.low,
+                        close: c,
+                        volume: cbcPhlBucket.volume + v,
+                        firstChartBar: cbcPhlBucket.firstChartBar,
+                        lastChartBar: barIndex,
+                        peakChartBar: newH ? barIndex : cbcPhlBucket.peakChartBar,
+                        troughChartBar: newL ? barIndex : cbcPhlBucket.troughChartBar,
+                        peakChartTime: newH ? t : cbcPhlBucket.peakChartTime,
+                        troughChartTime: newL ? t : cbcPhlBucket.troughChartTime,
+                        barCount: cbcPhlBucket.barCount + 1,
+                        isCorrupt: cbcPhlBucket.isCorrupt
+                    };
+                }
+                if (cbcPhlBucket !== null && cbcPhlBucket.barCount === phlExpectedPerBucket && t === bStart + phlTfMs! - baseMs) {
+                    const done = cbcPhlBucket;
+                    cbcPhlBucket = null;
+                    runPhlSubs(done.bucketStart, done.open, done.high, done.low, done.close, done.peakChartBar, done.troughChartBar, done.peakChartTime, done.troughChartTime);
                 }
             }
         } else {
