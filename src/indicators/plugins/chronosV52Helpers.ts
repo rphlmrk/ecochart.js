@@ -937,6 +937,6 @@ export function computeChronosTradeSummary(
     };
 }
 
-export type ChronosPhlPivotEngine = 'StrictCBC (PB)' | 'Strength=8';
+export type ChronosPhlPivotEngine = 'StrictCBC (PB)';
 // StrictCBC-PHL (PB=True), Decision 3C DTFX sub-candle engine, and splitLarge5mCandleInto3Synth
 // live in ../mlr1/teachers/StrictCBCCore and are re-exported at top of file for compatibility.

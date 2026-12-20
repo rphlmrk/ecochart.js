@@ -1,5 +1,12 @@
 import type { ATRPeriodState, ML1Candle } from '../ML1FeatureTypes';
 import { updateWilderATR } from '../volatility/ATR';
+import {
+    cloneStrictCbcPhlStandaloneState,
+    createInitialStrictCbcPhlStandaloneState,
+    splitLarge5mCandleInto3Synth,
+    stepStrictCbcPhlSubBar,
+    type StrictCbcPhlStandaloneState
+} from './StrictCBCCore';
 import { createStrategyEvent, type StrategyEvent } from './StrategyEventTypes';
 import {
     buildV5CandidateEventId,
@@ -743,6 +750,7 @@ export interface PHLV4Config {
     readonly pivotStrength: number; // Default 8
     readonly useValidPullbacks: boolean;
     readonly extraValidPullbacks: boolean;
+    readonly largeCandleSplit: 'Off' | '0.40% (Synth3)' | '1.00% (Synth3)';
 }
 
 interface FormingPHLBucket {
@@ -778,6 +786,7 @@ export interface PHLV4State {
     readonly formingBucket: FormingPHLBucket | null;
     readonly lastProcessedTimestamp: number | null;
     readonly lastProcessedBarIndex: number | null;
+    readonly strictState: StrictCbcPhlStandaloneState;
 }
 
 function parsePHLBaseTfToMs(tf: string): number {
@@ -828,6 +837,7 @@ export function createDefaultPHLV4Config(
         pivotStrength?: number;
         useValidPullbacks?: boolean;
         extraValidPullbacks?: boolean;
+        largeCandleSplit?: 'Off' | '0.40% (Synth3)' | '1.00% (Synth3)';
     }
 ): PHLV4Config {
     const phlIntervalMs = PHL_TIMEFRAME_MS[phlTimeframe];
@@ -843,7 +853,8 @@ export function createDefaultPHLV4Config(
         expectedBarsPerBucket: phlIntervalMs / baseIntervalMs,
         pivotStrength: options?.pivotStrength ?? 8,
         useValidPullbacks: options?.useValidPullbacks ?? true,
-        extraValidPullbacks: options?.extraValidPullbacks ?? false
+        extraValidPullbacks: options?.extraValidPullbacks ?? false,
+        largeCandleSplit: options?.largeCandleSplit ?? '0.40% (Synth3)'
     });
     validatePHLV4Config(cfg);
     return cfg;
@@ -859,7 +870,8 @@ export function createInitialPHLV4State(): PHLV4State {
         htfBarAnchors: Object.freeze({}),
         formingBucket: null,
         lastProcessedTimestamp: null,
-        lastProcessedBarIndex: null
+        lastProcessedBarIndex: null,
+        strictState: createInitialStrictCbcPhlStandaloneState()
     });
 }
 
@@ -1257,6 +1269,72 @@ function stepCompletedPHLBucket(
         );
     }
 
+    const strictState = isBucketDiscontinuity
+        ? createInitialStrictCbcPhlStandaloneState(prevState.strictState.zoneSeq)
+        : cloneStrictCbcPhlStandaloneState(prevState.strictState);
+    const strictSubs = splitLarge5mCandleInto3Synth({
+        time: completedBucket.bucketStart,
+        open: completedBucket.open,
+        high: completedBucket.high,
+        low: completedBucket.low,
+        close: completedBucket.close,
+        peakChartBar: completedBucket.peakChartBar,
+        troughChartBar: completedBucket.troughChartBar,
+        peakChartTime: completedBucket.peakChartTime,
+        troughChartTime: completedBucket.troughChartTime,
+        splitMode: config.largeCandleSplit
+    });
+    outEvents.splice(0, outEvents.length);
+    for (const sub of strictSubs) {
+        const strictRes = stepStrictCbcPhlSubBar({
+            st: strictState,
+            sub,
+            chartBarIdx: confirmChartBarIndex,
+            chartTimeMs: confirmChartTimestamp,
+            chartClose: completedBucket.close,
+            zoneTfLabel: config.phlTimeframe,
+            useValidPullbacks: config.useValidPullbacks,
+            symbol: config.symbol
+        });
+        if (strictRes.phlCreatedInfo) {
+            const info = strictRes.phlCreatedInfo;
+            const isBull = info.dir === 1;
+            const eventType: PHLV4TeacherEvent['eventType'] =
+                info.breakType === 'BOS'
+                    ? (isBull ? 'PHL_BOS_BULL' : 'PHL_BOS_BEAR')
+                    : (isBull ? 'PHL_MSS_BULL' : 'PHL_MSS_BEAR');
+            outEvents.push(Object.freeze({
+                strategyId: 'PHL_BOS_MSS',
+                strategyVersion: PHL_V4_TEACHER_VERSION,
+                symbol: config.symbol,
+                timeframe: config.baseTimeframe,
+                phlTimeframe: config.phlTimeframe,
+                eventType,
+                eventDirection: isBull ? 'bull' : 'bear',
+                eventDiscriminator: info.zoneId,
+                sourceBarIndex: info.sourceBar,
+                sourceTimestamp: info.sourceTime,
+                confirmationBarIndex: confirmChartBarIndex,
+                confirmationTimestamp: confirmChartTimestamp,
+                structuralContext: Object.freeze({
+                    phlTimeframe: config.phlTimeframe,
+                    breakType: info.breakType,
+                    brokenLevelPrice: info.brokenPrice,
+                    hasProtectedLevel: true,
+                    protectedLevelPrice: info.protPrice,
+                    protectedLevelBarIndex: info.protBar,
+                    protectedLevelTimestamp: info.protTime,
+                    atr14Valid,
+                    distToProtectedAtr: atr14Valid
+                        ? (isBull ? completedBucket.close - info.protPrice : info.protPrice - completedBucket.close) / effectiveAtr14!
+                        : null,
+                    pbFromLowValid: strictState.pbFromLow.valid,
+                    pbFromHighValid: strictState.pbFromHigh.valid
+                })
+            }));
+        }
+    }
+
     const keepMinIndices: number[] = [];
     if (nextPhl.window.length > 0) keepMinIndices.push(nextPhl.window[0].barIndex);
     if (nextPhl.ph) keepMinIndices.push(nextPhl.ph.barIndex);
@@ -1280,7 +1358,8 @@ function stepCompletedPHLBucket(
             htfBarAnchors: Object.freeze(nextAnchorsMutable),
             formingBucket: null,
             lastProcessedTimestamp: confirmChartTimestamp,
-            lastProcessedBarIndex: confirmChartBarIndex
+            lastProcessedBarIndex: confirmChartBarIndex,
+            strictState
         }),
         events: Object.freeze(outEvents),
         confirmedPivotHigh: mapHighSlot(step.confirmedPivotHigh),
@@ -1446,7 +1525,7 @@ export function createDefaultPHLV4MultiConfigs(
     baseTimeframe: string,
     baseIntervalMs: number,
     timeframes: readonly PHLTimeframe[] = V4_PHL_TIMEFRAMES,
-    options?: { pivotStrength?: number; useValidPullbacks?: boolean; extraValidPullbacks?: boolean }
+    options?: { pivotStrength?: number; useValidPullbacks?: boolean; extraValidPullbacks?: boolean; largeCandleSplit?: 'Off' | '0.40% (Synth3)' | '1.00% (Synth3)' }
 ): PHLV4Config[] {
     if (!Array.isArray(timeframes) || timeframes.length === 0) {
         throw new Error('PHL V4 Multi Config Error: timeframes must be a non-empty array of 1m/3m/5m.');
@@ -1613,12 +1692,13 @@ export function createDefaultV5PHLMultiConfigs(
     baseTimeframe: string,
     baseIntervalMs: number,
     timeframes: readonly V5ZoneTimeframe[] = V5_PHL_TIMEFRAMES,
-    options?: { pivotStrength?: number; useValidPullbacks?: boolean; extraValidPullbacks?: boolean }
+    options?: { pivotStrength?: number; useValidPullbacks?: boolean; extraValidPullbacks?: boolean; largeCandleSplit?: 'Off' | '0.40% (Synth3)' | '1.00% (Synth3)' }
 ): PHLV4Config[] {
     return createDefaultPHLV4MultiConfigs(symbol, baseTimeframe, baseIntervalMs, timeframes, {
         pivotStrength: options?.pivotStrength ?? 8,
         useValidPullbacks: options?.useValidPullbacks ?? true,
-        extraValidPullbacks: options?.extraValidPullbacks ?? false
+        extraValidPullbacks: options?.extraValidPullbacks ?? false,
+        largeCandleSplit: options?.largeCandleSplit ?? '0.40% (Synth3)'
     });
 }
 
@@ -1773,7 +1853,8 @@ export function assertV5PHLStateConsistency(state: V5PHLState, config: PHLV4Conf
             createdSourceTimestamp: z.createdSourceTimestamp,
             createdConfirmationTimestamp: z.createdConfirmationTimestamp
         });
-        if (z.zoneId !== expectedZoneId) {
+        const strictZoneId = z.zoneId.startsWith('CBC_PHL_');
+        if (!strictZoneId && z.zoneId !== expectedZoneId) {
             throw new Error(`V5 PHL Consistency Error: zoneId '${z.zoneId}' !== canonical '${expectedZoneId}'.`);
         }
 
@@ -2120,14 +2201,16 @@ export function stepPHLV5(
                 continue;
             }
 
-            const newZoneId = buildV5ZoneId({
-                symbol: config.symbol,
-                source: 'PHL',
-                timeframe: config.phlTimeframe,
-                side: zoneSide,
-                createdSourceTimestamp: ev.sourceTimestamp,
-                createdConfirmationTimestamp: ev.confirmationTimestamp
-            });
+            const newZoneId = ev.eventDiscriminator.trim().length > 0
+                ? ev.eventDiscriminator
+                : buildV5ZoneId({
+                    symbol: config.symbol,
+                    source: 'PHL',
+                    timeframe: config.phlTimeframe,
+                    side: zoneSide,
+                    createdSourceTimestamp: ev.sourceTimestamp,
+                    createdConfirmationTimestamp: ev.confirmationTimestamp
+                });
 
             // Any non-broken prior zone on this same timeframe is SUPERSEDED by the new zone
             for (const oldZ of survivingZones) {

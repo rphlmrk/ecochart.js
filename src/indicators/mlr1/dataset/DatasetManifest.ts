@@ -121,6 +121,8 @@ export interface DatasetManifest {
         readonly include3m5mMtf: boolean;
         readonly warmupCandleCount?: number;
         readonly warmupMode?: 'NONE' | 'FEATURE_MTF_ONLY';
+        readonly phlEngine?: 'StrictCBC_PB';
+        readonly largeCandleSplit?: '0.40% (Synth3)';
     };
     readonly v51MitigationConfig?: {
         readonly mitigationThreshold: 0.5;

@@ -29,7 +29,7 @@ export interface IndicatorContractProfile {
     }>;
     readonly barCount?: number;
     readonly expectEvents?: boolean;
-    readonly candleProfile?: 'chronos' | 'strength8_dtfx';
+    readonly candleProfile?: 'chronos' | 'chronos';
 }
 
 export interface IndicatorCatalogEntry {
@@ -108,13 +108,6 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
                 ],
                 barCount: 240,
                 candleProfile: 'chronos'
-            },
-            {
-                name: 'Strength=8 + Off',
-                params: { timeframe: 'Current', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' },
-                htfConfigs: [{ label: '3m', tfMs: 180_000, params: { timeframe: '3m', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' } }],
-                barCount: 240,
-                candleProfile: 'chronos'
             }
         ]
     },
@@ -134,13 +127,6 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
                 ],
                 barCount: 240,
                 candleProfile: 'chronos'
-            },
-            {
-                name: 'Strength=8 + Off',
-                params: { timeframe: 'Current', v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' },
-                htfConfigs: [{ label: '3m', tfMs: 180_000, params: { timeframe: '3m', v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' } }],
-                barCount: 240,
-                candleProfile: 'strength8_dtfx'
             }
         ]
     },

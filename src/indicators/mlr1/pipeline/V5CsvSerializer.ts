@@ -14,13 +14,15 @@ import {
     V5_1_MITIGATION_TRIGGER_RULE,
     V5_1_MODEL_INPUT_SCHEMA_VERSION,
     V5_1_REPRESENTATION_SCHEMA_VERSION,
-    V5_1_TEACHER_VERSION,
     V5_1_ZONE_SUMMARY_SCHEMA_VERSION,
     V5_DATASET_VERSION,
     V5_MODEL_INPUT_SCHEMA_VERSION,
     V5_OUTCOME_CONFIG_VERSION,
     V5_REPRESENTATION_SCHEMA_VERSION,
     V5_TEACHER_VERSION,
+    V5_2_LARGE_CANDLE_SPLIT,
+    V5_2_PHL_ENGINE,
+    V5_2_TEACHER_VERSION,
     validateV51LifecycleRecord,
     validateV51ManifestCompatibility,
     validateV5DtfxZoneSummaryRecord,
@@ -1301,9 +1303,13 @@ export function validateV5DatasetManifest(
     if (hasWarmupCount !== hasWarmupMode) {
         throw new Error('V5 Manifest Validation Error: warmupCandleCount and warmupMode must both be present or both absent.');
     }
-    const expectedPsKeys = hasWarmupCount
-        ? ['requireContiguous', 'include3m5mMtf', 'warmupCandleCount', 'warmupMode']
-        : ['requireContiguous', 'include3m5mMtf'];
+    const isV52 = (manifest.teacherVersion as string) === V5_2_TEACHER_VERSION;
+    const expectedPsKeys = [
+        'requireContiguous',
+        'include3m5mMtf',
+        ...(isV52 ? ['phlEngine', 'largeCandleSplit'] : []),
+        ...(hasWarmupCount ? ['warmupCandleCount', 'warmupMode'] : [])
+    ];
     if (psKeys.length !== expectedPsKeys.length || expectedPsKeys.some(k => !Object.prototype.hasOwnProperty.call(manifest.v5PipelineSettings, k))) {
         throw new Error('V5 Manifest Validation Error: invalid v5PipelineSettings keys.');
     }
@@ -1315,6 +1321,10 @@ export function validateV5DatasetManifest(
     if (typeof pipelineSettingsRaw['requireContiguous'] !== 'boolean' ||
         typeof pipelineSettingsRaw['include3m5mMtf'] !== 'boolean') {
         throw new Error('V5 Manifest Validation Error: v5PipelineSettings fields must be booleans.');
+    }
+    if (isV52 && (pipelineSettingsRaw['phlEngine'] !== V5_2_PHL_ENGINE ||
+        pipelineSettingsRaw['largeCandleSplit'] !== V5_2_LARGE_CANDLE_SPLIT)) {
+        throw new Error('V5.2 Manifest Validation Error: invalid StrictCBC-PHL engine settings.');
     }
     if (hasWarmupCount) {
         const wc = pipelineSettingsRaw['warmupCandleCount'];
@@ -1929,7 +1939,7 @@ export function buildV51StreamingDatasetManifest(params: {
             modelInputSchemaVersion: V5_1_MODEL_INPUT_SCHEMA_VERSION,
             sourceIntervalMs: params.intervalMs,
             featureConfigVersion,
-            teacherVersion: V5_1_TEACHER_VERSION,
+            teacherVersion: V5_2_TEACHER_VERSION,
             outcomeConfigVersion: V5_OUTCOME_CONFIG_VERSION,
             dateRange: { startTimestamp: params.startTimestamp, endTimestamp: params.endTimestamp },
             integrityPolicy: params.integrityPolicy,
@@ -1960,10 +1970,17 @@ export function buildV51StreamingDatasetManifest(params: {
             ? {
                 requireContiguous: params.requireContiguous,
                 include3m5mMtf: params.include3m5mMtf,
+                phlEngine: V5_2_PHL_ENGINE,
+                largeCandleSplit: V5_2_LARGE_CANDLE_SPLIT,
                 warmupCandleCount: params.warmupCandleCount,
                 warmupMode: resolvedWarmupMode!
             }
-            : { requireContiguous: params.requireContiguous, include3m5mMtf: params.include3m5mMtf },
+            : {
+                requireContiguous: params.requireContiguous,
+                include3m5mMtf: params.include3m5mMtf,
+                phlEngine: V5_2_PHL_ENGINE,
+                largeCandleSplit: V5_2_LARGE_CANDLE_SPLIT
+            },
         v51MitigationConfig: {
             mitigationThreshold: V5_1_MITIGATION_THRESHOLD,
             triggerRule: V5_1_MITIGATION_TRIGGER_RULE,
@@ -1979,4 +1996,3 @@ export function buildV51StreamingDatasetManifest(params: {
     validateV51ManifestCompatibility(manifest, params.dtfxZoneSummaryCount);
     return manifest;
 }
-

@@ -17,7 +17,6 @@ import {
     createInitialStrictCbcPhlStandaloneState,
     resetStrictCbcDtfxLegScope,
     splitLarge5mCandleInto3Synth,
-    stepStrictCBCWithReset,
     stepStrictCbcDtfxSubBar,
     stepStrictCbcPhlSubBar,
     type ChronosLargeCandleSplitMode,
@@ -27,22 +26,14 @@ import {
     type StrictZigZagPivot
 } from '../mlr1/teachers/StrictCBCCore';
 import {
-    createDefaultV5DTFXStrictCBCMultiConfigs,
     createInitialV5DTFXStrictCBCState,
-    stepDTFXStrictCBCV5,
-    type DTFXStrictCBCConfig,
-    type DTFXStrictCBCTimeframe,
     type V5DTFXStrictCBCState
 } from '../mlr1/teachers/DTFXStrictCBCTeacher';
 import {
     createDefaultPHLConfig,
-    createDefaultPHLV4Config,
     createInitialPHLState,
     createInitialV5PHLState,
-    stepPHL,
-    stepPHLV5,
     type PHLState,
-    type V5PHLLegContext,
     type V5PHLState
 } from '../mlr1/teachers/ProtectedHighsLowsTeacher';
 import { updateWilderATR } from '../mlr1/volatility/ATR';
@@ -115,7 +106,6 @@ export interface DTFXChartConfig {
     readonly v5EnableBodyMitigation: boolean;
     readonly v5PhlBoundingTf: string;
     readonly v5PhlLegHistoryMode: string;
-    readonly v5PhlPivotStrength: number;
     readonly fibConfigs: readonly FibSlotConfig[];
 }
 
@@ -157,7 +147,7 @@ export interface DTFXChartState {
     readonly eventSeq: number;
     readonly zoneSeq: number;
 
-    // Continuous pivot & V4 tracker (Strength=8 + Off)
+    // Continuous pivot and V4 tracker
     readonly pivCbcState: StrictCBCState | null;
     readonly pivPrevPivot: StrictZigZagPivot | null;
     readonly pivDir: 1 | -1 | 0;
@@ -171,7 +161,7 @@ export interface DTFXChartState {
     readonly pivSubIdx: number;
     readonly pivHtfBarAnchors: ReadonlyArray<readonly [number, { readonly peak: number; readonly trough: number; readonly peakTime: number; readonly troughTime: number }]>;
 
-    // Strength=8 + Off V5.1 Teacher path (1m -> 1m/3m/5m exact)
+    // StrictCBC V5.1 Teacher path
     readonly v5DtfxState: V5DTFXStrictCBCState;
     readonly v5PhlState: V5PHLState;
     readonly v5PhlAtrState: ATRPeriodState | undefined;
@@ -181,7 +171,7 @@ export interface DTFXChartState {
     readonly v5LatestPhlLegId: string | null;
     readonly v5ActiveZoneIds: readonly string[];
 
-    // Strength=8 + Off Fallback V5 path (non-1m or >5m)
+    // StrictCBC fallback V5 path
     readonly fbPhlState: PHLState;
     readonly fbPhlAcceptedIdx: number;
     readonly fbPhlPrevLegId: string | null;
@@ -288,13 +278,7 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
                 options: ['Current', '1m', '3m', '5m', '30m', '45m', '1h', '2h', '3h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', 'Custom HTF']
             },
             { id: 'customTfMins', name: 'Custom HTF Minutes', type: 'number', value: 60, min: 1, max: 43200, step: 1 },
-            {
-                id: 'v5PhlPivotEngine',
-                name: 'V5: PHL Pivot Engine',
-                type: 'select',
-                value: 'StrictCBC (PB)',
-                options: ['StrictCBC (PB)', 'Strength=8']
-            },
+            { id: 'v5PhlPivotEngine', name: 'V5: PHL Pivot Engine', type: 'select', value: 'StrictCBC (PB)', options: ['StrictCBC (PB)'] },
             {
                 id: 'largeCandleSplit',
                 name: 'Large Candle Split (Synth3)',
@@ -324,7 +308,6 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
             { id: 'v5ShowMitigationMarkers', name: 'V5.1: Show Mitigation Markers (◆)', type: 'boolean', value: true },
             { id: 'v5PhlBoundingTf', name: 'V5: PHL Leg Bounding', type: 'select', options: ['Matched', '1m', '3m', '5m', 'Off'], value: 'Matched' },
             { id: 'v5PhlLegHistoryMode', name: 'V5: PHL Leg Display', type: 'select', options: ['All Legs', 'Current + Prev Leg', 'Current Leg Only'], value: 'Current + Prev Leg' },
-            { id: 'v5PhlPivotStrength', name: 'V5: PHL Leg Pivot Strength', type: 'number', value: 8, min: 1, max: 50, step: 1 },
             { id: 'bullZoneColor', name: 'Bullish Zone Color', type: 'color', value: '#089981' },
             { id: 'bearZoneColor', name: 'Bearish Zone Color', type: 'color', value: '#F23645' },
             { id: 'zoneAlpha', name: 'Zone Fill Opacity', type: 'number', value: 0.2, min: 0.05, max: 1.0, step: 0.05 },
@@ -382,10 +365,9 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
         };
     }
 
-    public static createFallbackChartPhlConfig(chartTfMs: number, pivotStrength: number) {
+    public static createFallbackChartPhlConfig(chartTfMs: number) {
         return {
             ...createDefaultPHLConfig('CHART', `${Math.round(chartTfMs / 60_000)}m`, chartTfMs),
-            pivotStrength: Math.max(1, Math.floor(pivotStrength)),
             useValidPullbacks: true,
             extraValidPullbacks: false
         };
@@ -459,8 +441,7 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
     public override createConfig(): DTFXChartConfig {
         const baseIntervalMs = this.runtimeBaseIntervalMs ?? 60_000;
         const zoneIntervalMs = this.getEffectiveTfMs(baseIntervalMs);
-        const rawEngine = this.getParam<string>('v5PhlPivotEngine', 'StrictCBC (PB)');
-        const v5PhlPivotEngine: PhlPivotEngineMode = rawEngine === 'Strength=8' ? 'Strength=8' : 'StrictCBC (PB)';
+        const v5PhlPivotEngine: PhlPivotEngineMode = 'StrictCBC (PB)';
         const rawSplit = this.getParam<string>('largeCandleSplit', '0.40% (Synth3)');
         const largeCandleSplit: ChronosLargeCandleSplitMode =
             rawSplit === 'Off' || rawSplit === '1.00% (Synth3)' ? rawSplit : '0.40% (Synth3)';
@@ -482,7 +463,6 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
             v5EnableBodyMitigation: this.getParam<boolean>('v5EnableBodyMitigation', true),
             v5PhlBoundingTf: this.getParam<string>('v5PhlBoundingTf', 'Matched'),
             v5PhlLegHistoryMode: this.getParam<string>('v5PhlLegHistoryMode', 'Current + Prev Leg'),
-            v5PhlPivotStrength: Math.max(1, Math.floor(this.getParam<number>('v5PhlPivotStrength', 8))),
             fibConfigs: this.getFibConfigs()
         };
     }
@@ -612,13 +592,6 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
         config: DTFXChartConfig,
         isDiscontinuity: boolean
     ): CausalTeacherStepResult<DTFXChartState, DTFXChartTelemetry> {
-        const useStrictCbcPath =
-            config.v5PhlPivotEngine === 'StrictCBC (PB)' || config.largeCandleSplit !== 'Off';
-
-        if (!useStrictCbcPath) {
-            return this.stepBarStrength8Off(candle, barIndex, prevState, config, isDiscontinuity);
-        }
-
         return this.stepBarStrictCbcEngine(candle, barIndex, prevState, config, isDiscontinuity);
     }
 
@@ -1195,740 +1168,6 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
     }
 
     // =========================================================================
-    // Engine B: Exact Frozen Strength=8 + Off Teacher Path (V4 & V5.1 Parity)
-    // =========================================================================
-    private stepBarStrength8Off(
-        candle: CausalTeacherBar,
-        barIndex: number,
-        prevState: DTFXChartState,
-        config: DTFXChartConfig,
-        isDiscontinuity: boolean
-    ): CausalTeacherStepResult<DTFXChartState, DTFXChartTelemetry> {
-        const t = candle.time;
-        const o = candle.open;
-        const h = candle.high;
-        const l = candle.low;
-        const c = candle.close;
-        const v = candle.volume;
-        const baseMs = config.baseIntervalMs;
-        const tfMs = config.zoneIntervalMs;
-
-        const validOhlcv =
-            Number.isSafeInteger(t) && t > 0 &&
-            Number.isFinite(o) && o > 0 &&
-            Number.isFinite(h) && h > 0 &&
-            Number.isFinite(l) && l > 0 &&
-            Number.isFinite(c) && c > 0 &&
-            Number.isFinite(v) && v >= 0 &&
-            h >= l && h >= Math.max(o, c) && l <= Math.min(o, c);
-
-        let prevTimestamp = prevState.prevTimestamp;
-        let prevChartClose = prevState.prevChartClose;
-        let chartAtr14State = prevState.chartAtr14State;
-        let eventSeq = prevState.eventSeq;
-        let zoneSeq = prevState.zoneSeq;
-
-        let pivCbcState = prevState.pivCbcState;
-        let pivPrevPivot = prevState.pivPrevPivot;
-        let pivDir = prevState.pivDir;
-        let pivTDir = prevState.pivTDir;
-        let pivT = prevState.pivT;
-        let pivB = prevState.pivB;
-        let pivBosUpCheck = prevState.pivBosUpCheck;
-        let pivBosDownCheck = prevState.pivBosDownCheck;
-        let pivPrevClose = prevState.pivPrevClose;
-        let pivBucket = prevState.pivBucket ? { ...prevState.pivBucket } : null;
-        let pivSubIdx = prevState.pivSubIdx;
-        const pivAnchors = new Map(prevState.pivHtfBarAnchors);
-
-        let v5DtfxState = prevState.v5DtfxState;
-        let v5PhlState = prevState.v5PhlState;
-        let v5PhlAtrState = prevState.v5PhlAtrState;
-        let v5PhlPrevClose = prevState.v5PhlPrevClose;
-        let v5Idx = prevState.v5Idx;
-        let v5BarOffset = prevState.v5BarOffset;
-        let v5LatestPhlLegId = prevState.v5LatestPhlLegId;
-        let v5ActiveZoneIds = [...prevState.v5ActiveZoneIds];
-
-        let fbPhlState = prevState.fbPhlState;
-        let fbPhlAcceptedIdx = prevState.fbPhlAcceptedIdx;
-        let fbPhlPrevLegId = prevState.fbPhlPrevLegId;
-        let fbPhlCurrLegId = prevState.fbPhlCurrLegId;
-        let fbNextLegSeq = prevState.fbNextLegSeq;
-        let fbDtfxState = prevState.fbDtfxState;
-        let fbAtrState = prevState.fbAtrState;
-        let fbPrevClose = prevState.fbPrevClose;
-
-        const pivotOps: DtfxPivotOp[] = [];
-        const zoneOps: DtfxZoneOp[] = [];
-        const v4ZoneOps: DtfxV4ZoneOp[] = [];
-        const teacherEvents: CausalTeacherEvent[] = [];
-        let emittedGapResetEvent = false;
-        const pushStrength8GapResetEvent = (endBarVal: number, isCorrupt = false) => {
-            if (emittedGapResetEvent) return;
-            emittedGapResetEvent = true;
-            eventSeq++;
-            teacherEvents.push({
-                eventId: `DTFX_GAP_${eventSeq}`,
-                eventType: 'GAP_RESET',
-                direction: 'bull',
-                sourceBarIndex: barIndex,
-                sourceTimestamp: t,
-                confirmationBarIndex: barIndex,
-                confirmationTimestamp: t,
-                structuralContext: { isCorrupt, zoneEndBar: endBarVal }
-            });
-        };
-        let trendFillRange: { readonly startBar: number; readonly endBar: number; readonly trend: 1 | -1 | 0 } | null = null;
-
-        // --- Part 1: StrictCBC Pivot & V4 Zone State Machine ---
-        const badBarForV4 = !validOhlcv || (prevTimestamp !== null && t <= prevTimestamp);
-        const rawGap = isDiscontinuity || (prevTimestamp !== null && t !== prevTimestamp + baseMs);
-
-        if (!badBarForV4) {
-            if (!config.isHTF) {
-                const disc = isDiscontinuity || (prevTimestamp !== null && t !== prevTimestamp + baseMs);
-                const sRes = stepStrictCBCWithReset({ time: t, open: o, high: h, low: l, close: c }, pivSubIdx, pivCbcState, pivPrevPivot, disc);
-                pivCbcState = sRes.nextState;
-                if (disc) {
-                    pivPrevPivot = null;
-                    pivDir = 0;
-                    pivTDir = 0;
-                    pivT = null;
-                    pivB = null;
-                    pivBosUpCheck = false;
-                    pivBosDownCheck = false;
-                    pivPrevClose = c;
-                    pivSubIdx++;
-                    pushStrength8GapResetEvent(Math.max(0, barIndex - 1), false);
-                } else {
-                    if (sRes.confirmedPivot) {
-                        const cp = sRes.confirmedPivot;
-                        pivPrevPivot = cp;
-                        const mappedChartBar = cp.barIndex - (pivSubIdx - barIndex);
-                        const safeBar = mappedChartBar >= 0 && mappedChartBar <= barIndex ? mappedChartBar : barIndex;
-                        pivotOps.push({
-                            pivotId: cp.id,
-                            id: cp.id,
-                            barIndex: safeBar,
-                            confirmedBarIndex: barIndex,
-                            time: cp.time,
-                            price: cp.price,
-                            type: cp.type,
-                            label: cp.label
-                        });
-                        if (cp.type === 'high') {
-                            pivT = { price: cp.price, barIndex: safeBar };
-                            pivBosUpCheck = true;
-                            pivDir = -1;
-                        } else {
-                            pivB = { price: cp.price, barIndex: safeBar };
-                            pivBosDownCheck = true;
-                            pivDir = 1;
-                        }
-                    }
-
-                    if (pivSubIdx > 0 && pivPrevClose !== null) {
-                        const xUp = pivT !== null && pivPrevClose <= pivT.price && c > pivT.price;
-                        const xDn = pivB !== null && pivPrevClose >= pivB.price && c < pivB.price;
-                        const cUp = xUp && pivTDir <= 0;
-                        const cDn = xDn && pivTDir >= 0;
-                        if (cUp) pivTDir = 1;
-                        if (cDn) pivTDir = -1;
-                        const bUp = xUp && pivBosUpCheck && pivTDir >= 0;
-                        const bDn = xDn && pivBosDownCheck && pivTDir <= 0;
-
-                        if ((bUp || cUp) && pivT !== null) {
-                            pivBosUpCheck = false;
-                            if (config.zoneFilter !== 'Bearish Only') {
-                                const botP = pivDir === -1 ? pivCbcState.phaseLow : (pivB !== null ? pivB.price : pivCbcState.phaseLow);
-                                v4ZoneOps.push({ dir: 1, startBar: pivT.barIndex, barIndex, top: pivT.price, bot: botP });
-                            }
-                        }
-                        if ((bDn || cDn) && pivB !== null) {
-                            pivBosDownCheck = false;
-                            if (config.zoneFilter !== 'Bullish Only') {
-                                const topP = pivDir === 1 ? pivCbcState.phaseHigh : (pivT !== null ? pivT.price : pivCbcState.phaseHigh);
-                                v4ZoneOps.push({ dir: -1, startBar: pivB.barIndex, barIndex, top: topP, bot: pivB.price });
-                            }
-                        }
-                    }
-                    pivPrevClose = c;
-                    pivSubIdx++;
-                }
-                trendFillRange = { startBar: barIndex, endBar: barIndex, trend: pivTDir };
-            } else {
-                const bStart = TimeframeResampler.getBucketStart(t, tfMs);
-                const flushHtfPivotBucket = (b: DtfxHtfBucket) => {
-                    const isHtfDisc = b.isCorrupt || rawGap;
-                    if (isHtfDisc) {
-                        pivCbcState = null;
-                        pivPrevPivot = null;
-                        pivDir = 0;
-                        pivTDir = 0;
-                        pivT = null;
-                        pivB = null;
-                        pivBosUpCheck = false;
-                        pivBosDownCheck = false;
-                        pivPrevClose = null;
-                        pivSubIdx = 0;
-                        pivAnchors.clear();
-                    }
-                    pivAnchors.set(pivSubIdx, { peak: b.peakChartBar, trough: b.troughChartBar, peakTime: b.peakChartTime, troughTime: b.troughChartTime });
-                    const sRes = stepStrictCBCWithReset({ time: b.bucketStart, open: b.open, high: b.high, low: b.low, close: b.close }, pivSubIdx, pivCbcState, pivPrevPivot, isHtfDisc || pivSubIdx === 0);
-                    pivCbcState = sRes.nextState;
-
-                    if (sRes.confirmedPivot) {
-                        pivPrevPivot = sRes.confirmedPivot;
-                        const srcAnchor = pivAnchors.get(sRes.confirmedPivot.barIndex);
-                        const cBar = srcAnchor ? (sRes.confirmedPivot.type === 'high' ? srcAnchor.peak : srcAnchor.trough) : b.lastChartBar;
-                        const cTime = srcAnchor ? (sRes.confirmedPivot.type === 'high' ? srcAnchor.peakTime : srcAnchor.troughTime) : t;
-                        pivotOps.push({
-                            pivotId: sRes.confirmedPivot.id,
-                            id: sRes.confirmedPivot.id,
-                            barIndex: cBar,
-                            confirmedBarIndex: b.lastChartBar,
-                            time: cTime,
-                            price: sRes.confirmedPivot.price,
-                            type: sRes.confirmedPivot.type,
-                            label: sRes.confirmedPivot.label
-                        });
-                        if (sRes.confirmedPivot.type === 'high') {
-                            pivT = { price: sRes.confirmedPivot.price, barIndex: cBar };
-                            pivBosUpCheck = true;
-                            pivDir = -1;
-                        } else {
-                            pivB = { price: sRes.confirmedPivot.price, barIndex: cBar };
-                            pivBosDownCheck = true;
-                            pivDir = 1;
-                        }
-                    }
-
-                    if (pivSubIdx > 0 && pivPrevClose !== null) {
-                        const xUp = pivT !== null && pivPrevClose <= pivT.price && b.close > pivT.price;
-                        const xDn = pivB !== null && pivPrevClose >= pivB.price && b.close < pivB.price;
-                        const cUp = xUp && pivTDir <= 0;
-                        const cDn = xDn && pivTDir >= 0;
-                        if (cUp) pivTDir = 1;
-                        if (cDn) pivTDir = -1;
-                        const bUp = xUp && pivBosUpCheck && pivTDir >= 0;
-                        const bDn = xDn && pivBosDownCheck && pivTDir <= 0;
-
-                        if ((bUp || cUp) && pivT !== null) {
-                            pivBosUpCheck = false;
-                            if (config.zoneFilter !== 'Bearish Only') {
-                                const botP = pivDir === -1 ? pivCbcState.phaseLow : (pivB !== null ? pivB.price : pivCbcState.phaseLow);
-                                v4ZoneOps.push({ dir: 1, startBar: pivT.barIndex, barIndex: b.lastChartBar, top: pivT.price, bot: botP });
-                            }
-                        }
-                        if ((bDn || cDn) && pivB !== null) {
-                            pivBosDownCheck = false;
-                            if (config.zoneFilter !== 'Bullish Only') {
-                                const topP = pivDir === 1 ? pivCbcState.phaseHigh : (pivT !== null ? pivT.price : pivCbcState.phaseHigh);
-                                v4ZoneOps.push({ dir: -1, startBar: pivB.barIndex, barIndex: b.lastChartBar, top: topP, bot: pivB.price });
-                            }
-                        }
-                    }
-                    trendFillRange = { startBar: b.firstChartBar, endBar: b.lastChartBar, trend: pivTDir };
-                    pivPrevClose = b.close;
-                    pivSubIdx++;
-                };
-
-                if (pivBucket !== null && bStart !== pivBucket.bucketStart) {
-                    const lastBar = pivBucket.lastChartBar;
-                    pivCbcState = null;
-                    pivPrevPivot = null;
-                    pivDir = 0;
-                    pivTDir = 0;
-                    pivT = null;
-                    pivB = null;
-                    pivBosUpCheck = false;
-                    pivBosDownCheck = false;
-                    pivPrevClose = null;
-                    pivSubIdx = 0;
-                    pivAnchors.clear();
-                    pivBucket = null;
-                    pushStrength8GapResetEvent(Math.max(0, lastBar), false);
-                }
-                if (rawGap) {
-                    pivCbcState = null;
-                    pivPrevPivot = null;
-                    pivDir = 0;
-                    pivTDir = 0;
-                    pivT = null;
-                    pivB = null;
-                    pivBosUpCheck = false;
-                    pivBosDownCheck = false;
-                    pivPrevClose = null;
-                    pivSubIdx = 0;
-                    pivAnchors.clear();
-                    pushStrength8GapResetEvent(Math.max(0, barIndex - 1), false);
-                    pivBucket = t === bStart
-                        ? {
-                            bucketStart: bStart, open: o, high: h, low: l, close: c, volume: v,
-                            firstChartBar: barIndex, lastChartBar: barIndex,
-                            peakChartBar: barIndex, troughChartBar: barIndex,
-                            peakChartTime: t, troughChartTime: t,
-                            barCount: 1, isCorrupt: false
-                        }
-                        : null;
-                } else if (pivBucket === null) {
-                    if (t === bStart) {
-                        pivBucket = {
-                            bucketStart: bStart, open: o, high: h, low: l, close: c, volume: v,
-                            firstChartBar: barIndex, lastChartBar: barIndex,
-                            peakChartBar: barIndex, troughChartBar: barIndex,
-                            peakChartTime: t, troughChartTime: t,
-                            barCount: 1, isCorrupt: false
-                        };
-                    }
-                } else {
-                    const newH = h > pivBucket.high;
-                    const newL = l < pivBucket.low;
-                    pivBucket = {
-                        bucketStart: pivBucket.bucketStart,
-                        open: pivBucket.open,
-                        high: newH ? h : pivBucket.high,
-                        low: newL ? l : pivBucket.low,
-                        close: c,
-                        volume: pivBucket.volume + v,
-                        firstChartBar: pivBucket.firstChartBar,
-                        lastChartBar: barIndex,
-                        peakChartBar: newH ? barIndex : pivBucket.peakChartBar,
-                        troughChartBar: newL ? barIndex : pivBucket.troughChartBar,
-                        peakChartTime: newH ? t : pivBucket.peakChartTime,
-                        troughChartTime: newL ? t : pivBucket.troughChartTime,
-                        barCount: pivBucket.barCount + 1,
-                        isCorrupt: pivBucket.isCorrupt
-                    };
-                }
-
-                if (pivBucket !== null && pivBucket.barCount === config.expectedBarsPerBucket && t === bStart + tfMs - baseMs) {
-                    const done = pivBucket;
-                    pivBucket = null;
-                    flushHtfPivotBucket(done);
-                } else {
-                    trendFillRange = { startBar: barIndex, endBar: barIndex, trend: pivTDir };
-                }
-            }
-        }
-
-        // --- Part 2: V5 / V5.1 Teacher Lifecycle Evaluation (when v5ExtendUntilBroken) ---
-        let outLegId: string | null = null;
-        if (config.v5ExtendUntilBroken) {
-            const canRunExactV5 =
-                baseMs === 60_000 && (tfMs === 60_000 || tfMs === 180_000 || tfMs === 300_000);
-
-            if (canRunExactV5) {
-                const v5Valid =
-                    validOhlcv && t % 60_000 === 0 && (prevTimestamp === null || t > prevTimestamp);
-                if (!v5Valid) {
-                    v5ActiveZoneIds = [];
-                    v5DtfxState = createInitialV5DTFXStrictCBCState();
-                    v5PhlState = createInitialV5PHLState();
-                    v5PhlAtrState = undefined;
-                    v5PhlPrevClose = null;
-                    v5LatestPhlLegId = null;
-                    v5Idx = 0;
-                    v5BarOffset = -1;
-                    pushStrength8GapResetEvent(Math.max(0, barIndex - 1), true);
-                    return {
-                        nextState: {
-                            ...prevState,
-                            prevTimestamp,
-                            prevChartClose,
-                            chartAtr14State,
-                            eventSeq,
-                            zoneSeq,
-                            pivCbcState,
-                            pivPrevPivot,
-                            pivDir,
-                            pivTDir,
-                            pivT,
-                            pivB,
-                            pivBosUpCheck,
-                            pivBosDownCheck,
-                            pivPrevClose,
-                            pivBucket,
-                            pivSubIdx,
-                            pivHtfBarAnchors: Array.from(pivAnchors.entries()),
-                            v5DtfxState,
-                            v5PhlState,
-                            v5PhlAtrState,
-                            v5PhlPrevClose,
-                            v5Idx,
-                            v5BarOffset,
-                            v5LatestPhlLegId,
-                            v5ActiveZoneIds
-                        },
-                        telemetry: {
-                            barIndex,
-                            timestamp: t,
-                            trend: pivTDir,
-                            phlLegId: v5LatestPhlLegId,
-                            pivotOps,
-                            trendFillRange,
-                            zoneOps,
-                            v4ZoneOps,
-                            v4FibExtendBar: null
-                        },
-                        events: teacherEvents
-                    };
-                }
-
-                const v5Disc = isDiscontinuity || (prevTimestamp !== null && t !== prevTimestamp + 60_000);
-                if (v5Disc) {
-                    v5PhlAtrState = undefined;
-                    v5PhlPrevClose = null;
-                    pushStrength8GapResetEvent(Math.max(0, barIndex - 1), false);
-                }
-                const atrRes = updateWilderATR(h, l, v5PhlPrevClose, 14, v5PhlAtrState, v5Disc || v5Idx === 0);
-                v5PhlAtrState = atrRes.nextState;
-                v5PhlPrevClose = c;
-                prevTimestamp = t;
-                const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
-
-                const zoneTf: V5ZoneTimeframe = tfMs === 60_000 ? '1m' : tfMs === 180_000 ? '3m' : '5m';
-                const phlTf: V5ZoneTimeframe | null = config.v5PhlBoundingTf === 'Off'
-                    ? null
-                    : config.v5PhlBoundingTf === 'Matched'
-                        ? zoneTf
-                        : (config.v5PhlBoundingTf === '1m' || config.v5PhlBoundingTf === '3m' || config.v5PhlBoundingTf === '5m')
-                            ? config.v5PhlBoundingTf
-                            : zoneTf;
-
-                const cfg = createDefaultV5DTFXStrictCBCMultiConfigs('CHART', '1m', 60_000, [zoneTf])[0];
-                const phlCfg = phlTf !== null
-                    ? createDefaultPHLV4Config('CHART', '1m', 60_000, phlTf, {
-                        pivotStrength: config.v5PhlPivotStrength,
-                        useValidPullbacks: true,
-                        extraValidPullbacks: false
-                    })
-                    : null;
-
-                const v5Candle = { time: t, open: o, high: h, low: l, close: c, volume: v, isSynthetic: false as const };
-                if (v5BarOffset === -1 || v5Idx === 0) {
-                    v5BarOffset = barIndex - v5Idx;
-                }
-
-                let legCtx: V5PHLLegContext | undefined = undefined;
-                if (phlCfg !== null) {
-                    const phlStep = stepPHLV5(v5Candle, v5Idx, v5PhlState, phlCfg, v5Disc, atrVal);
-                    v5PhlState = phlStep.nextState;
-                    legCtx = phlStep.legContext;
-                    v5LatestPhlLegId = legCtx.currentPhlLegId;
-                    outLegId = v5LatestPhlLegId;
-                } else {
-                    v5LatestPhlLegId = null;
-                    outLegId = null;
-                }
-
-                const res = stepDTFXStrictCBCV5(
-                    v5Candle,
-                    v5Idx,
-                    v5DtfxState,
-                    cfg,
-                    v5Disc,
-                    atrVal,
-                    legCtx,
-                    { enableBodyFib05Mitigation: config.v5EnableBodyMitigation }
-                );
-                v5DtfxState = res.nextState;
-                v5Idx++;
-
-                for (const ev of res.lifecycleEvents) {
-                    const evDir: 1 | -1 = ev.zoneDirection === 'bull' ? 1 : -1;
-                    if (ev.eventType === 'CREATED') {
-                        if ((config.zoneFilter === 'Bullish Only' && evDir === -1) ||
-                            (config.zoneFilter === 'Bearish Only' && evDir === 1)) {
-                            continue;
-                        }
-                        const srcChartBar = ev.createdSourceBarIndex + v5BarOffset;
-                        zoneSeq++;
-                        v5ActiveZoneIds.push(ev.zoneId);
-                        zoneOps.push({
-                            kind: 'CREATED',
-                            zoneId: ev.zoneId,
-                            phlLegId: ev.phlLegId,
-                            dir: evDir,
-                            top: ev.zoneTop,
-                            bot: ev.zoneBot,
-                            startBar: srcChartBar,
-                            barIndex,
-                            endBar: barIndex,
-                            isChoch: false
-                        });
-                        eventSeq++;
-                        teacherEvents.push({
-                            eventId: `DTFX_${eventSeq}`,
-                            eventType: evDir === 1 ? 'DTFX_BOS_BULL' : 'DTFX_BOS_BEAR',
-                            direction: evDir === 1 ? 'bull' : 'bear',
-                            sourceBarIndex: srcChartBar,
-                            sourceTimestamp: t,
-                            confirmationBarIndex: barIndex,
-                            confirmationTimestamp: t,
-                            structuralContext: {
-                                zoneId: ev.zoneId,
-                                phlLegId: ev.phlLegId,
-                                zoneTop: ev.zoneTop,
-                                zoneBot: ev.zoneBot
-                            }
-                        });
-                    } else if (ev.eventType === 'RETESTED') {
-                        zoneOps.push({
-                            kind: 'RETESTED',
-                            zoneId: ev.zoneId,
-                            phlLegId: ev.phlLegId,
-                            dir: evDir,
-                            top: ev.zoneTop,
-                            bot: ev.zoneBot,
-                            startBar: barIndex,
-                            barIndex,
-                            endBar: barIndex,
-                            isChoch: false
-                        });
-                    } else if (ev.eventType === 'BROKEN' || ev.eventType === 'MITIGATED') {
-                        v5ActiveZoneIds = v5ActiveZoneIds.filter(id => id !== ev.zoneId);
-                        zoneOps.push({
-                            kind: ev.eventType,
-                            zoneId: ev.zoneId,
-                            phlLegId: ev.phlLegId,
-                            dir: evDir,
-                            top: ev.zoneTop,
-                            bot: ev.zoneBot,
-                            startBar: barIndex,
-                            barIndex,
-                            endBar: barIndex,
-                            isChoch: false
-                        });
-                    } else if (ev.eventType === 'GAP_RESET') {
-                        v5ActiveZoneIds = v5ActiveZoneIds.filter(id => id !== ev.zoneId);
-                        pushStrength8GapResetEvent(Math.max(0, barIndex - 1), false);
-                    } else if (ev.eventType === 'LEG_ENDED' || ev.eventType === 'EVICTED') {
-                        v5ActiveZoneIds = v5ActiveZoneIds.filter(id => id !== ev.zoneId);
-                        zoneOps.push({
-                            kind: ev.eventType,
-                            zoneId: ev.zoneId,
-                            phlLegId: ev.phlLegId,
-                            dir: evDir,
-                            top: ev.zoneTop,
-                            bot: ev.zoneBot,
-                            startBar: barIndex,
-                            barIndex,
-                            endBar: Math.max(0, barIndex - 1),
-                            isChoch: false
-                        });
-                    }
-                }
-            } else {
-                // Fallback V5 lifecycle path for non-1m chart timeframes or >5m HTF
-                const usePhlBounding = config.v5PhlBoundingTf !== 'Off';
-                const zoneTf: DTFXStrictCBCTimeframe =
-                    baseMs === 60_000 ? '1m' : baseMs === 180_000 ? '3m' : '5m';
-                const dtfxCfg: DTFXStrictCBCConfig = {
-                    symbol: 'CHART',
-                    baseTimeframe: `${Math.round(baseMs / 60_000)}m`,
-                    baseIntervalMs: baseMs,
-                    zoneTimeframe: zoneTf,
-                    zoneIntervalMs: baseMs,
-                    expectedBarsPerBucket: 1,
-                    maxActiveZones: 50,
-                    maxRetestsPerZone: 50,
-                    emitRetests: true
-                };
-                const phlCfg = usePhlBounding
-                    ? DTFXStrictCBCIndicator.createFallbackChartPhlConfig(baseMs, config.v5PhlPivotStrength)
-                    : null;
-
-                const isDisc = isDiscontinuity || (prevTimestamp !== null && (t <= prevTimestamp || t - prevTimestamp > baseMs));
-                if (isDisc) {
-                    fbAtrState = undefined;
-                    fbPrevClose = null;
-                    pushStrength8GapResetEvent(Math.max(0, barIndex - 1), false);
-                }
-                const ar = updateWilderATR(h, l, fbPrevClose, 14, fbAtrState, barIndex === 0 || isDisc);
-                fbAtrState = ar.nextState;
-                fbPrevClose = c;
-                prevTimestamp = t;
-
-                const candleFb = { time: t, open: o, high: h, low: l, close: c, volume: v, isSynthetic: false as const };
-                let phlLegBoundaryTriggered = false;
-                let boundaryEventType: V5PHLLegContext['boundaryEventType'] = null;
-
-                if (isDisc) {
-                    if (usePhlBounding) {
-                        fbPhlState = createInitialPHLState();
-                        fbPhlAcceptedIdx = 0;
-                        fbPhlPrevLegId = fbPhlCurrLegId ?? fbPhlPrevLegId;
-                        fbPhlCurrLegId = null;
-                        phlLegBoundaryTriggered = true;
-                        boundaryEventType = 'GAP_RESET';
-                    }
-                } else if (phlCfg !== null) {
-                    const phlStep = stepPHL(
-                        candleFb,
-                        fbPhlAcceptedIdx,
-                        fbPhlState,
-                        phlCfg,
-                        false,
-                        ar.isValid && ar.atrValue > 0 ? ar.atrValue : null,
-                        null
-                    );
-                    fbPhlState = phlStep.nextState;
-                    fbPhlAcceptedIdx++;
-                    for (const phlEv of phlStep.events) {
-                        const evType = phlEv.eventType as string;
-                        const isBreakOnly = evType === 'PHL_PL_BROKEN' || evType === 'PHL_PH_BROKEN';
-                        const isNewLeg = evType === 'PHL_BOS_BULL' || evType === 'PHL_MSS_BULL' ||
-                            evType === 'PHL_BOS_BEAR' || evType === 'PHL_MSS_BEAR';
-                        if (isBreakOnly || isNewLeg) {
-                            phlLegBoundaryTriggered = true;
-                            boundaryEventType = isNewLeg ? 'CREATED' : 'BROKEN';
-                            fbPhlPrevLegId = fbPhlCurrLegId ?? fbPhlPrevLegId;
-                            if (isNewLeg) {
-                                fbPhlCurrLegId = `CHART_PHL_${baseMs}_LEG_${fbNextLegSeq++}_${barIndex}`;
-                            } else {
-                                fbPhlCurrLegId = null;
-                            }
-                        }
-                    }
-                }
-
-                outLegId = usePhlBounding ? fbPhlCurrLegId : null;
-                const phlLegContext: V5PHLLegContext | undefined = usePhlBounding
-                    ? {
-                        currentPhlLegId: fbPhlCurrLegId,
-                        previousPhlLegId: fbPhlPrevLegId,
-                        phlLegBoundaryTriggered,
-                        boundaryEventType
-                    }
-                    : undefined;
-
-                const stepRes = stepDTFXStrictCBCV5(
-                    candleFb,
-                    barIndex,
-                    fbDtfxState,
-                    dtfxCfg,
-                    isDisc,
-                    ar.isValid && ar.atrValue > 0 ? ar.atrValue : null,
-                    phlLegContext,
-                    { enableBodyFib05Mitigation: config.v5EnableBodyMitigation }
-                );
-                fbDtfxState = stepRes.nextState;
-
-                for (const ev of stepRes.lifecycleEvents) {
-                    const evDir: 1 | -1 = ev.zoneDirection === 'bull' ? 1 : -1;
-                    if (ev.eventType === 'CREATED') {
-                        if ((config.zoneFilter === 'Bullish Only' && evDir === -1) ||
-                            (config.zoneFilter === 'Bearish Only' && evDir === 1)) {
-                            continue;
-                        }
-                        zoneSeq++;
-                        zoneOps.push({
-                            kind: 'CREATED',
-                            zoneId: ev.zoneId,
-                            phlLegId: ev.phlLegId,
-                            dir: evDir,
-                            top: ev.zoneTop,
-                            bot: ev.zoneBot,
-                            startBar: ev.createdSourceBarIndex,
-                            barIndex,
-                            endBar: barIndex,
-                            isChoch: false
-                        });
-                        eventSeq++;
-                        teacherEvents.push({
-                            eventId: `DTFX_${eventSeq}`,
-                            eventType: evDir === 1 ? 'DTFX_BOS_BULL' : 'DTFX_BOS_BEAR',
-                            direction: evDir === 1 ? 'bull' : 'bear',
-                            sourceBarIndex: ev.createdSourceBarIndex,
-                            sourceTimestamp: t,
-                            confirmationBarIndex: barIndex,
-                            confirmationTimestamp: t,
-                            structuralContext: {
-                                zoneId: ev.zoneId,
-                                phlLegId: ev.phlLegId,
-                                zoneTop: ev.zoneTop,
-                                zoneBot: ev.zoneBot
-                            }
-                        });
-                    } else if (ev.eventType === 'GAP_RESET') {
-                        pushStrength8GapResetEvent(Math.max(0, barIndex - 1), false);
-                    } else if (ev.eventType === 'RETESTED' || ev.eventType === 'BROKEN' || ev.eventType === 'MITIGATED' || ev.eventType === 'LEG_ENDED' || ev.eventType === 'EVICTED') {
-                        zoneOps.push({
-                            kind: ev.eventType,
-                            zoneId: ev.zoneId,
-                            phlLegId: ev.phlLegId,
-                            dir: evDir,
-                            top: ev.zoneTop,
-                            bot: ev.zoneBot,
-                            startBar: barIndex,
-                            barIndex,
-                            endBar: (ev.eventType === 'BROKEN' || ev.eventType === 'MITIGATED') ? barIndex : Math.max(0, barIndex - 1),
-                            isChoch: false
-                        });
-                    }
-                }
-            }
-        } else {
-            prevTimestamp = t;
-            outLegId = null;
-        }
-
-        const nextState: DTFXChartState = {
-            ...prevState,
-            prevTimestamp,
-            prevChartClose,
-            chartAtr14State,
-            eventSeq,
-            zoneSeq,
-            pivCbcState,
-            pivPrevPivot,
-            pivDir,
-            pivTDir,
-            pivT,
-            pivB,
-            pivBosUpCheck,
-            pivBosDownCheck,
-            pivPrevClose,
-            pivBucket,
-            pivSubIdx,
-            pivHtfBarAnchors: Array.from(pivAnchors.entries()),
-            v5DtfxState,
-            v5PhlState,
-            v5PhlAtrState,
-            v5PhlPrevClose,
-            v5Idx,
-            v5BarOffset,
-            v5LatestPhlLegId,
-            v5ActiveZoneIds,
-            fbPhlState,
-            fbPhlAcceptedIdx,
-            fbPhlPrevLegId,
-            fbPhlCurrLegId,
-            fbNextLegSeq,
-            fbDtfxState,
-            fbAtrState,
-            fbPrevClose
-        };
-
-        return {
-            nextState,
-            telemetry: {
-                barIndex,
-                timestamp: t,
-                trend: pivTDir,
-                phlLegId: outLegId,
-                pivotOps,
-                trendFillRange,
-                zoneOps,
-                v4ZoneOps,
-                v4FibExtendBar: !config.v5ExtendUntilBroken ? barIndex : null
-            },
-            events: teacherEvents
-        };
-    }
-
     private syncOutputsFromDataStore(ds: DataStore): void {
         const len = ds.length;
         if (len === 0) {

@@ -781,6 +781,9 @@ export const V5_1_MODEL_INPUT_SCHEMA_VERSION = MLR1_V5_1_MODEL_INPUT_SCHEMA_VERS
 export const V5_1_LIFECYCLE_SCHEMA_VERSION = MLR1_V5_1_LIFECYCLE_SCHEMA_VERSION;
 export const V5_1_ZONE_SUMMARY_SCHEMA_VERSION = MLR1_V5_1_ZONE_SUMMARY_SCHEMA_VERSION;
 export const V5_1_TEACHER_VERSION = 'CHRONOS_V5_1_PHL_ENTRY_ZONES_AND_DTFX_MITIGATION_v1';
+export const V5_2_TEACHER_VERSION = 'CHRONOS_V5_2_STRICTCBC_PHL_AND_DTFX_MITIGATION_v1';
+export const V5_2_PHL_ENGINE = 'StrictCBC_PB' as const;
+export const V5_2_LARGE_CANDLE_SPLIT = '0.40% (Synth3)' as const;
 export const V5_1_MITIGATION_THRESHOLD = 0.5 as const;
 export const V5_1_MITIGATION_TRIGGER_RULE = 'BODY_FIB05' as const;
 
@@ -945,6 +948,7 @@ export function isV51Manifest(manifest: DatasetManifest): boolean {
         manifest.lifecycleSchemaVersion === V5_1_LIFECYCLE_SCHEMA_VERSION ||
         manifest.zoneSummarySchemaVersion === V5_1_ZONE_SUMMARY_SCHEMA_VERSION ||
         manifest.teacherVersion === V5_1_TEACHER_VERSION ||
+        manifest.teacherVersion === V5_2_TEACHER_VERSION ||
         manifest.v51MitigationConfig !== undefined;
 }
 
@@ -960,7 +964,7 @@ export function validateV51ManifestCompatibility(
         manifest.modelInputSchemaVersion !== V5_1_MODEL_INPUT_SCHEMA_VERSION ||
         manifest.lifecycleSchemaVersion !== V5_1_LIFECYCLE_SCHEMA_VERSION ||
         manifest.zoneSummarySchemaVersion !== V5_1_ZONE_SUMMARY_SCHEMA_VERSION ||
-        manifest.teacherVersion !== V5_1_TEACHER_VERSION) {
+        (manifest.teacherVersion !== V5_1_TEACHER_VERSION && manifest.teacherVersion !== V5_2_TEACHER_VERSION)) {
         throw new Error('V5.1 Manifest Error: incomplete or mixed V5.0/V5.1 schema or teacher versions.');
     }
 
@@ -1002,14 +1006,21 @@ export function validateV51ManifestCompatibility(
         if (hasWarmupCount !== hasWarmupMode) {
             throw new Error('V5.1 Manifest Error: warmupCandleCount and warmupMode must both be present or both absent.');
         }
-        const expectedPsKeys = hasWarmupCount
-            ? ['requireContiguous', 'include3m5mMtf', 'warmupCandleCount', 'warmupMode']
-            : ['requireContiguous', 'include3m5mMtf'];
+        const isV52 = manifest.teacherVersion === V5_2_TEACHER_VERSION;
+        const expectedPsKeys = [
+            'requireContiguous',
+            'include3m5mMtf',
+            ...(isV52 ? ['phlEngine', 'largeCandleSplit'] : []),
+            ...(hasWarmupCount ? ['warmupCandleCount', 'warmupMode'] : [])
+        ];
         if (psKeys.length !== expectedPsKeys.length || expectedPsKeys.some(k => !Object.prototype.hasOwnProperty.call(ps, k))) {
             throw new Error('V5.1 Manifest Error: invalid v5PipelineSettings keys.');
         }
         if (typeof ps.requireContiguous !== 'boolean' || typeof ps.include3m5mMtf !== 'boolean') {
             throw new Error('V5.1 Manifest Error: v5PipelineSettings fields must be booleans.');
+        }
+        if (isV52 && (ps.phlEngine !== V5_2_PHL_ENGINE || ps.largeCandleSplit !== V5_2_LARGE_CANDLE_SPLIT)) {
+            throw new Error('V5.2 Manifest Error: phlEngine must be StrictCBC_PB and largeCandleSplit must be 0.40% (Synth3).');
         }
         if (hasWarmupCount) {
             const wc = ps.warmupCandleCount;
@@ -1565,6 +1576,3 @@ export class V51IncrementalLifecycleAccumulator {
         });
     }
 }
-
-
-

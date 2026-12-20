@@ -1109,7 +1109,7 @@ function createCandlesForProfile(
     if (profile.candleProfile === 'chronos') {
         return makeChronosContractCandles(count, startTimeMs, intervalMs);
     }
-    if (profile.candleProfile === 'strength8_dtfx') {
+    if (profile.candleProfile === 'chronos') {
         return makeStrength8DtfxContractCandles(count, startTimeMs, intervalMs);
     }
     return makeDefaultContractCandles(count, startTimeMs, intervalMs);

@@ -1179,7 +1179,9 @@ export function createV5PipelineConfig(params: {
           })
         : null;
 
-    const phlConfigs = Object.freeze(createDefaultV5PHLMultiConfigs(symbol, interval, intervalMs, timeframes, { pivotStrength: 8 }));
+    const phlConfigs = Object.freeze(createDefaultV5PHLMultiConfigs(symbol, interval, intervalMs, timeframes, {
+        largeCandleSplit: '0.40% (Synth3)'
+    }));
     const dtfxConfigs = Object.freeze(createDefaultV5DTFXStrictCBCMultiConfigs(symbol, interval, intervalMs, timeframes));
     const requireContiguous = params.requireContiguous ?? true;
 

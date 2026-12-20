@@ -261,7 +261,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
         this.layerType = 'main';
 
         this.params = [
-            { id: 'phlPivotEngine', name: '5m PHL Pivot Engine', type: 'select', value: 'StrictCBC (PB)', options: ['StrictCBC (PB)', 'Strength=8'] },
+            { id: 'phlPivotEngine', name: '5m PHL Pivot Engine', type: 'select', value: 'StrictCBC (PB)', options: ['StrictCBC (PB)'] },
             { id: 'largeCandleSplit', name: 'Large 5m Candle Split (Synth3)', type: 'select', value: '0.40% (Synth3)', options: ['Off', '0.40% (Synth3)', '1.00% (Synth3)'] },
             { id: 'onlyFirstFlipPerZone', name: 'Only First Flip per PHL Zone', type: 'boolean', value: false },
             { id: 'onlyMssS1', name: 'Only Trade S1 (MSS)', type: 'boolean', value: false },
@@ -1304,7 +1304,6 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
         }
 
         // =====================================================================
-        // ENGINE BRANCH B: Original Strength=8 Teacher Path
         // =====================================================================
         const phlStep = stepPHLV5(
             mlCandle,

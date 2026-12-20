@@ -35,7 +35,7 @@ import { updateWilderATR } from '../mlr1/volatility/ATR';
 import type { ATRPeriodState } from '../mlr1/ML1FeatureTypes';
 import type { StrategyEvent, StrategyEventType } from '../mlr1/teachers/StrategyEventTypes';
 
-export type PhlPivotEngineMode = 'StrictCBC (PB)' | 'Strength=8';
+export type PhlPivotEngineMode = 'StrictCBC (PB)';
 
 export interface PHLV5ChartEntryZone {
     readonly zoneId: string;
@@ -74,7 +74,6 @@ export interface PHLChartConfig {
     readonly isHTF: boolean;
     readonly phlPivotEngine: PhlPivotEngineMode;
     readonly largeCandleSplit: ChronosLargeCandleSplitMode;
-    readonly pivotStrength: number;
     readonly useValidPullbacks: boolean;
     readonly extraValidPullbacks: boolean;
     readonly targetReset: string;
@@ -131,14 +130,14 @@ export interface PHLChartState {
     readonly eventSeq: number;
     readonly activeTarget: PHLActiveTargetState | null;
 
-    // Strength=8 V4 state
+    // Legacy V4 state
     readonly v4PhlState: PHLState;
     readonly v4AcceptedIdx: number;
     readonly htfIdx: number;
     readonly htfBarAnchors: ReadonlyArray<readonly [number, { readonly peak: number; readonly trough: number }]>;
     readonly htfBucket: PHLChartHtfBucket | null;
 
-    // Strength=8 V5 entry-zone state
+    // Legacy V5 entry-zone state
     readonly v5PhlState: V5PHLState;
     readonly v5Idx: number;
     readonly v5PrevClose: number | null;
@@ -247,7 +246,7 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
                 name: 'PHL Pivot Engine',
                 type: 'select',
                 value: 'StrictCBC (PB)',
-                options: ['StrictCBC (PB)', 'Strength=8']
+                options: ['StrictCBC (PB)']
             },
             {
                 id: 'largeCandleSplit',
@@ -256,7 +255,6 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
                 value: '0.40% (Synth3)',
                 options: ['Off', '0.40% (Synth3)', '1.00% (Synth3)']
             },
-            { id: 'pivotStrength', name: 'Pivot Strength (Default: 8)', type: 'number', value: 8, min: 1, max: 50, step: 1 },
             { id: 'useValidPullbacks', name: 'Use Valid Pullback Criteria', type: 'boolean', value: true },
             { id: 'extraValidPullbacks', name: 'Specific Pullback Candle', type: 'boolean', value: false },
             { id: 'bullColor', name: 'Bullish BOS/MSS Color', type: 'color', value: '#089981' },
@@ -357,8 +355,7 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
     public override createConfig(): PHLChartConfig {
         const baseIntervalMs = this.runtimeBaseIntervalMs ?? 60_000;
         const zoneIntervalMs = this.getEffectiveTfMs(baseIntervalMs);
-        const rawEngine = this.getParam<string>('phlPivotEngine', 'StrictCBC (PB)');
-        const phlPivotEngine: PhlPivotEngineMode = rawEngine === 'Strength=8' ? 'Strength=8' : 'StrictCBC (PB)';
+        const phlPivotEngine: PhlPivotEngineMode = 'StrictCBC (PB)';
         const rawSplit = this.getParam<string>('largeCandleSplit', '0.40% (Synth3)');
         const largeCandleSplit: ChronosLargeCandleSplitMode =
             rawSplit === 'Off' || rawSplit === '1.00% (Synth3)' ? rawSplit : '0.40% (Synth3)';
@@ -372,7 +369,6 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
             isHTF: zoneIntervalMs > baseIntervalMs,
             phlPivotEngine,
             largeCandleSplit,
-            pivotStrength: Math.max(1, Math.round(this.getParam<number>('pivotStrength', 8))),
             useValidPullbacks: this.getParam<boolean>('useValidPullbacks', true),
             extraValidPullbacks: this.getParam<boolean>('extraValidPullbacks', false),
             targetReset: this.getParam<string>('targetReset', 'MSS & BOS'),
@@ -502,12 +498,6 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
         const v5ZoneOps: PHLV5ZoneOp[] = [];
         const teacherEvents: CausalTeacherEvent[] = [];
 
-        if (config.phlPivotEngine === 'Strength=8') {
-            return this.stepBarStrength8(
-                candle, barIndex, prevState, config, isDiscontinuity, validOhlcv,
-                pivotOps, strategyOps, targetOps, v5ZoneOps, teacherEvents
-            );
-        }
 
         // =====================================================================
         // Engine 1 (Default): StrictCBC (PB=True) + Large Candle Split (Synth3)
@@ -1038,9 +1028,9 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
     }
 
     // =========================================================================
-    // Engine 2: Exact Frozen Strength=8 Teacher Path (V4 & V5.1 Parity)
+    // Unused legacy teacher path
     // =========================================================================
-    private stepBarStrength8(
+    public stepLegacyTeacherPath(
         candle: CausalTeacherBar,
         barIndex: number,
         prevState: PHLChartState,
@@ -1137,7 +1127,6 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
                 const v5AtrVal = v5AtrRes.isValid && v5AtrRes.atrValue > 0 ? v5AtrRes.atrValue : null;
                 const zoneTf: V5ZoneTimeframe = tfMs === 60_000 ? '1m' : tfMs === 180_000 ? '3m' : '5m';
                 const v5Cfg = createDefaultPHLV4Config(config.symbol, '1m', 60_000, zoneTf, {
-                    pivotStrength: config.pivotStrength,
                     useValidPullbacks: config.useValidPullbacks,
                     extraValidPullbacks: config.extraValidPullbacks
                 });
@@ -1276,7 +1265,6 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
 
             const htfCfg: PHLConfig = {
                 ...createDefaultPHLConfig(config.symbol, `${Math.round(tfMs / 60_000)}m`, tfMs),
-                pivotStrength: config.pivotStrength,
                 useValidPullbacks: config.useValidPullbacks,
                 extraValidPullbacks: config.extraValidPullbacks
             };
@@ -1595,7 +1583,6 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
             const baseCfg = createDefaultPHLConfig(config.symbol, `${Math.round(baseMs / 60_000)}m`, baseMs);
             const phlCfg: PHLConfig = {
                 ...baseCfg,
-                pivotStrength: config.pivotStrength,
                 useValidPullbacks: config.useValidPullbacks,
                 extraValidPullbacks: config.extraValidPullbacks
             };

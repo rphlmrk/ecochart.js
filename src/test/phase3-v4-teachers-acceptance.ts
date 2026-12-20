@@ -95,7 +95,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
     const dt = 60_000;
     const stream = makeWaveStream(1200, t0, dt);
 
-    runTest('1. Config contracts enforce 1m/3m/5m, PHL pivotStrength=8, and reject duplicates/empty/15m/invalid', () => {
+    runTest('1. Config contracts enforce 1m/3m/5m, PHL pivotStrictCBC (PB), and reject duplicates/empty/15m/invalid', () => {
         const dtfxCfgs = createDefaultV4DTFXStrictCBCMultiConfigs('SOLUSDT', '1m', dt);
         assert(dtfxCfgs.map(c => c.zoneTimeframe).join(',') === '1m,3m,5m', 'V4 DTFXStrictCBC timeframes');
         const phlCfgs = createDefaultPHLV4MultiConfigs('SOLUSDT', '1m', dt);
@@ -130,7 +130,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         expectThrow(() => stepPHLV4Multi(stream[0], 0, createInitialPHLV4MultiState(), [phlCfgs[0], badIntervalCfg], false, null), 'stepPHLV4Multi mismatched baseIntervalMs');
     });
 
-    runTest('2. Complete native 1m parity against original stepPHL (pivotStrength=8)', () => {
+    runTest('2. Complete native 1m parity against original stepPHL (pivotStrictCBC (PB))', () => {
         const cfgV4 = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '1m');
         const cfgOrig = { ...createDefaultPHLConfig('SOLUSDT', '1m', dt), pivotStrength: 8 };
         let sV4 = createInitialPHLV4State();
@@ -492,7 +492,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         for (const tf of ['1m', '3m', '5m'] as const) {
             const ind = new ProtectedHighsLowsIndicator();
             ind.currentSymbol = 'SOLUSDT';
-            ind.updateParams({ timeframe: tf === '1m' ? 'Current' : tf, phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' });
+            ind.updateParams({ timeframe: tf === '1m' ? 'Current' : tf, phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: 'Off' });
             ind.calculate(ds);
 
             const cfg = createDefaultPHLV4Config('SOLUSDT', '1m', dt, tf);
@@ -529,7 +529,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
             gapDs.setAll(gappedStream.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
             const indGap = new ProtectedHighsLowsIndicator();
             indGap.currentSymbol = 'SOLUSDT';
-            indGap.updateParams({ timeframe: '5m', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' });
+            indGap.updateParams({ timeframe: '5m', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: 'Off' });
             indGap.calculate(gapDs);
 
             const cfg5 = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '5m');
@@ -564,7 +564,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         corruptDs.setAll(corruptCandles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
         const indCorrupt = new ProtectedHighsLowsIndicator();
         indCorrupt.currentSymbol = 'SOLUSDT';
-        indCorrupt.updateParams({ timeframe: '5m', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' });
+        indCorrupt.updateParams({ timeframe: '5m', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: 'Off' });
         indCorrupt.calculate(corruptDs);
 
         // Teacher processes accepted valid candles (skipping corrupt bar 451 upstream)

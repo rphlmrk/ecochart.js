@@ -1532,7 +1532,9 @@ export class V51ArtifactAuditor {
                 return fail('sep', 'V5.1 Audit Error: supplied pipelineConfig disagrees with manifest contract.');
             }
 
-            const defaultPhlCfgs = createDefaultV5PHLMultiConfigs(cfg.symbol, cfg.interval, cfg.intervalMs, cfg.phlTimeframes, { pivotStrength: 8 });
+            const defaultPhlCfgs = createDefaultV5PHLMultiConfigs(cfg.symbol, cfg.interval, cfg.intervalMs, cfg.phlTimeframes, {
+                largeCandleSplit: '0.40% (Synth3)'
+            });
             const defaultDtfxCfgs = createDefaultV5DTFXStrictCBCMultiConfigs(cfg.symbol, cfg.interval, cfg.intervalMs, cfg.dtfxTimeframes);
             const phlCfgs = params.pipelineConfig ? cfg.phlConfigs : defaultPhlCfgs;
             const dtfxCfgs = params.pipelineConfig ? cfg.dtfxConfigs : defaultDtfxCfgs;
