@@ -1,20 +1,24 @@
 import { DataStore } from '../data/DataStore';
+import { exportDynamicTeacherToSinks } from '../data/DynamicTeacherExporter';
+import { IncrementalSha256, type StreamingSink } from '../data/StreamingDatasetExporter';
+import type { Graphics } from 'pixi.js';
+import type { ChartRenderer } from '../renderer/ChartRenderer';
 import type { IndicatorLayout } from '../indicators/Indicator';
 import { IndicatorRegistry } from '../indicators/IndicatorRegistry';
+import { INDICATOR_CATALOG, type IndicatorCatalogEntry, type IndicatorContractProfile } from '../indicators/IndicatorCatalog';
+import { parseCsvDocumentCRLF } from '../indicators/mlr1/pipeline/CsvRecords';
 import {
     CausalTeacherIndicator,
     deepFreezeValue,
     stableSerializeState,
     type CausalTeacherBar,
     type CausalTeacherEvent,
-    type CausalTeacherRunOutput
+    type CausalTeacherRunOutput,
+    type CausalTeacherExportSpec,
+    type CausalTeacherStepResult,
+    validateTeacherExportSpec
 } from '../indicators/CausalTeacherIndicator';
 import { TIER_C_V5_1_QUARANTINE_LIST } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
-import { TemplateTeacherIndicator } from '../indicators/plugins/TemplateTeacherIndicator';
-import { StrictCBCZigZagIndicator } from '../indicators/plugins/StrictCBCZigZagIndicator';
-import { ChronosV52SystemIndicator } from '../indicators/plugins/ChronosV52SystemIndicator';
-import { ProtectedHighsLowsIndicator } from '../indicators/plugins/ProtectedHighsLowsIndicator';
-import { DTFXStrictCBCIndicator } from '../indicators/plugins/DTFXStrictCBCIndicator';
 
 function assert(condition: boolean, msg: string): asserts condition {
     if (!condition) throw new Error(`[TeacherContractViolation] ${msg}`);
@@ -260,6 +264,7 @@ export interface TeacherContractVerifyOptions<TConfig = unknown, TState = unknow
     readonly htfConfigs?: ReadonlyArray<HtfContractConfig<TConfig>>;
     readonly expectEvents?: boolean;
     readonly requireRegistryRoundTrip?: boolean;
+    readonly registryCatalog?: readonly IndicatorCatalogEntry[];
     readonly throwOnFailure?: boolean;
     readonly assertStateInvariants?: (state: TState, barIndex: number) => void;
 }
@@ -858,9 +863,9 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
         // IndicatorRegistry round-trip
         if (requireRegistryRoundTrip) {
             ind.visible = false;
-            const serialized = IndicatorRegistry.serialize(ind);
+            const serialized = IndicatorRegistry.serialize(ind, options.registryCatalog);
             assert(serialized.type !== 'UNKNOWN', `${name} is not registered in IndicatorRegistry`);
-            const restored = IndicatorRegistry.deserialize(serialized);
+            const restored = IndicatorRegistry.deserialize(serialized, options.registryCatalog);
             assert(restored !== null, `IndicatorRegistry.deserialize failed for ${serialized.type}`);
             assert(restored.visible === false, 'Registry round-trip did not preserve visible=false');
             for (const p of ind.params) {
@@ -965,9 +970,272 @@ function makeStrength8DtfxContractCandles(
     return out;
 }
 
-export function runTeacherContractVerificationTests(): boolean {
+interface MockTeacherState {
+    readonly eventCount: number;
+    readonly lastTimestamp: number | null;
+}
+
+interface MockTeacherTelemetry {
+    readonly barIndex: number;
+    readonly timestamp: number;
+    readonly signal: number;
+}
+
+class PlugAndPlayMockTeacher extends CausalTeacherIndicator<Record<string, never>, MockTeacherState, MockTeacherTelemetry> {
+    constructor() {
+        super('PLUG_PLAY_MOCK', 'Plug-and-Play Mock Teacher');
+    }
+
+    public createConfig(): Record<string, never> {
+        return {};
+    }
+
+    public createInitialTeacherState(_config: Record<string, never>): MockTeacherState {
+        return { eventCount: 0, lastTimestamp: null };
+    }
+
+    public stepBar(
+        candle: CausalTeacherBar,
+        barIndex: number,
+        prevState: MockTeacherState,
+        _config: Record<string, never>,
+        isDiscontinuity: boolean
+    ): CausalTeacherStepResult<MockTeacherState, MockTeacherTelemetry> {
+        const signal = barIndex > 0 && candle.time % (10 * 60_000) === 0 ? 1 : 0;
+        const event: CausalTeacherEvent | undefined = signal
+            ? {
+                eventType: 'MOCK_SIGNAL',
+                direction: 'bull',
+                sourceBarIndex: barIndex - 1,
+                sourceTimestamp: candle.time - 60_000,
+                confirmationBarIndex: barIndex,
+                confirmationTimestamp: candle.time
+            }
+            : undefined;
+        const eventCount = isDiscontinuity ? 0 : prevState.eventCount;
+        return {
+            nextState: { eventCount: eventCount + (event ? 1 : 0), lastTimestamp: candle.time },
+            telemetry: { barIndex, timestamp: candle.time, signal },
+            events: event ? [event] : []
+        };
+    }
+
+    public render(_renderer: ChartRenderer, _layout: IndicatorLayout, graphics: Graphics): void {
+        if (!this.visible) return;
+        graphics.beginPath();
+        graphics.circle(0, 0, 1);
+        graphics.fill({ color: 0xffffff, alpha: 1 });
+    }
+
+    public override getExportSpec(): CausalTeacherExportSpec<MockTeacherTelemetry> {
+        return {
+            exportId: 'PLUG_PLAY_MOCK',
+            schemaVersion: '1.0.0',
+            role: 'TELEMETRY_ONLY',
+            columns: [
+                { name: 'bar_index', type: 'number', extract: telemetry => telemetry.barIndex },
+                { name: 'timestamp', type: 'number', extract: telemetry => telemetry.timestamp },
+                { name: 'signal', type: 'number', extract: telemetry => telemetry.signal }
+            ]
+        };
+    }
+}
+
+function makeMemorySink(failAfterWrites = Infinity): {
+    readonly sink: StreamingSink;
+    readonly files: Map<string, Uint8Array[]>;
+    readonly operations: string[];
+} {
+    const files = new Map<string, Uint8Array[]>();
+    const operations: string[] = [];
+    const activeFiles = new Set<string>();
+    let writes = 0;
+    const sink: StreamingSink = {
+        openFile: async fileName => {
+            activeFiles.add(fileName);
+            files.set(fileName, []);
+            operations.push(`open:${fileName}`);
+        },
+        writeChunk: async (fileName, bytes) => {
+            writes++;
+            if (writes >= failAfterWrites) throw new Error('injected sink write failure');
+            const chunks = files.get(fileName);
+            if (!chunks || !activeFiles.has(fileName)) throw new Error(`unexpected write to ${fileName}`);
+            chunks.push(bytes.slice());
+        },
+        closeFile: async fileName => {
+            operations.push(`close:${fileName}`);
+            activeFiles.delete(fileName);
+        },
+        deleteFile: async fileName => {
+            operations.push(`delete:${fileName}`);
+            files.delete(fileName);
+            activeFiles.delete(fileName);
+        }
+    };
+    return { sink, files, operations };
+}
+
+function joinChunks(chunks: readonly Uint8Array[]): Uint8Array {
+    const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.length;
+    }
+    return out;
+}
+
+function createCandlesForProfile(
+    profile: IndicatorContractProfile,
+    count: number,
+    startTimeMs: number,
+    intervalMs: number
+): readonly CausalTeacherBar[] {
+    if (profile.candleProfile === 'chronos') {
+        return makeChronosContractCandles(count, startTimeMs, intervalMs);
+    }
+    if (profile.candleProfile === 'strength8_dtfx') {
+        return makeStrength8DtfxContractCandles(count, startTimeMs, intervalMs);
+    }
+    return makeDefaultContractCandles(count, startTimeMs, intervalMs);
+}
+
+async function verifyDynamicTeacherExport(
+    name: string,
+    indicator: CausalTeacherIndicator<unknown, unknown, unknown>,
+    candles: readonly CausalTeacherBar[],
+    intervalMs: number
+): Promise<GateVerificationResult> {
+    try {
+        const spec = indicator.getExportSpec();
+        validateTeacherExportSpec(spec);
+        const firstColumn = spec.columns[0];
+        if (firstColumn) {
+            expectThrows(() => validateTeacherExportSpec({
+                ...spec,
+                columns: [firstColumn, firstColumn]
+            }), `${name} duplicate export columns`);
+        }
+        const forbiddenName = TIER_C_V5_1_QUARANTINE_LIST[0];
+        expectThrows(() => validateTeacherExportSpec({
+            ...spec,
+            columns: [{
+                name: forbiddenName,
+                type: 'string',
+                extract: () => 'forbidden'
+            }]
+        }), `${name} Tier-C export column`);
+
+        const rawCandleBuffer = new Float64Array(candles.length * 6);
+        for (let i = 0; i < candles.length; i++) {
+            const candle = candles[i];
+            rawCandleBuffer.set(
+                [candle.time, candle.open, candle.high, candle.low, candle.close, candle.volume],
+                i * 6
+            );
+        }
+        const memory = makeMemorySink();
+        const result = await exportDynamicTeacherToSinks({
+            indicator,
+            rawCandleBuffer,
+            symbol: 'TESTUSDT',
+            timeframe: '1m',
+            intervalMs,
+            sink: memory.sink,
+            buildTimestamp: 1_800_000_000_000
+        });
+        const observationsBytes = joinChunks(memory.files.get(result.fileNames.observations) ?? []);
+        const eventsBytes = joinChunks(memory.files.get(result.fileNames.events) ?? []);
+        const observations = parseCsvDocumentCRLF(new TextDecoder().decode(observationsBytes));
+        const events = parseCsvDocumentCRLF(new TextDecoder().decode(eventsBytes));
+        assert(observations.length === candles.length + 1, `${name}: observation row count mismatch`);
+        assert(events.length === result.manifest.eventCount + 1, `${name}: event row count mismatch`);
+        assert(observations[0][0] === 'source_timestamp', `${name}: observation header mismatch`);
+        for (let i = 0; i < candles.length; i++) {
+            assert(Number(observations[i + 1][0]) === candles[i].time, `${name}: observation chronology mismatch at ${i}`);
+        }
+        assert(memory.operations.filter(op => op.startsWith('open:')).at(-1) === `open:${result.fileNames.manifest}`,
+            `${name}: manifest was not opened last`);
+        assert(memory.files.has(result.fileNames.manifest), `${name}: manifest was not written`);
+        for (const [fileName, bytes] of [
+            [result.fileNames.observations, observationsBytes],
+            [result.fileNames.events, eventsBytes]
+        ] as const) {
+            const hash = new IncrementalSha256();
+            hash.update(bytes);
+            assert(result.fileChecksums[fileName] === hash.digestHex(), `${name}: checksum mismatch for ${fileName}`);
+        }
+        const manifestFromSink = JSON.parse(new TextDecoder().decode(
+            joinChunks(memory.files.get(result.fileNames.manifest) ?? [])
+        )) as typeof result.manifest;
+        assert(manifestFromSink.candleCount === candles.length, `${name}: manifest candle count mismatch`);
+
+        const broken = makeMemorySink(3);
+        let failed = false;
+        try {
+            await exportDynamicTeacherToSinks({
+                indicator,
+                rawCandleBuffer,
+                symbol: 'TESTUSDT',
+                timeframe: '1m',
+                intervalMs,
+                sink: broken.sink
+            });
+        } catch {
+            failed = true;
+        }
+        assert(failed, `${name}: injected mid-write failure did not throw`);
+        assert(broken.files.size === 0, `${name}: mid-write failure did not clean up partial files`);
+        return {
+            gate: 'Gate 8: ExportSpec Tier-C Compliance & Dynamic Export Round-Trip',
+            passed: true,
+            details: `validated schema, ${candles.length} observation rows, ${result.manifest.eventCount} events, SHA-256 and rollback`
+        };
+    } catch (error) {
+        return {
+            gate: 'Gate 8: ExportSpec Tier-C Compliance & Dynamic Export Round-Trip',
+            passed: false,
+            details: error instanceof Error ? error.message : String(error)
+        };
+    }
+}
+
+function makeProfileOptions(
+    entry: IndicatorCatalogEntry,
+    profile: IndicatorContractProfile
+): TeacherContractVerifyOptions<unknown, unknown, unknown> {
+    const createIndicator = (): CausalTeacherIndicator<unknown, unknown, unknown> => {
+        const indicator = entry.factory();
+        if (!(indicator instanceof CausalTeacherIndicator)) {
+            throw new Error(`Catalog entry '${entry.type}' profile '${profile.name}' is not a causal teacher.`);
+        }
+        if (profile.params) indicator.updateParams({ ...profile.params });
+        return indicator;
+    };
+    return {
+        name: `${entry.type} (${profile.name})`,
+        createIndicator,
+        baseIntervalMs: 60_000,
+        baseTimeframeLabel: '1m',
+        barCount: profile.barCount ?? 180,
+        nativeParams: undefined,
+        createCandles: (count, start, interval) => createCandlesForProfile(profile, count, start, interval),
+        htfConfigs: profile.htfConfigs?.map(config => ({
+            label: config.label,
+            tfMs: config.tfMs,
+            params: { ...config.params }
+        })),
+        expectEvents: profile.expectEvents ?? true,
+        requireRegistryRoundTrip: true,
+        throwOnFailure: false
+    };
+}
+
+export async function runTeacherContractVerificationTests(): Promise<boolean> {
     console.log('\n======================================================');
-    console.log('🧪 Running 7-Gate CausalTeacherIndicator Contract Suite');
+    console.log('🧪 Running Catalog-Driven 8-Gate CausalTeacherIndicator Contract Suite');
     console.log('======================================================\n');
 
     for (const deletedType of [
@@ -986,206 +1254,98 @@ export function runTeacherContractVerificationTests(): boolean {
         );
     }
 
-    const results: TeacherContractVerifyResult[] = [
-        verifyTeacherIndicatorContract({
-            name: 'TemplateTeacherIndicator',
-            createIndicator: () => new TemplateTeacherIndicator(),
-            baseIntervalMs: 60_000,
-            baseTimeframeLabel: '1m',
-            barCount: 180,
-            nativeParams: { timeframe: 'Current', fastPeriod: 5, slowPeriod: 12 },
-            htfConfigs: [
-                {
-                    label: '3m',
-                    tfMs: 180_000,
-                    params: { timeframe: '3m', fastPeriod: 4, slowPeriod: 9 }
-                },
-                {
-                    label: '5m',
-                    tfMs: 300_000,
-                    params: { timeframe: '5m', fastPeriod: 3, slowPeriod: 6 }
-                }
-            ],
-            expectEvents: true,
-            requireRegistryRoundTrip: true,
-            throwOnFailure: false
-        }),
-        verifyTeacherIndicatorContract({
-            name: 'StrictCBCZigZagIndicator (Off)',
-            createIndicator: () => new StrictCBCZigZagIndicator(),
-            baseIntervalMs: 60_000,
-            baseTimeframeLabel: '1m',
-            barCount: 140,
-            nativeParams: { timeframe: 'Current', largeCandleSplit: 'Off' },
-            htfConfigs: [
-                {
-                    label: '3m',
-                    tfMs: 180_000,
-                    params: { timeframe: '3m', largeCandleSplit: 'Off' }
-                },
-                {
-                    label: '5m',
-                    tfMs: 300_000,
-                    params: { timeframe: '5m', largeCandleSplit: 'Off' }
-                }
-            ],
-            expectEvents: true,
-            requireRegistryRoundTrip: true,
-            throwOnFailure: false
-        }),
-        verifyTeacherIndicatorContract({
-            name: 'StrictCBCZigZagIndicator (0.40% Synth3)',
-            createIndicator: () => new StrictCBCZigZagIndicator(),
-            baseIntervalMs: 60_000,
-            baseTimeframeLabel: '1m',
-            barCount: 140,
-            nativeParams: { timeframe: 'Current', largeCandleSplit: '0.40% (Synth3)' },
-            htfConfigs: [
-                {
-                    label: '5m',
-                    tfMs: 300_000,
-                    params: { timeframe: '5m', largeCandleSplit: '0.40% (Synth3)' }
-                }
-            ],
-            expectEvents: true,
-            requireRegistryRoundTrip: true,
-            throwOnFailure: false
-        }),
-        verifyTeacherIndicatorContract({
-            name: 'ChronosV52SystemIndicator (StrictCBC PB + 0.40% Synth3)',
-            createIndicator: () => new ChronosV52SystemIndicator(),
-            baseIntervalMs: 60_000,
-            baseTimeframeLabel: '1m',
-            barCount: 240,
-            createCandles: makeChronosContractCandles,
-            nativeParams: { phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' },
-            htfConfigs: [
-                {
-                    label: '5m HTF',
-                    tfMs: 300_000,
-                    params: { phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' }
-                }
-            ],
-            expectEvents: true,
-            requireRegistryRoundTrip: true,
-            throwOnFailure: false
-        }),
-        verifyTeacherIndicatorContract({
-            name: 'ProtectedHighsLowsIndicator (StrictCBC PB + 0.40% Synth3)',
-            createIndicator: () => new ProtectedHighsLowsIndicator(),
-            baseIntervalMs: 60_000,
-            baseTimeframeLabel: '1m',
-            barCount: 240,
-            createCandles: makeChronosContractCandles,
-            nativeParams: { timeframe: 'Current', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' },
-            htfConfigs: [
-                {
-                    label: '3m',
-                    tfMs: 180_000,
-                    params: { timeframe: '3m', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' }
-                },
-                {
-                    label: '5m',
-                    tfMs: 300_000,
-                    params: { timeframe: '5m', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' }
-                }
-            ],
-            expectEvents: true,
-            requireRegistryRoundTrip: true,
-            throwOnFailure: false
-        }),
-        verifyTeacherIndicatorContract({
-            name: 'ProtectedHighsLowsIndicator (Strength=8 + Off)',
-            createIndicator: () => new ProtectedHighsLowsIndicator(),
-            baseIntervalMs: 60_000,
-            baseTimeframeLabel: '1m',
-            barCount: 240,
-            createCandles: makeChronosContractCandles,
-            nativeParams: { timeframe: 'Current', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' },
-            htfConfigs: [
-                {
-                    label: '3m',
-                    tfMs: 180_000,
-                    params: { timeframe: '3m', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' }
-                }
-            ],
-            expectEvents: true,
-            requireRegistryRoundTrip: true,
-            throwOnFailure: false
-        }),
-        verifyTeacherIndicatorContract({
-            name: 'DTFXStrictCBCIndicator (StrictCBC PB + 0.40% Synth3)',
-            createIndicator: () => new DTFXStrictCBCIndicator(),
-            baseIntervalMs: 60_000,
-            baseTimeframeLabel: '1m',
-            barCount: 240,
-            createCandles: makeChronosContractCandles,
-            nativeParams: { timeframe: 'Current', v5PhlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' },
-            htfConfigs: [
-                {
-                    label: '3m',
-                    tfMs: 180_000,
-                    params: { timeframe: '3m', v5PhlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' }
-                },
-                {
-                    label: '5m',
-                    tfMs: 300_000,
-                    params: { timeframe: '5m', v5PhlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' }
-                }
-            ],
-            expectEvents: true,
-            requireRegistryRoundTrip: true,
-            throwOnFailure: false
-        }),
-        verifyTeacherIndicatorContract({
-            name: 'DTFXStrictCBCIndicator (Strength=8 + Off)',
-            createIndicator: () => new DTFXStrictCBCIndicator(),
-            baseIntervalMs: 60_000,
-            baseTimeframeLabel: '1m',
-            barCount: 240,
-            createCandles: makeStrength8DtfxContractCandles,
-            nativeParams: { timeframe: 'Current', v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' },
-            htfConfigs: [
-                {
-                    label: '3m',
-                    tfMs: 180_000,
-                    params: { timeframe: '3m', v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' }
-                }
-            ],
-            expectEvents: true,
-            requireRegistryRoundTrip: true,
-            throwOnFailure: false
-        })
-    ];
+    const results: TeacherContractVerifyResult[] = [];
+    for (const entry of INDICATOR_CATALOG) {
+        if (!(entry.factory() instanceof CausalTeacherIndicator)) continue;
+        const profiles = entry.contractProfiles ?? [{ name: 'default', expectEvents: false }];
+        for (const profile of profiles) {
+            const options = makeProfileOptions(entry, profile);
+            const contractResult = verifyTeacherIndicatorContract(options);
+            const indicator = options.createIndicator() as CausalTeacherIndicator<unknown, unknown, unknown>;
+            const candles = createCandlesForProfile(
+                profile,
+                Math.min(options.barCount ?? 180, 48),
+                Date.UTC(2026, 9, 15, 0, 0, 0),
+                options.baseIntervalMs ?? 60_000
+            );
+            const gateResult = await verifyDynamicTeacherExport(
+                contractResult.name,
+                indicator,
+                candles,
+                options.baseIntervalMs ?? 60_000
+            );
+            results.push({
+                ...contractResult,
+                gateResults: [...contractResult.gateResults, gateResult]
+            });
+        }
+    }
+
+    const mockEntry: IndicatorCatalogEntry = {
+        type: 'PLUG_PLAY_MOCK',
+        name: 'Plug-and-Play Mock Teacher',
+        showInPicker: true,
+        factory: () => new PlugAndPlayMockTeacher(),
+        matches: indicator => indicator instanceof PlugAndPlayMockTeacher,
+        contractProfiles: [{ name: 'catalog smoke profile', barCount: 48 }]
+    };
+    const mockCatalog = [...INDICATOR_CATALOG, mockEntry];
+    const mockOptions: TeacherContractVerifyOptions<unknown, unknown, unknown> = {
+        ...makeProfileOptions(mockEntry, mockEntry.contractProfiles![0]),
+        registryCatalog: mockCatalog,
+        requireRegistryRoundTrip: true
+    };
+    const mockResult = verifyTeacherIndicatorContract(mockOptions);
+    const mockIndicator = mockOptions.createIndicator();
+    const mockCandles = makeDefaultContractCandles(48, Date.UTC(2026, 9, 15, 0, 0, 0), 60_000);
+    mockIndicator.calculate(toDataStore(mockCandles, '1m'));
+    const serializedMock = IndicatorRegistry.serialize(mockIndicator, mockCatalog);
+    const restoredMock = IndicatorRegistry.deserialize(serializedMock, mockCatalog);
+    assert(restoredMock instanceof PlugAndPlayMockTeacher, 'Plug-and-play mock did not round-trip through registry');
+    const mockGateEight = await verifyDynamicTeacherExport('PLUG_PLAY_MOCK', mockIndicator, mockCandles, 60_000);
+    const chartGate: GateVerificationResult = {
+        gate: 'Chart calculate() and catalog registry integration',
+        passed: mockIndicator.getCachedTelemetry().length === mockCandles.length,
+        details: `calculated ${mockIndicator.getCachedTelemetry().length} bars and restored ${serializedMock.type}`
+    };
+    results.push({
+        ...mockResult,
+        name: 'PLUG_PLAY_MOCK (single catalog entry)',
+        gateResults: [...mockResult.gateResults, chartGate, mockGateEight]
+    });
 
     let totalPassed = 0;
     let totalFailed = 0;
-
-    for (const res of results) {
-        let indPassed = 0;
-        let indFailed = 0;
-        console.log(`--- Target: ${res.name} ---`);
-        for (const g of res.gateResults) {
-            if (g.passed) {
-                indPassed++;
+    for (const result of results) {
+        let targetPassed = 0;
+        let targetFailed = 0;
+        console.log(`--- Target: ${result.name} ---`);
+        for (const gate of result.gateResults) {
+            if (gate.passed) {
+                targetPassed++;
                 totalPassed++;
-                console.log(`  ✅ ${g.gate} — ${g.details}`);
+                console.log(`  ✅ ${gate.gate} — ${gate.details}`);
             } else {
-                indFailed++;
+                targetFailed++;
                 totalFailed++;
-                console.error(`  ❌ ${g.gate} — ${g.details}`);
+                console.error(`  ❌ ${gate.gate} — ${gate.details}`);
             }
         }
-        console.log(`  Summary (${res.name}): ${indPassed} passed, ${indFailed} failed.\n`);
+        console.log(`  Summary (${result.name}): ${targetPassed} passed, ${targetFailed} failed.\n`);
     }
 
-    console.log(`7-Gate Contract Verifier Total (${results.length} targets): ${totalPassed} passed, ${totalFailed} failed.\n`);
+    console.log(`8-Gate Contract Verifier Total (${results.length} targets): ${totalPassed} passed, ${totalFailed} failed.\n`);
     return totalFailed === 0;
 }
 
 const nodeProcess = (globalThis as typeof globalThis & { process?: { argv?: string[]; exit?: (code?: number) => never } }).process;
 const isDirectRun = nodeProcess?.argv?.[1]?.includes('teacher-contract-verifier') ?? false;
 if (isDirectRun) {
-    const ok = runTeacherContractVerificationTests();
-    nodeProcess?.exit?.(ok ? 0 : 1);
+    void runTeacherContractVerificationTests().then(
+        ok => nodeProcess?.exit?.(ok ? 0 : 1),
+        error => {
+            console.error(error);
+            nodeProcess?.exit?.(1);
+        }
+    );
 }

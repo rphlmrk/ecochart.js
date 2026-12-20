@@ -111,6 +111,7 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
     let failed = 0;
 
     const runTest = (name: string, fn: () => void) => {
+        const startedAt = performance.now();
         try {
             fn();
             passed++;
@@ -118,6 +119,8 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         } catch (e: any) {
             failed++;
             console.error(`  ❌ Failed: ${name} - ${e?.message || String(e)}`);
+        } finally {
+            console.log(`[PhaseCChartTiming] ${name}: ${(performance.now() - startedAt).toFixed(2)} ms`);
         }
     };
 
@@ -900,11 +903,13 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
     });
 
     runTest('5. Step 4 incremental cache parity across 10 scenario groups (11 checks incl. exact prefix edit, gap, leg-mode, reset() & onParamsUpdated())', () => {
-        const assertMatchesFresh = (ind: DTFXStrictCBCIndicator, targetDs: DataStore, params: Record<string, unknown>, label: string) => {
+        const assertMatchesFresh = (ind: DTFXStrictCBCIndicator, targetDs: DataStore, params: Record<string, unknown>, label: string): string => {
             const fresh = new DTFXStrictCBCIndicator();
             fresh.updateParams({ timeframe: '3m', dispAll: true, ...params });
             fresh.calculate(targetDs);
-            assert(JSON.stringify(ind.cachedZones) === JSON.stringify(fresh.cachedZones), `${label}: incremental vs fresh mismatch`);
+            const freshZonesJson = JSON.stringify(fresh.cachedZones);
+            assert(JSON.stringify(ind.cachedZones) === freshZonesJson, `${label}: incremental vs fresh mismatch`);
+            return freshZonesJson;
         };
 
         const baseParams = { v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off', v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true, v5PhlPivotStrength: 8 };
@@ -916,7 +921,7 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         const ds900 = new DataStore(sub.length);
         ds900.setAll(sub.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
         incInd.calculate(ds900);
-        assertMatchesFresh(incInd, ds900, baseParams, '1. initial 900-bar');
+        const freshDs900Zones = assertMatchesFresh(incInd, ds900, baseParams, '1. initial 900-bar');
 
         // 2. Live candle close update (len unchanged)
         const modLive = sub.map((c, idx) => idx === 899 ? { ...c, close: c.close + 0.25, high: Math.max(c.high, c.close + 0.25) } : c);
@@ -964,7 +969,8 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
         assert(incInd.cachedZones.length === 0, 'reset() must clear cachedZones');
         incInd.updateParams({ timeframe: '3m', dispAll: true, ...baseParams });
         incInd.calculate(ds900);
-        assertMatchesFresh(incInd, ds900, baseParams, '10a. post-reset recalculation');
+        assert(JSON.stringify(incInd.cachedZones) === freshDs900Zones,
+            '10a. post-reset recalculation must match the independent initial fresh 900-bar baseline');
 
         // 10b. onParamsUpdated() (via updateParams) invalidates prefix snapshot cleanly before historical-edited dsHist
         incInd.updateParams({ timeframe: '5m', dispAll: true, ...baseParams });
@@ -1055,9 +1061,8 @@ export function runPhaseCV5ChartAcceptanceTests(): boolean {
                 `${label}: Current Leg Only must match exact allowed 1-leg subset`);
 
             // noOverlap true vs false invariance
-            const indNoOvTrue = new DTFXStrictCBCIndicator();
-            indNoOvTrue.updateParams({ timeframe: 'Current', dispAll: true, noOverlap: true, v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off', v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true, v5PhlPivotStrength: 8 });
-            indNoOvTrue.calculate(dsTf);
+            const indNoOvTrue = indAll;
+            assert(indNoOvTrue.getParam<boolean>('noOverlap', false), `${label}: default noOverlap must be true`);
 
             const indNoOvFalse = new DTFXStrictCBCIndicator();
             indNoOvFalse.updateParams({ timeframe: 'Current', dispAll: true, noOverlap: false, v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off', v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5EnableBodyMitigation: true, v5PhlPivotStrength: 8 });

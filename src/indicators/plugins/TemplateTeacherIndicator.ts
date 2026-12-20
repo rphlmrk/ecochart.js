@@ -7,6 +7,7 @@ import {
     CausalTeacherIndicator,
     type CausalTeacherBar,
     type CausalTeacherEvent,
+    type CausalTeacherExportSpec,
     type CausalTeacherStepResult
 } from '../CausalTeacherIndicator';
 
@@ -79,6 +80,23 @@ export class TemplateTeacherIndicator extends CausalTeacherIndicator<
             { id: 'bullColor', name: 'Bull Color', type: 'color', value: '#26A69A' },
             { id: 'bearColor', name: 'Bear Color', type: 'color', value: '#EF5350' }
         ];
+    }
+
+    public override getExportSpec(): CausalTeacherExportSpec<TemplateTeacherTelemetry> {
+        return {
+            exportId: 'TEMPLATE_TEACHER',
+            schemaVersion: '1.0.0',
+            role: 'TELEMETRY_ONLY',
+            columns: [
+                { name: 'bar_index', type: 'number', extract: t => t.barIndex },
+                { name: 'timestamp', type: 'number', extract: t => t.timestamp },
+                { name: 'fast_ema', type: 'number', nullable: true, extract: t => t.fastEma },
+                { name: 'slow_ema', type: 'number', nullable: true, extract: t => t.slowEma },
+                { name: 'spread', type: 'number', nullable: true, extract: t => t.spread },
+                { name: 'unbroken_run', type: 'number', extract: t => t.unbrokenRun },
+                { name: 'signal', type: 'number', extract: t => t.signal }
+            ]
+        };
     }
 
     public override createConfig(): TemplateTeacherConfig {

@@ -2338,7 +2338,12 @@
           <select id="select-ai-export-mode" style="background: var(--chart-bg, #131722); color: var(--chart-text, #D1D4DC); border: 1px solid var(--chart-grid, #434651); border-radius: 4px; padding: 5px 8px; font-size: 11px; font-weight: 600; cursor: pointer; outline: none;">
             <option value="split" selected>Split Export: Discovery + Holdout (V5.1 Production)</option>
             <option value="single">Single Folder Export</option>
+            <option value="teacher">Dynamic Teacher Export (Catalog)</option>
           </select>
+        </div>
+        <div id="ai-dynamic-teacher-container" style="display: none; margin-top: 8px; padding: 9px 10px; background: rgba(41, 98, 255, 0.08); border: 1px solid var(--chart-grid, #2A2E39); border-radius: 6px;">
+          <label for="select-ai-dynamic-teacher" style="display: block; font-size: 10px; color: #787B86; text-transform: uppercase; font-weight: 700; margin-bottom: 6px;">Teacher</label>
+          <select id="select-ai-dynamic-teacher" style="width: 100%; background: var(--chart-bg, #131722); color: var(--chart-text, #D1D4DC); border: 1px solid var(--chart-grid, #434651); border-radius: 4px; padding: 5px 8px; font-size: 11px; outline: none;"></select>
         </div>
         <div id="ai-split-settings" style="display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; margin-top: 8px; padding: 9px 10px; background: rgba(41, 98, 255, 0.08); border: 1px solid var(--chart-grid, #2A2E39); border-radius: 6px;">
           <label for="select-ai-split-strategy" style="font-size: 10px; color: #787B86; text-transform: uppercase; font-weight: 700; align-self: center;">Split Point</label>
@@ -2362,7 +2367,7 @@
       </div>
 
       <!-- Required ML-R1 Dataset Folder -->
-      <div>
+      <div id="ai-v51-package-section">
         <div style="font-size: 10px; font-weight: 700; color: #787B86; text-transform: uppercase; margin-bottom: 6px; letter-spacing: 0.5px;">V5.1 Package Contract</div>
         <div class="ai-pack-card active" data-pack="stream_folder" style="background: rgba(120, 123, 134, 0.08); border: 1.5px solid #EF5350; border-radius: 6px; padding: 10px 12px;">
           <div style="font-size: 12px; font-weight: 700; color: var(--chart-text, #D1D4DC); display: flex; align-items: center; gap: 6px;"><span style="font-size: 14px;">⚡</span> Streaming V5.1 Dataset Folder</div>

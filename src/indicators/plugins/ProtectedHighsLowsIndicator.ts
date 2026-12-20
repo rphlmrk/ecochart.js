@@ -8,6 +8,7 @@ import {
     CausalTeacherIndicator,
     type CausalTeacherBar,
     type CausalTeacherEvent,
+    type CausalTeacherExportSpec,
     type CausalTeacherStepResult
 } from '../CausalTeacherIndicator';
 import {
@@ -275,6 +276,25 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
             { id: 'showZoneRetests', name: 'V5: Show PHL Zone Retest Markers', type: 'boolean', value: true },
             { id: 'entryZoneAlpha', name: 'V5: Entry Zone Fill Opacity', type: 'number', value: 0.14, min: 0.02, max: 0.6, step: 0.02 }
         ];
+    }
+
+    public override getExportSpec(): CausalTeacherExportSpec<PHLChartTelemetry> {
+        return {
+            exportId: 'PHL_BOS_MSS',
+            schemaVersion: '1.0.0',
+            role: 'PRIMARY_SETUP',
+            columns: [
+                { name: 'bar_index', type: 'number', extract: t => t.barIndex },
+                { name: 'timestamp', type: 'number', extract: t => t.timestamp },
+                { name: 'bull_state', type: 'number', extract: t => t.bullState },
+                { name: 'trail_price', type: 'number', extract: t => t.trailPrice },
+                { name: 'trail_direction', type: 'number', extract: t => t.trailDir },
+                { name: 'pivot_op_count', type: 'number', extract: t => t.pivotOps.length },
+                { name: 'strategy_op_count', type: 'number', extract: t => t.strategyOps.length },
+                { name: 'target_op_count', type: 'number', extract: t => t.targetOps.length },
+                { name: 'v5_zone_op_count', type: 'number', extract: t => t.v5ZoneOps.length }
+            ]
+        };
     }
 
     public static getTimeframeOptions(currentInterval: string): string[] {

@@ -7,6 +7,7 @@ import {
     CausalTeacherIndicator,
     type CausalTeacherBar,
     type CausalTeacherEvent,
+    type CausalTeacherExportSpec,
     type CausalTeacherStepResult
 } from '../CausalTeacherIndicator';
 import {
@@ -359,6 +360,26 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
             { id: 'f5BullColor', name: 'Fib 5 Bull Color', type: 'color', value: '#089981' },
             { id: 'f5BearColor', name: 'Fib 5 Bear Color', type: 'color', value: '#F23645' }
         ];
+    }
+
+    public override getExportSpec(): CausalTeacherExportSpec<DTFXChartTelemetry> {
+        return {
+            exportId: 'DTFX_STRICTCBC_ZONES',
+            schemaVersion: '1.0.0',
+            role: 'SECONDARY_CONTEXT',
+            columns: [
+                { name: 'bar_index', type: 'number', extract: t => t.barIndex },
+                { name: 'timestamp', type: 'number', extract: t => t.timestamp },
+                { name: 'trend', type: 'number', extract: t => t.trend },
+                { name: 'phl_leg_id', type: 'string', nullable: true, extract: t => t.phlLegId },
+                { name: 'pivot_op_count', type: 'number', extract: t => t.pivotOps.length },
+                { name: 'zone_op_count', type: 'number', extract: t => t.zoneOps.length },
+                { name: 'v4_zone_op_count', type: 'number', extract: t => t.v4ZoneOps.length },
+                { name: 'trend_fill_start_bar', type: 'number', nullable: true, extract: t => t.trendFillRange?.startBar ?? null },
+                { name: 'trend_fill_end_bar', type: 'number', nullable: true, extract: t => t.trendFillRange?.endBar ?? null },
+                { name: 'v4_fib_extend_bar', type: 'number', nullable: true, extract: t => t.v4FibExtendBar }
+            ]
+        };
     }
 
     public static createFallbackChartPhlConfig(chartTfMs: number, pivotStrength: number) {

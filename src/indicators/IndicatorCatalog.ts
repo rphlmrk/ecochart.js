@@ -1,0 +1,244 @@
+import type { BaseIndicator } from './Indicator';
+import {
+    ChronosV52SystemIndicator,
+    DTFXStrictCBCIndicator,
+    EMAIndicator,
+    EmaSmaCrossIndicator,
+    ExhaustionIndicator,
+    HTFBiasIndicator,
+    HTFBoxIndicator,
+    HTFProjectionsIndicator,
+    MarketSessionsIndicator,
+    PeriodSeparatorIndicator,
+    ProtectedHighsLowsIndicator,
+    SMAIndicator,
+    StrictCBCZigZagIndicator,
+    TemplateTeacherIndicator,
+    VolumeCandleSizeIndicator,
+    VolumeIndicator,
+    VolatilityAdjustedMeanIndicator
+} from './plugins';
+
+export interface IndicatorContractProfile {
+    readonly name: string;
+    readonly params?: Readonly<Record<string, unknown>>;
+    readonly htfConfigs?: ReadonlyArray<{
+        readonly label: string;
+        readonly tfMs: number;
+        readonly params: Readonly<Record<string, unknown>>;
+    }>;
+    readonly barCount?: number;
+    readonly expectEvents?: boolean;
+    readonly candleProfile?: 'chronos' | 'strength8_dtfx';
+}
+
+export interface IndicatorCatalogEntry {
+    readonly type: string;
+    readonly name: string;
+    readonly showInPicker: boolean;
+    readonly factory: () => BaseIndicator;
+    readonly matches: (indicator: BaseIndicator) => boolean;
+    readonly legacyAliases?: readonly string[];
+    readonly contractProfiles?: readonly IndicatorContractProfile[];
+}
+
+export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze([
+    {
+        type: 'SMA',
+        name: 'SMA',
+        showInPicker: true,
+        factory: () => new SMAIndicator(20),
+        matches: indicator => indicator instanceof SMAIndicator && !(indicator instanceof EmaSmaCrossIndicator)
+    },
+    {
+        type: 'EMA',
+        name: 'EMA',
+        showInPicker: true,
+        factory: () => new EMAIndicator(20),
+        matches: indicator => indicator instanceof EMAIndicator && !(indicator instanceof EmaSmaCrossIndicator)
+    },
+    {
+        type: 'EMA_SMA_CROSS',
+        name: 'EMA 10 & SMA 30 Cross (Alerts & Shapes)',
+        showInPicker: true,
+        factory: () => new EmaSmaCrossIndicator(10, 30),
+        matches: indicator => indicator instanceof EmaSmaCrossIndicator || indicator.id.includes('CROSS')
+    },
+    {
+        type: 'VOL',
+        name: 'Volume',
+        showInPicker: true,
+        factory: () => new VolumeIndicator(),
+        matches: indicator => indicator instanceof VolumeIndicator
+    },
+    {
+        type: 'EXHAUST',
+        name: 'Exhaustion (CCI)',
+        showInPicker: true,
+        factory: () => new ExhaustionIndicator(),
+        matches: indicator => indicator instanceof ExhaustionIndicator
+    },
+    {
+        type: 'VCS_360',
+        name: 'Volume Candle Size (360)',
+        showInPicker: true,
+        factory: () => new VolumeCandleSizeIndicator(),
+        matches: indicator => indicator instanceof VolumeCandleSizeIndicator
+    },
+    {
+        type: 'VAM',
+        name: 'Volatility Adjusted Mean (VAM)',
+        showInPicker: true,
+        factory: () => new VolatilityAdjustedMeanIndicator(),
+        matches: indicator => indicator instanceof VolatilityAdjustedMeanIndicator
+    },
+    {
+        type: 'PHL_BOS_MSS',
+        name: 'Protected Highs/Lows (BOS/MSS)',
+        showInPicker: true,
+        factory: () => new ProtectedHighsLowsIndicator(),
+        matches: indicator => indicator instanceof ProtectedHighsLowsIndicator,
+        contractProfiles: [
+            {
+                name: 'StrictCBC PB + 0.40% Synth3',
+                params: { timeframe: 'Current', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' },
+                htfConfigs: [
+                    { label: '3m', tfMs: 180_000, params: { timeframe: '3m', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' } },
+                    { label: '5m', tfMs: 300_000, params: { timeframe: '5m', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' } }
+                ],
+                barCount: 240,
+                candleProfile: 'chronos'
+            },
+            {
+                name: 'Strength=8 + Off',
+                params: { timeframe: 'Current', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' },
+                htfConfigs: [{ label: '3m', tfMs: 180_000, params: { timeframe: '3m', phlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' } }],
+                barCount: 240,
+                candleProfile: 'chronos'
+            }
+        ]
+    },
+    {
+        type: 'DTFX_STRICTCBC_ZONES',
+        name: 'DTFX Algo Zones (StrictCBC)',
+        showInPicker: true,
+        factory: () => new DTFXStrictCBCIndicator(),
+        matches: indicator => indicator instanceof DTFXStrictCBCIndicator,
+        contractProfiles: [
+            {
+                name: 'StrictCBC PB + 0.40% Synth3',
+                params: { timeframe: 'Current', v5PhlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' },
+                htfConfigs: [
+                    { label: '3m', tfMs: 180_000, params: { timeframe: '3m', v5PhlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' } },
+                    { label: '5m', tfMs: 300_000, params: { timeframe: '5m', v5PhlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' } }
+                ],
+                barCount: 240,
+                candleProfile: 'chronos'
+            },
+            {
+                name: 'Strength=8 + Off',
+                params: { timeframe: 'Current', v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' },
+                htfConfigs: [{ label: '3m', tfMs: 180_000, params: { timeframe: '3m', v5PhlPivotEngine: 'Strength=8', largeCandleSplit: 'Off' } }],
+                barCount: 240,
+                candleProfile: 'strength8_dtfx'
+            }
+        ]
+    },
+    {
+        type: 'CHRONOS_V52_SYSTEM',
+        name: 'Chronos V5.2 System [5m]',
+        showInPicker: true,
+        factory: () => new ChronosV52SystemIndicator(),
+        matches: indicator => indicator instanceof ChronosV52SystemIndicator,
+        contractProfiles: [{
+            name: 'StrictCBC PB + 0.40% Synth3',
+            params: { phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' },
+            htfConfigs: [{ label: '5m HTF', tfMs: 300_000, params: { phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)' } }],
+            barCount: 240,
+            candleProfile: 'chronos'
+        }]
+    },
+    {
+        type: 'HTF_BOX',
+        name: 'HTF Box',
+        showInPicker: true,
+        factory: () => new HTFBoxIndicator(60),
+        matches: indicator => indicator instanceof HTFBoxIndicator
+    },
+    {
+        type: 'HTF_BIAS',
+        name: 'HTF Bias',
+        showInPicker: true,
+        factory: () => new HTFBiasIndicator(60),
+        matches: indicator => indicator instanceof HTFBiasIndicator
+    },
+    {
+        type: 'HTF_PROJ',
+        name: 'HTF Projections',
+        showInPicker: true,
+        factory: () => new HTFProjectionsIndicator('Custom', 21),
+        matches: indicator => indicator instanceof HTFProjectionsIndicator
+    },
+    {
+        type: 'STRICT_CBC_ZIGZAG',
+        name: 'Strict CBC ZigZag',
+        showInPicker: true,
+        factory: () => new StrictCBCZigZagIndicator(),
+        matches: indicator => indicator instanceof StrictCBCZigZagIndicator,
+        contractProfiles: [
+            {
+                name: 'Off',
+                params: { timeframe: 'Current', largeCandleSplit: 'Off' },
+                htfConfigs: [
+                    { label: '3m', tfMs: 180_000, params: { timeframe: '3m', largeCandleSplit: 'Off' } },
+                    { label: '5m', tfMs: 300_000, params: { timeframe: '5m', largeCandleSplit: 'Off' } }
+                ],
+                barCount: 140
+            },
+            {
+                name: '0.40% Synth3',
+                params: { timeframe: 'Current', largeCandleSplit: '0.40% (Synth3)' },
+                htfConfigs: [{ label: '5m', tfMs: 300_000, params: { timeframe: '5m', largeCandleSplit: '0.40% (Synth3)' } }],
+                barCount: 140
+            }
+        ]
+    },
+    {
+        type: 'PERIOD_SEP',
+        name: 'Period Separator',
+        showInPicker: false,
+        factory: () => new PeriodSeparatorIndicator(),
+        matches: indicator => indicator instanceof PeriodSeparatorIndicator
+    },
+    {
+        type: 'MARKET_SESSIONS',
+        name: 'Market Sessions',
+        showInPicker: false,
+        factory: () => new MarketSessionsIndicator(),
+        matches: indicator => indicator instanceof MarketSessionsIndicator,
+        legacyAliases: ['LUX_SESSIONS']
+    },
+    {
+        type: 'TEMPLATE_TEACHER',
+        name: 'Template Causal Teacher',
+        showInPicker: false,
+        factory: () => new TemplateTeacherIndicator(),
+        matches: indicator => indicator instanceof TemplateTeacherIndicator,
+        contractProfiles: [{
+            name: 'Current + HTF',
+            params: { timeframe: 'Current', fastPeriod: 5, slowPeriod: 12 },
+            htfConfigs: [
+                { label: '3m', tfMs: 180_000, params: { timeframe: '3m', fastPeriod: 4, slowPeriod: 9 } },
+                { label: '5m', tfMs: 300_000, params: { timeframe: '5m', fastPeriod: 3, slowPeriod: 6 } }
+            ],
+            barCount: 180
+        }]
+    }
+]);
+
+export function getIndicatorCatalogEntry(
+    type: string,
+    catalog: readonly IndicatorCatalogEntry[] = INDICATOR_CATALOG
+): IndicatorCatalogEntry | undefined {
+    return catalog.find(entry => entry.type === type || entry.legacyAliases?.includes(type));
+}

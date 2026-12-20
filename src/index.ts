@@ -7,22 +7,8 @@ import { colorPicker } from './ui/ColorPicker';
 import type { ChartTheme, LineStyle, AccentSource } from './theme/types';
 import { IndicatorManager } from './indicators/IndicatorManager';
 import {
-    SMAIndicator,
-    EMAIndicator,
-    VolumeIndicator,
-    ExhaustionIndicator,
-    HTFBoxIndicator,
-    HTFBiasIndicator,
-    HTFProjectionsIndicator,
     PeriodSeparatorIndicator,
-    MarketSessionsIndicator,
-    StrictCBCZigZagIndicator,
-    EmaSmaCrossIndicator,
-    VolumeCandleSizeIndicator,
-    VolatilityAdjustedMeanIndicator,
-    ProtectedHighsLowsIndicator,
-    DTFXStrictCBCIndicator,
-    ChronosV52SystemIndicator
+    MarketSessionsIndicator
 } from './indicators/plugins';
 
 import { DrawingManager, type ToolType } from './tools/DrawingManager';
@@ -33,8 +19,14 @@ import { favoritesManager } from './data/FavoritesManager';
 import { DataWorkerClient } from './workers/DataWorkerClient';
 import { TimeframeResampler } from './data/TimeframeResampler';
 import type { RawSourceTimestampBounds } from './indicators/mlr1/dataset/ObservationBackbone';
+import { INDICATOR_CATALOG } from './indicators/IndicatorCatalog';
+import { CausalTeacherIndicator } from './indicators/CausalTeacherIndicator';
 export { alertManager } from './alerts/AlertManager';
 import { AIExporter } from './data/AIExporter';
+import {
+    exportDynamicTeacherBrowserToFolderOrOpfs,
+    exportDynamicTeacherToSinks
+} from './data/DynamicTeacherExporter';
 import { getV51FileNames } from './indicators/mlr1/pipeline/V5CsvSerializer';
 import {
     StreamingDatasetExporter,
@@ -46,6 +38,8 @@ import type { StreamingSink } from './data/StreamingDatasetExporter';
 export {
     AIExporter,
     StreamingDatasetExporter,
+    exportDynamicTeacherBrowserToFolderOrOpfs,
+    exportDynamicTeacherToSinks,
     exportV51SplitToSinks,
     exportV51ToFolderOrOpfs
 };
@@ -332,6 +326,7 @@ export {
     runTeacherContractVerificationTests,
     runFastVerificationSuites
 };
+export { INDICATOR_CATALOG };
 
 export async function runAllChronosV5VerificationSuites(
     suitesOverride?: ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>
@@ -357,7 +352,7 @@ async function runFastVerificationSuites(
     suitesOverride?: ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>
 ): Promise<boolean> {
     const suites: ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]> = suitesOverride ?? [
-        ['Teacher Contract (7 Gates)', runTeacherContractVerificationTests],
+        ['Teacher Contract (8 Gates)', runTeacherContractVerificationTests],
         ['Chronos V5.2 System', runChronosV52SystemAcceptanceTests],
         ['V5 Phase C Chart', runPhaseCV5ChartAcceptanceTests],
         ['Shared ML1_CONFIG_D features', runPhase1V6AcceptanceTests],
@@ -4917,19 +4912,42 @@ export class WorkspaceManager {
         const customStartDate = document.getElementById('ai-custom-start-date') as HTMLInputElement | null;
         const customEndDate = document.getElementById('ai-custom-end-date') as HTMLInputElement | null;
         const exportModeSelect = document.getElementById('select-ai-export-mode') as HTMLSelectElement | null;
+        const dynamicTeacherSelect = document.getElementById('select-ai-dynamic-teacher') as HTMLSelectElement | null;
+        const dynamicTeacherContainer = document.getElementById('ai-dynamic-teacher-container');
         const splitSettings = document.getElementById('ai-split-settings');
+        const mtfSettings = document.getElementById('ai-export-mtf-row');
+        const v51PackageSection = document.getElementById('ai-v51-package-section');
         const splitStrategySelect = document.getElementById('select-ai-split-strategy') as HTMLSelectElement | null;
         const splitDateInput = document.getElementById('ai-split-date') as HTMLInputElement | null;
         const autoSplitNote = document.getElementById('ai-split-auto-note');
         const exportStartLabel = document.getElementById('btn-ai-export-start');
+        const dynamicTeacherEntries = INDICATOR_CATALOG.filter(entry => {
+            return entry.showInPicker && entry.factory() instanceof CausalTeacherIndicator;
+        });
+        if (dynamicTeacherSelect) {
+            dynamicTeacherSelect.replaceChildren();
+            for (const entry of dynamicTeacherEntries) {
+                const option = document.createElement('option');
+                option.value = entry.type;
+                option.textContent = entry.name;
+                dynamicTeacherSelect.appendChild(option);
+            }
+        }
         const updateExportModeControls = () => {
-            const splitMode = (exportModeSelect?.value ?? 'split') === 'split';
+            const mode = exportModeSelect?.value ?? 'split';
+            const splitMode = mode === 'split';
+            const dynamicMode = mode === 'teacher';
             const manualSplit = (splitStrategySelect?.value ?? 'auto') === 'manual';
             if (splitSettings) splitSettings.style.display = splitMode ? 'grid' : 'none';
+            if (dynamicTeacherContainer) dynamicTeacherContainer.style.display = dynamicMode ? 'block' : 'none';
+            if (mtfSettings) mtfSettings.style.display = dynamicMode ? 'none' : 'flex';
+            if (v51PackageSection) v51PackageSection.style.display = dynamicMode ? 'none' : 'block';
             if (splitDateInput) splitDateInput.style.display = splitMode && manualSplit ? 'block' : 'none';
             if (autoSplitNote) autoSplitNote.style.display = splitMode && !manualSplit ? 'block' : 'none';
             if (exportStartLabel) {
-                exportStartLabel.textContent = splitMode ? 'Export Discovery + Holdout' : 'Export Single V5.1 Folder';
+                exportStartLabel.textContent = dynamicMode
+                    ? 'Export Dynamic Teacher'
+                    : splitMode ? 'Export Discovery + Holdout' : 'Export Single V5.1 Folder';
             }
         };
         exportModeSelect?.addEventListener('change', updateExportModeControls);
@@ -5071,11 +5089,14 @@ export class WorkspaceManager {
                 alert(`Unsupported chart interval for export: ${exportInterval}`);
                 return;
             }
-            if (exportInterval !== '1m') {
+            const selectedExportMode = exportModeSelect?.value ?? 'split';
+            const exportMode = selectedExportMode === 'single' || selectedExportMode === 'teacher'
+                ? selectedExportMode
+                : 'split';
+            if (exportMode !== 'teacher' && exportInterval !== '1m') {
                 alert('V5.1 Dataset export requires a 1m base chart.');
                 return;
             }
-            const exportMode = (exportModeSelect?.value ?? 'split') === 'single' ? 'single' : 'split';
             const splitStrategy = splitStrategySelect?.value ?? 'auto';
             if (exportMode === 'split' && splitStrategy === 'manual' && !splitDateInput?.value) {
                 alert('Select a Split Date (UTC) or choose Auto-Split.');
@@ -5165,14 +5186,37 @@ export class WorkspaceManager {
                     : undefined;
                 if (!selectedDirHandle && !StreamingDatasetExporter.isOpfsSupported()) {
                     rawCandleBuffer = null;
-                    throw new Error('V5.1 export needs a folder picker or OPFS support in this browser.');
+                    throw new Error('Export needs a folder picker or OPFS support in this browser.');
                 }
                 const onExportProgress = (pct: number, detail: string) => {
                     if (progressFill) progressFill.style.width = `${pct}%`;
                     if (progressPct) progressPct.textContent = `${pct}%`;
                     if (loadingDetail) loadingDetail.textContent = detail;
                 };
-                if (exportMode === 'split') {
+                if (exportMode === 'teacher') {
+                    const teacherType = dynamicTeacherSelect?.value;
+                    if (!teacherType || !dynamicTeacherEntries.some(entry => entry.type === teacherType)) {
+                        throw new Error('Choose a catalog CausalTeacherIndicator to export.');
+                    }
+                    if (loadingTitle) loadingTitle.textContent = 'Streaming Dynamic Teacher Export';
+                    const dynamicResult = await exportDynamicTeacherBrowserToFolderOrOpfs({
+                        indicator: teacherType,
+                        rawCandleBuffer,
+                        symbol: exportSymbol,
+                        timeframe: exportInterval,
+                        intervalMs,
+                        rootDirHandle: selectedDirHandle,
+                        signal: exportAbortController.signal,
+                        onProgress: (processed, total) => onExportProgress(
+                            Math.floor(processed / total * 100),
+                            `Exported ${processed.toLocaleString()} / ${total.toLocaleString()} teacher observations`
+                        )
+                    });
+                    if (loadingDetail) {
+                        loadingDetail.textContent = `Exported ${dynamicResult.manifest.candleCount.toLocaleString()} observations and ${dynamicResult.manifest.eventCount.toLocaleString()} events to '${dynamicResult.folderName}'.`;
+                    }
+                    console.info('Dynamic teacher export complete:', dynamicResult);
+                } else if (exportMode === 'split') {
                     const candleCount = rawCandleBuffer.length / 6;
                     if (candleCount < 2) throw new Error('Split export requires at least two candles.');
                     const firstTimestamp = rawCandleBuffer[0];
@@ -5691,22 +5735,7 @@ export class WorkspaceManager {
         const indSettingsFields = document.getElementById('indicators-settings-fields');
         const btnIndSettingsApply = document.getElementById('btn-ind-settings-apply');
 
-        const availableIndicators = [
-            { type: 'SMA', name: 'SMA', factory: () => new SMAIndicator(20) },
-            { type: 'EMA', name: 'EMA', factory: () => new EMAIndicator(20) },
-            { type: 'EMA_SMA_CROSS', name: 'EMA 10 & SMA 30 Cross (Alerts & Shapes)', factory: () => new EmaSmaCrossIndicator(10, 30) },
-            { type: 'VOL', name: 'Volume', factory: () => new VolumeIndicator() },
-            { type: 'EXHAUST', name: 'Exhaustion (CCI)', factory: () => new ExhaustionIndicator() },
-            { type: 'VCS_360', name: 'Volume Candle Size (360)', factory: () => new VolumeCandleSizeIndicator() },
-            { type: 'VAM', name: 'Volatility Adjusted Mean (VAM)', factory: () => new VolatilityAdjustedMeanIndicator() },
-            { type: 'PHL_BOS_MSS', name: 'Protected Highs/Lows (BOS/MSS)', factory: () => new ProtectedHighsLowsIndicator() },
-            { type: 'DTFX_STRICTCBC_ZONES', name: 'DTFX Algo Zones (StrictCBC)', factory: () => new DTFXStrictCBCIndicator() },
-            { type: 'CHRONOS_V52_SYSTEM', name: 'Chronos V5.2 System [5m]', factory: () => new ChronosV52SystemIndicator() },
-            { type: 'HTF_BOX', name: 'HTF Box', factory: () => new HTFBoxIndicator(60) },
-            { type: 'HTF_BIAS', name: 'HTF Bias', factory: () => new HTFBiasIndicator(60) },
-            { type: 'HTF_PROJ', name: 'HTF Projections', factory: () => new HTFProjectionsIndicator('Custom', 21) },
-            { type: 'STRICT_CBC_ZIGZAG', name: 'Strict CBC ZigZag', factory: () => new StrictCBCZigZagIndicator() }
-        ];
+        const availableIndicators = INDICATOR_CATALOG.filter(entry => entry.showInPicker);
 
         const showListView = () => {
             if (btnIndBack) btnIndBack.style.display = 'none';
@@ -5889,24 +5918,7 @@ export class WorkspaceManager {
             indicatorsList.innerHTML = '';
 
             availableIndicators.forEach(cat => {
-                const activeInstance = this.activeChart!.indicatorManager.activeIndicators.find(i => {
-                    if (cat.type === 'EMA_SMA_CROSS') {
-                        return i instanceof EmaSmaCrossIndicator || i.id === 'EMA_SMA_CROSS' || i.id.includes('CROSS');
-                    }
-                    if (cat.type === 'EMA') {
-                        return (i instanceof EMAIndicator) && !(i instanceof EmaSmaCrossIndicator);
-                    }
-                    if (cat.type === 'SMA') {
-                        return (i instanceof SMAIndicator) && !(i instanceof EmaSmaCrossIndicator);
-                    }
-                    if (cat.type === 'DTFX_STRICTCBC_ZONES') {
-                        return i instanceof DTFXStrictCBCIndicator || i.id === 'DTFX_STRICTCBC_ZONES';
-                    }
-                    if (cat.type === 'CHRONOS_V52_SYSTEM') {
-                        return i instanceof ChronosV52SystemIndicator || i.id === 'CHRONOS_V52_SYSTEM';
-                    }
-                    return i.id === cat.type || i.id.startsWith(cat.type);
-                });
+                const activeInstance = this.activeChart!.indicatorManager.activeIndicators.find(cat.matches);
                 const isActive = activeInstance !== undefined;
 
                 const row = document.createElement('div');

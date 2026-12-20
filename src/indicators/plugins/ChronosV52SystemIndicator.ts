@@ -8,6 +8,7 @@ import {
     CausalTeacherIndicator,
     type CausalTeacherBar,
     type CausalTeacherEvent,
+    type CausalTeacherExportSpec,
     type CausalTeacherStepResult
 } from '../CausalTeacherIndicator';
 import type { ATRPeriodState, BollingerBandState, ML1Candle, RollingRangePeriodState, VAMState } from '../mlr1/ML1FeatureTypes';
@@ -291,6 +292,27 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
             { id: 'bullColor', name: 'Bullish Color', type: 'color', value: '#089981' },
             { id: 'bearColor', name: 'Bearish Color', type: 'color', value: '#F23645' }
         ];
+    }
+
+    public override getExportSpec(): CausalTeacherExportSpec<ChronosV52BarTelemetry> {
+        return {
+            exportId: 'CHRONOS_V52_SYSTEM',
+            schemaVersion: '1.0.0',
+            role: 'PRIMARY_SETUP',
+            columns: [
+                { name: 'bar_index', type: 'number', extract: t => t.barIndex },
+                { name: 'timestamp', type: 'number', extract: t => t.timestamp },
+                { name: 'direction', type: 'number', extract: t => t.direction },
+                { name: 'swing_count', type: 'number', extract: t => t.swingCount },
+                { name: 'anti_pattern_count', type: 'number', extract: t => t.antiPatternCount },
+                { name: 'atr14', type: 'number', nullable: true, extract: t => t.atr14 },
+                { name: 'session_tag', type: 'string', extract: t => t.sessionTag },
+                { name: 'pb_mode', type: 'string', extract: t => t.pbMode },
+                { name: 'active_trades_count', type: 'number', extract: t => t.activeTradesCount },
+                { name: 'flips_on_bar_count', type: 'number', extract: t => t.flipsOnBarCount },
+                { name: 'blocked_flips_on_bar_count', type: 'number', extract: t => t.blockedFlipsOnBarCount }
+            ]
+        };
     }
 
     protected override onParamsUpdated(): void {

@@ -3,6 +3,7 @@ import type { DataStore } from '../data/DataStore';
 import type { ChartRenderer } from '../renderer/ChartRenderer';
 import { TimeframeResampler } from '../data/TimeframeResampler';
 import { BaseIndicator, type IndicatorLayout } from './Indicator';
+import { TIER_C_V5_1_QUARANTINE_LIST } from './mlr1/pipeline/V5OutcomeContracts';
 
 export interface CausalTeacherBar {
     readonly time: number;
@@ -42,6 +43,68 @@ export interface CausalTeacherRunOutput<TState, TTelemetry> {
     readonly finalState: TState;
     readonly telemetry: readonly TTelemetry[];
     readonly events: readonly CausalTeacherEvent[];
+}
+
+export type TeacherExportRole = 'PRIMARY_SETUP' | 'SECONDARY_CONTEXT' | 'TELEMETRY_ONLY';
+
+export interface TeacherTelemetryColumnDef<TTelemetry> {
+    readonly name: string;
+    readonly type: 'number' | 'boolean' | 'string';
+    readonly nullable?: boolean;
+    readonly extract: (telemetry: TTelemetry) => number | boolean | string | null;
+}
+
+export interface CausalTeacherExportSpec<TTelemetry = unknown> {
+    readonly exportId: string;
+    readonly schemaVersion: string;
+    readonly role: TeacherExportRole;
+    readonly columns: readonly TeacherTelemetryColumnDef<TTelemetry>[];
+    readonly extractEvents?: (
+        events: readonly CausalTeacherEvent[],
+        barIndex: number,
+        candle: CausalTeacherBar
+    ) => readonly Record<string, unknown>[];
+}
+
+export function validateTeacherExportSpec<TTelemetry>(
+    spec: CausalTeacherExportSpec<TTelemetry>
+): void {
+    if (!spec || typeof spec !== 'object') {
+        throw new Error('Teacher Export Spec Error: spec must be an object.');
+    }
+    if (!/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(spec.exportId)) {
+        throw new Error(`Teacher Export Spec Error: invalid exportId '${String(spec.exportId)}'.`);
+    }
+    if (typeof spec.schemaVersion !== 'string' || spec.schemaVersion.trim().length === 0) {
+        throw new Error('Teacher Export Spec Error: schemaVersion must be a non-empty string.');
+    }
+    if (!['PRIMARY_SETUP', 'SECONDARY_CONTEXT', 'TELEMETRY_ONLY'].includes(spec.role)) {
+        throw new Error(`Teacher Export Spec Error: unsupported role '${String(spec.role)}'.`);
+    }
+    if (!Array.isArray(spec.columns)) {
+        throw new Error('Teacher Export Spec Error: columns must be an array.');
+    }
+
+    const names = new Set<string>();
+    const quarantined = new Set(
+        TIER_C_V5_1_QUARANTINE_LIST.map(name => name.toLowerCase().replace(/_/g, ''))
+    );
+    for (const column of spec.columns) {
+        if (!column || typeof column.name !== 'string' || column.name.trim().length === 0) {
+            throw new Error('Teacher Export Spec Error: every column needs a non-empty name.');
+        }
+        if (names.has(column.name)) {
+            throw new Error(`Teacher Export Spec Error: duplicate column '${column.name}'.`);
+        }
+        names.add(column.name);
+        if (quarantined.has(column.name.toLowerCase().replace(/_/g, ''))) {
+            throw new Error(`Teacher Export Spec Error: Tier-C column '${column.name}' is quarantined.`);
+        }
+        if (!['number', 'boolean', 'string'].includes(column.type) ||
+            typeof column.extract !== 'function') {
+            throw new Error(`Teacher Export Spec Error: invalid column definition '${column.name}'.`);
+        }
+    }
 }
 
 export function deepFreezeValue<T>(value: T, seen = new WeakSet<object>()): T {
@@ -307,6 +370,33 @@ export abstract class CausalTeacherIndicator<TConfig, TState, TTelemetry> extend
 
     constructor(id: string, name: string, isOscillator = false) {
         super(id, name, isOscillator);
+    }
+
+    public getExportSpec(): CausalTeacherExportSpec<TTelemetry> {
+        return {
+            exportId: this.id,
+            schemaVersion: '1.0.0',
+            role: 'TELEMETRY_ONLY',
+            columns: [
+                {
+                    name: 'bar_value',
+                    type: 'number',
+                    extract: telemetry => {
+                        const barIndex = (telemetry as Record<string, unknown> | null)?.['barIndex'];
+                        const value = this.mapTelemetryToBarValue(
+                            telemetry,
+                            typeof barIndex === 'number' && Number.isSafeInteger(barIndex) ? barIndex : 0
+                        );
+                        return Number.isFinite(value) ? value : 0;
+                    }
+                },
+                {
+                    name: 'telemetry_json',
+                    type: 'string',
+                    extract: telemetry => stableSerializeState(telemetry)
+                }
+            ]
+        };
     }
 
     // -------------------------------------------------------------------------
@@ -620,7 +710,8 @@ export abstract class CausalTeacherIndicator<TConfig, TState, TTelemetry> extend
                 const delta = prevTime !== null ? (candle.time - prevTime) : baseIntervalMs;
                 const isDiscontinuity = prevTime !== null && (delta > baseIntervalMs || delta >= gapThresholdMs);
 
-                const res = this.stepBar(candle, i, this.cloneTeacherState(st), config, isDiscontinuity);
+                // Contract verification enforces stepBar immutability, so chart replay needs no per-bar clone.
+                const res = this.stepBar(candle, i, st, config, isDiscontinuity);
                 st = res.nextState;
                 this.closedTelemetry[i] = res.telemetry;
                 this.values[i] = this.mapTelemetryToBarValue(res.telemetry, i);

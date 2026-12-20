@@ -1,18 +1,5 @@
 import type { BaseIndicator } from './Indicator';
-import { 
-    SMAIndicator, EMAIndicator, VolumeIndicator, 
-    ExhaustionIndicator, HTFBoxIndicator, HTFBiasIndicator, 
-    HTFProjectionsIndicator,
-    PeriodSeparatorIndicator, MarketSessionsIndicator,
-    EmaSmaCrossIndicator,
-    StrictCBCZigZagIndicator,
-    VolumeCandleSizeIndicator,
-    VolatilityAdjustedMeanIndicator,
-    ProtectedHighsLowsIndicator,
-    DTFXStrictCBCIndicator,
-    ChronosV52SystemIndicator,
-    TemplateTeacherIndicator
-} from './plugins';
+import { getIndicatorCatalogEntry, INDICATOR_CATALOG, type IndicatorCatalogEntry } from './IndicatorCatalog';
 
 export interface SavedIndicatorState {
     type: string;
@@ -21,59 +8,29 @@ export interface SavedIndicatorState {
 }
 
 export class IndicatorRegistry {
-    public static serialize(ind: BaseIndicator): SavedIndicatorState {
-        let type = 'UNKNOWN';
-        if (ind instanceof SMAIndicator) type = 'SMA';
-        else if (ind instanceof EMAIndicator) type = 'EMA';
-        else if (ind instanceof EmaSmaCrossIndicator) type = 'EMA_SMA_CROSS';
-        else if (ind instanceof VolumeIndicator) type = 'VOL';
-        else if (ind instanceof ExhaustionIndicator) type = 'EXHAUST';
-        else if (ind instanceof HTFBoxIndicator) type = 'HTF_BOX';
-        else if (ind instanceof HTFBiasIndicator) type = 'HTF_BIAS';
-        else if (ind instanceof HTFProjectionsIndicator) type = 'HTF_PROJ';
-        else if (ind instanceof PeriodSeparatorIndicator) type = 'PERIOD_SEP';
-        else if (ind instanceof MarketSessionsIndicator) type = 'MARKET_SESSIONS';
-        else if (ind instanceof StrictCBCZigZagIndicator) type = 'STRICT_CBC_ZIGZAG';
-        else if (ind instanceof VolumeCandleSizeIndicator) type = 'VCS_360';
-        else if (ind instanceof VolatilityAdjustedMeanIndicator) type = 'VAM';
-        else if (ind instanceof ProtectedHighsLowsIndicator) type = 'PHL_BOS_MSS';
-        else if (ind instanceof DTFXStrictCBCIndicator) type = 'DTFX_STRICTCBC_ZONES';
-        else if (ind instanceof ChronosV52SystemIndicator) type = 'CHRONOS_V52_SYSTEM';
-        else if (ind instanceof TemplateTeacherIndicator) type = 'TEMPLATE_TEACHER';
-
+    public static serialize(
+        indicator: BaseIndicator,
+        catalog: readonly IndicatorCatalogEntry[] = INDICATOR_CATALOG
+    ): SavedIndicatorState {
+        const entry = catalog.find(candidate => candidate.matches(indicator));
         const params: Record<string, any> = {};
-        ind.params.forEach(p => { params[p.id] = p.value; });
-
-        return { type, visible: ind.visible, params };
+        indicator.params.forEach(param => { params[param.id] = param.value; });
+        return { type: entry?.type ?? 'UNKNOWN', visible: indicator.visible, params };
     }
 
-    public static deserialize(state: SavedIndicatorState): BaseIndicator | null {
-        let ind: BaseIndicator | null = null;
-        switch (state.type) {
-            case 'SMA': ind = new SMAIndicator(); break;
-            case 'EMA': ind = new EMAIndicator(); break;
-            case 'EMA_SMA_CROSS': ind = new EmaSmaCrossIndicator(); break;
-            case 'VOL': ind = new VolumeIndicator(); break;
-            case 'EXHAUST': ind = new ExhaustionIndicator(); break;
-            case 'HTF_BOX': ind = new HTFBoxIndicator(); break;
-            case 'HTF_BIAS': ind = new HTFBiasIndicator(); break;
-            case 'HTF_PROJ': ind = new HTFProjectionsIndicator(); break;
-            case 'PERIOD_SEP': ind = new PeriodSeparatorIndicator(); break;
-            case 'MARKET_SESSIONS':
-            case 'LUX_SESSIONS': ind = new MarketSessionsIndicator(); break;
-            case 'STRICT_CBC_ZIGZAG': ind = new StrictCBCZigZagIndicator(); break;
-            case 'VCS_360': ind = new VolumeCandleSizeIndicator(); break;
-            case 'VAM': ind = new VolatilityAdjustedMeanIndicator(); break;
-            case 'PHL_BOS_MSS': ind = new ProtectedHighsLowsIndicator(); break;
-            case 'DTFX_STRICTCBC_ZONES': ind = new DTFXStrictCBCIndicator(); break;
-            case 'CHRONOS_V52_SYSTEM': ind = new ChronosV52SystemIndicator(); break;
-            case 'TEMPLATE_TEACHER': ind = new TemplateTeacherIndicator(); break;
-        }
+    public static deserialize(
+        state: SavedIndicatorState,
+        catalog: readonly IndicatorCatalogEntry[] = INDICATOR_CATALOG
+    ): BaseIndicator | null {
+        if (!state || typeof state.type !== 'string') return null;
+        const entry = getIndicatorCatalogEntry(state.type, catalog);
+        if (!entry) return null;
 
-        if (ind) {
-            ind.visible = state.visible ?? true;
-            if (state.params) ind.updateParams(state.params);
+        const indicator = entry.factory();
+        indicator.visible = state.visible ?? true;
+        if (state.params && typeof state.params === 'object') {
+            indicator.updateParams(state.params);
         }
-        return ind;
+        return indicator;
     }
 }

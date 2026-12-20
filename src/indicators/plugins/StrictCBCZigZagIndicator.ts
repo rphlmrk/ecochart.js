@@ -7,6 +7,7 @@ import {
     CausalTeacherIndicator,
     type CausalTeacherBar,
     type CausalTeacherEvent,
+    type CausalTeacherExportSpec,
     type CausalTeacherStepResult
 } from '../CausalTeacherIndicator';
 import {
@@ -182,6 +183,28 @@ export class StrictCBCZigZagIndicator extends CausalTeacherIndicator<
             { id: 'highColor', name: 'High Pivot Color', type: 'color', value: '#EF5350' },
             { id: 'lowColor', name: 'Low Pivot Color', type: 'color', value: '#26A69A' }
         ];
+    }
+
+    public override getExportSpec(): CausalTeacherExportSpec<StrictCBCZigZagTelemetry> {
+        return {
+            exportId: 'STRICT_CBC_ZIGZAG',
+            schemaVersion: '1.0.0',
+            role: 'SECONDARY_CONTEXT',
+            columns: [
+                { name: 'bar_index', type: 'number', extract: t => t.barIndex },
+                { name: 'timestamp', type: 'number', extract: t => t.timestamp },
+                { name: 'trend', type: 'number', extract: t => t.trend },
+                { name: 'anchor_high', type: 'number', extract: t => t.anchorHigh },
+                { name: 'anchor_low', type: 'number', extract: t => t.anchorLow },
+                { name: 'candidate_type', type: 'string', extract: t => t.candidateType },
+                { name: 'candidate_price', type: 'number', extract: t => t.candidatePrice },
+                { name: 'candidate_bar_index', type: 'number', extract: t => t.candidateBarIndex },
+                { name: 'candidate_age_bars', type: 'number', extract: t => t.candidateAgeBars },
+                { name: 'confirmed_pivot_event', type: 'number', extract: t => t.confirmedPivotEvent },
+                { name: 'confirmed_pivot_price', type: 'number', extract: t => t.confirmedPivotPrice },
+                { name: 'confirmed_pivot_lag_bars', type: 'number', extract: t => t.confirmedPivotLagBars }
+            ]
+        };
     }
 
     public static getTimeframeOptions(currentInterval: string): string[] {
