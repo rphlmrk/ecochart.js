@@ -1,4 +1,3 @@
-import type { DatasetManifest } from '../indicators/mlr1/dataset/DatasetManifest';
 import {
     MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION,
     MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION
@@ -844,7 +843,6 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
 
     await runTest('8. Contiguous 1500-bar V5.1 Batch vs Streaming 6-file parity, mid-line chunks, Manifest LAST & full audit', async () => {
         const buf = toFloat64Buffer(wave);
-        const cfg = createV51PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, requireContiguous: true });
         const batch = await getBaselineArtifact();
 
         // Default requireFullAudit=false never reads CSVs back
@@ -927,7 +925,6 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
     await runTest('9. Gapped (requireContiguous=false) V5.1 Batch vs Streaming parity & GAP_RESET preservation', async () => {
         const gapped = [...wave.slice(0, 800), ...wave.slice(802, 1500)];
         const buf = toFloat64Buffer(gapped);
-        const cfg = createV51PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, requireContiguous: false });
         const batch = await buildV51ExportArtifacts({
             rawCandleBuffer: buf,
             symbol: 'SOLUSDT',

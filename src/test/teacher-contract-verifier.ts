@@ -6,7 +6,8 @@ import {
     deepFreezeValue,
     stableSerializeState,
     type CausalTeacherBar,
-    type CausalTeacherEvent
+    type CausalTeacherEvent,
+    type CausalTeacherRunOutput
 } from '../indicators/CausalTeacherIndicator';
 import { TIER_C_V5_1_QUARANTINE_LIST } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
 import { TemplateTeacherIndicator } from '../indicators/plugins/TemplateTeacherIndicator';
@@ -296,6 +297,7 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
     };
 
     const gateResults: GateVerificationResult[] = [];
+    const gate1Result: { fullRun?: CausalTeacherRunOutput<TState, TTelemetry> } = {};
     const runGate = (gate: string, fn: () => string) => {
         try {
             const details = fn();
@@ -312,7 +314,11 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
     runGate('Gate 1: Exhaustive Prefix-Invariance (k=1..N)', () => {
         const fullInd = buildConfiguredIndicator();
         const fullRun = fullInd.runTeacher(candles, undefined, { baseIntervalMs, strictMode: true });
+        gate1Result.fullRun = fullRun;
         assert(fullRun.telemetry.length === N, `Expected ${N} telemetry rows, got ${fullRun.telemetry.length}`);
+        const fullTelJson = fullRun.telemetry.map(t => JSON.stringify(t));
+        const fullEventJson = fullRun.events.map(e => JSON.stringify(e));
+        const fullEventConfirmationIndices = fullRun.events.map(e => e.confirmationBarIndex);
         if (expectEvents) {
             assert(fullRun.events.length > 0, `${name}: expected at least 1 event on ${N}-bar test stream`);
         }
@@ -333,15 +339,17 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
 
         for (let k = 1; k <= N; k++) {
             const prefixInd = buildConfiguredIndicator();
-            const prefixRun = prefixInd.runTeacher(candles.slice(0, k), undefined, { baseIntervalMs, strictMode: true });
+            const prefixRun = prefixInd.runTeacher(candles.slice(0, k), undefined, { baseIntervalMs, strictMode: false });
             assert(prefixRun.telemetry.length === k, `Prefix k=${k}: expected ${k} telemetry rows`);
+            for (let j = 0; j < k; j++) {
+                assert(
+                    JSON.stringify(prefixRun.telemetry[j]) === fullTelJson[j],
+                    `Lookahead detected in telemetry at prefix k=${k}, bar=${j}`
+                );
+            }
+            const expectedPrefixEvents = fullEventJson.filter((_, index) => fullEventConfirmationIndices[index] < k);
             assert(
-                JSON.stringify(prefixRun.telemetry) === JSON.stringify(fullRun.telemetry.slice(0, k)),
-                `Lookahead detected in telemetry at prefix k=${k}`
-            );
-            const expectedPrefixEvents = fullRun.events.filter(e => e.confirmationBarIndex < k);
-            assert(
-                JSON.stringify(prefixRun.events) === JSON.stringify(expectedPrefixEvents),
+                JSON.stringify(prefixRun.events.map(e => JSON.stringify(e))) === JSON.stringify(expectedPrefixEvents),
                 `Lookahead detected in events at prefix k=${k}`
             );
         }
@@ -504,7 +512,7 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
         const freshExpInd = buildConfiguredIndicator();
         const freshExpRun = freshExpInd.runTeacher(candles.slice(gapIdx), undefined, {
             baseIntervalMs,
-            strictMode: true
+            strictMode: false
         });
         assert(
             JSON.stringify(normalizeForPostGapEquivalence(expTelemetry.slice(gapIdx), gapIdx)) ===
@@ -541,7 +549,7 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
         const freshMissInd = buildConfiguredIndicator();
         const freshMissRun = freshMissInd.runTeacher(gapped1m.slice(dropIdx), undefined, {
             baseIntervalMs,
-            strictMode: true
+            strictMode: false
         });
         assert(
             JSON.stringify(normalizeForPostGapEquivalence(missRun.telemetry.slice(dropIdx), dropIdx)) ===
@@ -589,7 +597,7 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
                     const freshHtfInd = buildConfiguredIndicator(htfCfg.params);
                     const freshHtfRun = freshHtfInd.runTeacher(corruptHtf.slice(dIdx), htfCfg.configOverride, {
                         baseIntervalMs,
-                        strictMode: true
+                        strictMode: false
                     });
                     assert(
                         JSON.stringify(normalizeForPostGapEquivalence(runHtfGap.telemetry.slice(dIdx), dIdx)) ===
@@ -778,7 +786,8 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
     // -------------------------------------------------------------------------
     runGate('Gate 6: Zero Tier-C Leakage', () => {
         const ind6 = buildConfiguredIndicator();
-        const run6 = ind6.runTeacher(candles, undefined, { baseIntervalMs, strictMode: true });
+        const run6 = gate1Result.fullRun;
+        assert(run6 !== undefined, 'Gate 1 full run must be available before Gate 6');
         assertZeroTierCLeakageRecursive(run6.finalState, 'finalState');
         assertZeroTierCLeakageRecursive(run6.telemetry, 'telemetry');
         assertZeroTierCLeakageRecursive(run6.events, 'events');

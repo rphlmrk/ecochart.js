@@ -17,36 +17,27 @@ import {
     getV5LifecycleFileNames,
     serializeV5ZoneLifecycleCsv
 } from '../indicators/mlr1/pipeline/V5LifecycleArtifact';
-import { createV51PipelineConfig, createV5PipelineConfig, V5PipelineRunner } from '../indicators/mlr1/pipeline/V5PipelineEngine';
+import { createV51PipelineConfig, V5PipelineRunner } from '../indicators/mlr1/pipeline/V5PipelineEngine';
 import {
     buildV51StreamingDatasetManifest,
     buildV5ContinuousHeader,
-    buildV5DatasetManifest,
-    buildV5RepresentationHeader,
-    buildV5StrategyEventHeader,
     formatV5ContinuousRow,
-    formatV5RepresentationRow,
-    formatV5StrategyEventRow,
     getV51FileNames,
     getV5Canonical1mFeatureKeys,
-    getV5FileNames,
     MTFV5SerializerCache,
     serializeV51DtfxZoneSummaryCsv,
     serializeV51RepresentationCsv,
     serializeV51StrategyEventsCsv,
     serializeV51ZoneLifecycleCsv,
-    validateV5DatasetManifest,
     type V51FileNames
 } from '../indicators/mlr1/pipeline/V5CsvSerializer';
-import { V51ArtifactAuditor, V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
+import { V51ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
 import {
     V51IncrementalLifecycleAccumulator,
     validateV51ManifestCompatibilityFromCsv,
     type V51CandidateOutcomeRow,
     type V51ZoneLifecycleRecord,
-    type V5CandidateOutcomeRow,
     type V5DtfxZoneSummaryRecord,
-    type V5ZoneLifecycleRecord,
     type V5ZoneTimeframe
 } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
 

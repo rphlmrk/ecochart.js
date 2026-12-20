@@ -369,7 +369,20 @@ async function runFastVerificationSuites(
         ['V5.1 Stage A', runPhaseEV51StageAContractAcceptanceTests],
         ['V5.1 Stage B Part 1', runPhaseAV51MitigationAcceptanceTests]
     ];
-    const res = await runSequentialVerificationSuites(suites);
+    const totalStarted = performance.now();
+    const timedSuites = suites.map(([name, run]) => [
+        name,
+        async () => {
+            const suiteStarted = performance.now();
+            try {
+                return await run();
+            } finally {
+                console.log(`[FastVerificationTiming] ${name}: ${(performance.now() - suiteStarted).toFixed(2)} ms`);
+            }
+        }
+    ] as const);
+    const res = await runSequentialVerificationSuites(timedSuites);
+    console.log(`[FastVerificationTiming] Total: ${(performance.now() - totalStarted).toFixed(2)} ms`);
     return res.allPassed;
 }
 
