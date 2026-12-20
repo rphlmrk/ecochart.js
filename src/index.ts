@@ -14,13 +14,8 @@ import {
     HTFBoxIndicator,
     HTFBiasIndicator,
     HTFProjectionsIndicator,
-    ZigZag123Indicator,
-    CBCFlipIndicator,
     PeriodSeparatorIndicator,
     MarketSessionsIndicator,
-    MarketStructurePullbackZonesIndicator,
-    PullbackDoubleTopBottomIndicator,
-    StrictCBCPullbackZonesIndicator,
     StrictCBCZigZagIndicator,
     EmaSmaCrossIndicator,
     VolumeCandleSizeIndicator,
@@ -310,8 +305,6 @@ import { runPhaseAV5DtfxAcceptanceTests } from './test/phaseA-v5-dtfx-acceptance
 import { runPhaseBV5PhlAcceptanceTests } from './test/phaseB-v5-phl-acceptance';
 import { runPhaseCV5ChartAcceptanceTests } from './test/phaseC-v5-chart-acceptance';
 import { runPhaseDV5Step3AAcceptanceTests } from './test/phaseD-v5-pipeline-censoring-acceptance';
-import { runPhaseEV5Part1AuditAcceptanceTests } from './test/phaseE-v5-part1-audit-acceptance';
-import { runPhaseEV5ExportAcceptanceTests } from './test/phaseE-v5-export-acceptance';
 import { runPhaseEV51StageAContractAcceptanceTests } from './test/phaseE-v51-stageA-contract-acceptance';
 import { runPhaseAV51MitigationAcceptanceTests } from './test/phaseA-v51-mitigation-acceptance';
 import { runPhaseEV51ExportAcceptanceTests } from './test/phaseE-v51-export-acceptance';
@@ -330,15 +323,14 @@ export {
     runPhaseBV5PhlAcceptanceTests,
     runPhaseCV5ChartAcceptanceTests,
     runPhaseDV5Step3AAcceptanceTests,
-    runPhaseEV5Part1AuditAcceptanceTests,
-    runPhaseEV5ExportAcceptanceTests,
     runPhaseEV51StageAContractAcceptanceTests,
     runPhaseAV51MitigationAcceptanceTests,
     runPhaseEV51ExportAcceptanceTests,
     runPhaseFV51IntegrationAcceptanceTests,
     runChronosV52SystemAcceptanceTests,
     verifyTeacherIndicatorContract,
-    runTeacherContractVerificationTests
+    runTeacherContractVerificationTests,
+    runFastVerificationSuites
 };
 
 export async function runAllChronosV5VerificationSuites(
@@ -351,13 +343,31 @@ export async function runAllChronosV5VerificationSuites(
         ['V5 Phase A', runPhaseAV5DtfxAcceptanceTests],
         ['V5 Phase B', runPhaseBV5PhlAcceptanceTests],
         ['V5 Step 3A', runPhaseDV5Step3AAcceptanceTests],
-        ['V5 Step 3B Part 1', runPhaseEV5Part1AuditAcceptanceTests],
-        ['V5 Step 3B Part 2', runPhaseEV5ExportAcceptanceTests],
         ['V5.1 Stage A', runPhaseEV51StageAContractAcceptanceTests],
         ['V5.1 Stage B Part 1', runPhaseAV51MitigationAcceptanceTests],
         ['V5.1 Stage B Part 2', runPhaseEV51ExportAcceptanceTests],
         ['V5.1 Stage C (Chart)', runPhaseCV5ChartAcceptanceTests],
         ['V5.1 Stage D (Integration)', runPhaseFV51IntegrationAcceptanceTests]
+    ];
+    const res = await runSequentialVerificationSuites(suites);
+    return res.allPassed;
+}
+
+async function runFastVerificationSuites(
+    suitesOverride?: ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>
+): Promise<boolean> {
+    const suites: ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]> = suitesOverride ?? [
+        ['Teacher Contract (7 Gates)', runTeacherContractVerificationTests],
+        ['Chronos V5.2 System', runChronosV52SystemAcceptanceTests],
+        ['V5 Phase C Chart', runPhaseCV5ChartAcceptanceTests],
+        ['Shared ML1_CONFIG_D features', runPhase1V6AcceptanceTests],
+        ['Shared 3m/5m MTF', runPhase2V4MTFAcceptanceTests],
+        ['Shared PHL/DTFX teachers', runPhase3V4TeachersAcceptanceTests],
+        ['V5 Phase A', runPhaseAV5DtfxAcceptanceTests],
+        ['V5 Phase B', runPhaseBV5PhlAcceptanceTests],
+        ['V5 Step 3A', runPhaseDV5Step3AAcceptanceTests],
+        ['V5.1 Stage A', runPhaseEV51StageAContractAcceptanceTests],
+        ['V5.1 Stage B Part 1', runPhaseAV51MitigationAcceptanceTests]
     ];
     const res = await runSequentialVerificationSuites(suites);
     return res.allPassed;
@@ -5682,11 +5692,6 @@ export class WorkspaceManager {
             { type: 'HTF_BOX', name: 'HTF Box', factory: () => new HTFBoxIndicator(60) },
             { type: 'HTF_BIAS', name: 'HTF Bias', factory: () => new HTFBiasIndicator(60) },
             { type: 'HTF_PROJ', name: 'HTF Projections', factory: () => new HTFProjectionsIndicator('Custom', 21) },
-            { type: 'ZZ123', name: 'ZigZag 1-2-3 Breakout', factory: () => new ZigZag123Indicator(4) },
-            { type: 'CBC_FLIP', name: 'CBC Flip (Exact Wick Alignment)', factory: () => new CBCFlipIndicator() },
-            { type: 'PULLBACK_ZONES', name: 'Market Structure Pullback Zones', factory: () => new MarketStructurePullbackZonesIndicator() },
-            { type: 'MS_PULLBACK_DTDB', name: 'Market Structure Double Top & Bottom', factory: () => new PullbackDoubleTopBottomIndicator() },
-            { type: 'STRICT_CBC_PULLBACK', name: 'Strict CBC Pullback Zones', factory: () => new StrictCBCPullbackZonesIndicator() },
             { type: 'STRICT_CBC_ZIGZAG', name: 'Strict CBC ZigZag', factory: () => new StrictCBCZigZagIndicator() }
         ];
 
@@ -5880,15 +5885,6 @@ export class WorkspaceManager {
                     }
                     if (cat.type === 'SMA') {
                         return (i instanceof SMAIndicator) && !(i instanceof EmaSmaCrossIndicator);
-                    }
-                    if (cat.type === 'STRICT_CBC_PULLBACK') {
-                        return i instanceof StrictCBCPullbackZonesIndicator || i.id === 'STRICT_CBC_PULLBACK' || i.id.startsWith('STRICT_CBC_PULLBACK');
-                    }
-                    if (cat.type === 'PULLBACK_ZONES') {
-                        return (i instanceof MarketStructurePullbackZonesIndicator) && !(i instanceof StrictCBCPullbackZonesIndicator);
-                    }
-                    if (cat.type === 'MS_PULLBACK_DTDB') {
-                        return i instanceof PullbackDoubleTopBottomIndicator || i.id === 'MS_PULLBACK_DTDB';
                     }
                     if (cat.type === 'DTFX_STRICTCBC_ZONES') {
                         return i instanceof DTFXStrictCBCIndicator || i.id === 'DTFX_STRICTCBC_ZONES';
@@ -6191,13 +6187,12 @@ export class WorkspaceManager {
         (window as any).runPhaseBV5PhlAcceptanceTests = runPhaseBV5PhlAcceptanceTests;
         (window as any).runPhaseCV5ChartAcceptanceTests = runPhaseCV5ChartAcceptanceTests;
         (window as any).runPhaseDV5Step3AAcceptanceTests = runPhaseDV5Step3AAcceptanceTests;
-        (window as any).runPhaseEV5Part1AuditAcceptanceTests = runPhaseEV5Part1AuditAcceptanceTests;
-        (window as any).runPhaseEV5ExportAcceptanceTests = runPhaseEV5ExportAcceptanceTests;
         (window as any).runPhaseEV51StageAContractAcceptanceTests = runPhaseEV51StageAContractAcceptanceTests;
         (window as any).runPhaseAV51MitigationAcceptanceTests = runPhaseAV51MitigationAcceptanceTests;
         (window as any).runPhaseEV51ExportAcceptanceTests = runPhaseEV51ExportAcceptanceTests;
         (window as any).runPhaseFV51IntegrationAcceptanceTests = runPhaseFV51IntegrationAcceptanceTests;
         (window as any).runAllChronosV5VerificationSuites = runAllChronosV5VerificationSuites;
+        (window as any).runFastVerificationSuites = runFastVerificationSuites;
         (window as any).runChronosV52SystemAcceptanceTests = runChronosV52SystemAcceptanceTests;
         (window as any).runTeacherContractVerificationTests = runTeacherContractVerificationTests;
         (window as any).exportV51SplitToFolderOrOpfs = exportV51SplitToFolderOrOpfs;

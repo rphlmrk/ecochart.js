@@ -320,7 +320,7 @@ function formatV5LifecycleCsvRow(r: V5ZoneLifecycleRecord): string {
  * back into RAM; setting requireFullAudit: true opts into full read-back verification via
  * V5ArtifactAuditor and requires both readFile and deleteFile on the sink.
  */
-export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest): Promise<V5StreamingExportResult> {
+async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest): Promise<V5StreamingExportResult> {
     const { rawCandleBuffer, symbol, interval, intervalMs, sink } = request;
     if (!(rawCandleBuffer instanceof Float64Array) || rawCandleBuffer.length === 0 || rawCandleBuffer.length % 6 !== 0) {
         throw new Error('V5 Streaming Export Error: malformed or empty candle buffer.');
@@ -603,7 +603,7 @@ export async function exportV5ToFolderOrOpfs(request: V5StreamingExportRequest):
     }
 }
 
-export async function exportV5BrowserToFolderOrOpfs(params: {
+async function exportV5BrowserToFolderOrOpfs(params: {
     readonly rawCandleBuffer: Float64Array;
     readonly symbol: string;
     readonly interval: string;

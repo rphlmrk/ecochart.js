@@ -126,10 +126,6 @@ export class AlertUI {
                         background: rgba(0, 230, 118, 0.15); color: #00E676; border: 1px solid #00E676; border-radius: 4px;
                         padding: 4px 8px; font-size: 11px; font-weight: 700; cursor: pointer; display: flex; align-items: center; gap: 4px;
                     ">🔀 + EMA/SMA Cross</button>
-                    <button id="btn-modal-quick-pullback" title="Quickly monitor Micro & Macro Pullback breakouts" style="
-                        background: rgba(41, 98, 255, 0.15); color: #2962FF; border: 1px solid #2962FF; border-radius: 4px;
-                        padding: 4px 8px; font-size: 11px; font-weight: 700; cursor: pointer; display: flex; align-items: center; gap: 4px;
-                    ">📦 + Pullback Alert</button>
                     <button id="btn-modal-create-alert" style="
                         background: var(--chart-accent, #2962FF); color: #fff; border: none; border-radius: 4px;
                         padding: 4px 10px; font-size: 11px; font-weight: 700; cursor: pointer; display: flex; align-items: center; gap: 4px;
@@ -215,7 +211,6 @@ export class AlertUI {
                     ">
                         <option value="price">💰 Real-Time Price Level Crossing</option>
                         <option value="indicator_cross">🔀 EMA 10 & SMA 30 Cross (Golden / Death Cross)</option>
-                        <option value="indicator_pullback" selected>📦 Market Structure Pullback Zones (Micro / Macro Box Breakout)</option>
                     </select>
                 </div>
 
@@ -673,49 +668,6 @@ export class AlertUI {
                     soundEnabled,
                     color,
                     note: note || `EMA 10 & SMA 30 ${dir.toUpperCase()} Cross alert`
-                });
-            } else if (source === 'indicator_pullback') {
-                const boxType = (document.getElementById('select-pullback-box') as HTMLSelectElement)?.value as 'micro' | 'macro' | 'both';
-                const direction = (document.getElementById('select-pullback-direction') as HTMLSelectElement)?.value as 'any' | 'up' | 'down';
-
-                let condition: AlertCondition = 'pullback_any_break';
-                if (boxType === 'micro') {
-                    if (direction === 'up') condition = 'pullback_micro_break_up';
-                    else if (direction === 'down') condition = 'pullback_micro_break_down';
-                    else condition = 'pullback_micro_break';
-                } else if (boxType === 'macro') {
-                    if (direction === 'up') condition = 'pullback_macro_break_up';
-                    else if (direction === 'down') condition = 'pullback_macro_break_down';
-                    else condition = 'pullback_macro_break';
-                } else {
-                    condition = 'pullback_any_break';
-                }
-
-                const status = alertManager.getPullbackStatus(symbol);
-
-                alertManager.addAlert({
-                    symbol,
-                    name: name || `${symbol} Pullback Breakout`,
-                    source: 'indicator',
-                    condition,
-                    targetPrice: 0,
-                    indicatorConfig: {
-                        indicatorId: 'MS_PULLBACK_ZONES',
-                        indicatorName: 'Market Structure Pullback Zones',
-                        boxType,
-                        breakoutDirection: direction,
-                        boxLevels: {
-                            microTop: status.microBox?.top,
-                            microBottom: status.microBox?.bottom,
-                            macroTop: status.macroBox?.top,
-                            macroBottom: status.macroBox?.bottom
-                        }
-                    },
-                    frequency,
-                    cooldownMinutes: cooldown,
-                    soundEnabled,
-                    color,
-                    note: note || `Breakout of ${boxType} pullback structure`
                 });
             } else {
                 const condition = (document.getElementById('select-alert-condition') as HTMLSelectElement)?.value as AlertCondition;

@@ -70,27 +70,6 @@ export class AlertManager {
                     color: '#2962FF',
                     note: 'Major daily support bounce test'
                 },
-                {
-                    id: 'alert_sample_btc_pullback',
-                    name: 'BTC Pullback Zones (Micro & Macro)',
-                    symbol: 'BTCUSDT',
-                    source: 'indicator',
-                    condition: 'pullback_any_break',
-                    targetPrice: 0,
-                    indicatorConfig: {
-                        indicatorId: 'MS_PULLBACK_ZONES',
-                        indicatorName: 'Market Structure Pullback Zones',
-                        boxType: 'both',
-                        breakoutDirection: 'any'
-                    },
-                    frequency: 'every_time',
-                    cooldownMinutes: 5,
-                    status: 'active',
-                    createdAt: Date.now() - 900000,
-                    soundEnabled: true,
-                    color: '#2962FF',
-                    note: 'Notifies via Android Local Notifications when price breaks Micro or Macro structure box'
-                }
             ];
             this.save();
         }
@@ -577,7 +556,7 @@ export class AlertManager {
                 if (symbol && chart.currentSymbol.toUpperCase() !== symbol.toUpperCase()) continue;
                 const inds = chart.indicatorManager?.activeIndicators || [];
                 for (const ind of inds) {
-                    if (ind.id === 'MS_PULLBACK_ZONES' || ind.name?.includes('Pullback')) {
+                    if (ind.name?.includes('Pullback')) {
                         if (typeof ind.getPullbackStatus === 'function') {
                             return ind.getPullbackStatus();
                         }

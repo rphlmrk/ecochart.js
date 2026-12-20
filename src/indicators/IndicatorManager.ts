@@ -113,10 +113,7 @@ export class IndicatorManager {
                     targetG = targetSessionG;
                 } else if (
                     (ind as any).layerType === 'pullback_zone' ||
-                    ind.id === 'STRICT_CBC_PULLBACK' ||
-                    ind.id.startsWith('STRICT_CBC_PULLBACK') ||
-                    ind.id === 'PULLBACK_ZONES' ||
-                    ind.id === 'MS_PULLBACK_DTDB'
+                    ind.id === 'STRICT_CBC_ZIGZAG'
                 ) {
                     targetG = targetPullbackG;
                 }

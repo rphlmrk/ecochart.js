@@ -22,8 +22,8 @@ export type AlertStatus = 'active' | 'triggered' | 'paused';
 export type AlertSourceType = 'price' | 'indicator';
 
 export interface IndicatorAlertConfig {
-    indicatorId: string; // 'MS_PULLBACK_ZONES'
-    indicatorName: string; // 'Market Structure Pullback Zones'
+    indicatorId: string;
+    indicatorName: string;
     boxType?: 'micro' | 'macro' | 'both';
     breakoutDirection?: 'any' | 'up' | 'down';
     useWicks?: boolean;

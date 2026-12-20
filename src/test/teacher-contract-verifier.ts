@@ -961,6 +961,22 @@ export function runTeacherContractVerificationTests(): boolean {
     console.log('🧪 Running 7-Gate CausalTeacherIndicator Contract Suite');
     console.log('======================================================\n');
 
+    for (const deletedType of [
+        'ZZ123',
+        'CBC_FLIP',
+        'PULLBACK_ZONES',
+        'MS_PULLBACK_ZONES',
+        'MS_PULLBACK_DTDB',
+        'PULLBACK_DTDB',
+        'STRICT_CBC_PULLBACK',
+        'STRICT_CBC_PULLBACK_ZONES'
+    ]) {
+        assert(
+            IndicatorRegistry.deserialize({ type: deletedType, visible: true, params: {} }) === null,
+            `Deleted indicator type '${deletedType}' must skip safely from old workspaces`
+        );
+    }
+
     const results: TeacherContractVerifyResult[] = [
         verifyTeacherIndicatorContract({
             name: 'TemplateTeacherIndicator',

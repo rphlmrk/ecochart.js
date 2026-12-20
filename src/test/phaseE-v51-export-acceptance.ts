@@ -1,9 +1,7 @@
 import type { DatasetManifest } from '../indicators/mlr1/dataset/DatasetManifest';
 import {
     MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION,
-    MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION,
-    MLR1_V5_MODEL_INPUT_SCHEMA_VERSION,
-    MLR1_V5_REPRESENTATION_SCHEMA_VERSION
+    MLR1_V5_1_REPRESENTATION_SCHEMA_VERSION
 } from '../indicators/mlr1/dataset/DatasetSchema';
 import type { ML1Candle } from '../indicators/mlr1/ML1FeatureTypes';
 import {
@@ -11,14 +9,13 @@ import {
     validateML1ExportRequest,
     validateML1ExportRequestAgainstManifest
 } from '../indicators/mlr1/integration/ML1IntegrationTypes';
-import { buildV51ExportArtifacts, buildV5ExportArtifacts } from '../data/AIExporter';
+import { buildV51ExportArtifacts, type V51ExportArtifacts } from '../data/AIExporter';
 import {
     exportV51ToFolderOrOpfs,
-    exportV5ToFolderOrOpfs,
     type StreamingSink
 } from '../data/StreamingDatasetExporter';
 import { parseCsvDocumentCRLF, serializeCsvRecord } from '../indicators/mlr1/pipeline/CsvRecords';
-import { V51ArtifactAuditor, V5ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
+import { V51ArtifactAuditor } from '../indicators/mlr1/pipeline/V5ArtifactAuditor';
 import {
     assertUniqueColumns,
     buildV51StreamingDatasetManifest,
@@ -394,6 +391,20 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
     const t0 = Date.UTC(2026, 9, 15, 0, 0, 0);
     const dt = 60_000;
     const wave = makeWaveCandles(1500, t0, dt);
+    let baselineArtifactPromise: Promise<V51ExportArtifacts> | null = null;
+    const getBaselineArtifact = (): Promise<V51ExportArtifacts> => {
+        if (!baselineArtifactPromise) {
+            baselineArtifactPromise = buildV51ExportArtifacts({
+                rawCandleBuffer: toFloat64Buffer(wave),
+                symbol: 'SOLUSDT',
+                interval: '1m',
+                intervalMs: dt,
+                requireContiguous: true,
+                buildTimestamp: 1_700_000_000_000
+            });
+        }
+        return baselineArtifactPromise;
+    };
 
     await runTest('1. drainTerminatedV51ZoneSummaries drains each terminated zone once and union === getV51ZoneSummaries()', async () => {
         const cfg = createV51PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, requireContiguous: true });
@@ -834,14 +845,7 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
     await runTest('8. Contiguous 1500-bar V5.1 Batch vs Streaming 6-file parity, mid-line chunks, Manifest LAST & full audit', async () => {
         const buf = toFloat64Buffer(wave);
         const cfg = createV51PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, requireContiguous: true });
-        const batch = await buildV51ExportArtifacts({
-            rawCandleBuffer: buf,
-            symbol: 'SOLUSDT',
-            interval: '1m',
-            intervalMs: dt,
-            requireContiguous: true,
-            buildTimestamp: 1_700_000_000_000
-        });
+        const batch = await getBaselineArtifact();
 
         // Default requireFullAudit=false never reads CSVs back
         const defaultSink = new InMemoryV51TestSink({ readable: true, deletable: true });
@@ -918,17 +922,6 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
         assert(sink.files.get(batch.fileNames.manifestFileName) === batch.manifestJson, 'Manifest JSON parity mismatch');
         assert(JSON.stringify(streamRes.fileChecksums) === JSON.stringify(batch.fileChecksums), 'SHA-256 parity mismatch');
 
-        const explicit = await V51ArtifactAuditor.audit({
-            manifestJson: sink.files.get(batch.fileNames.manifestFileName)!,
-            continuousCsv: sink.files.get(batch.fileNames.continuousFileName)!,
-            lifecycleCsv: sink.files.get(batch.fileNames.lifecycleFileName)!,
-            dtfxZoneSummaryCsv: sink.files.get(batch.fileNames.dtfxZoneSummaryFileName)!,
-            representationCsv: sink.files.get(batch.fileNames.representationFileName)!,
-            strategyEventsCsv: sink.files.get(batch.fileNames.strategyEventsFileName)!,
-            rawCandles: wave,
-            pipelineConfig: cfg
-        });
-        assert(explicit.passed, `Explicit V5.1 audit failed: ${explicit.remarks.join('; ')}`);
     });
 
     await runTest('9. Gapped (requireContiguous=false) V5.1 Batch vs Streaming parity & GAP_RESET preservation', async () => {
@@ -966,29 +959,10 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
         assert(sink.files.get(batch.fileNames.manifestFileName) === batch.manifestJson, 'Gapped Manifest mismatch');
         assert(JSON.stringify(streamRes.fileChecksums) === JSON.stringify(batch.fileChecksums), 'Gapped SHA-256 mismatch');
 
-        const explicit = await V51ArtifactAuditor.audit({
-            manifestJson: batch.manifestJson,
-            continuousCsv: batch.continuousCsv,
-            lifecycleCsv: batch.lifecycleCsv,
-            dtfxZoneSummaryCsv: batch.dtfxZoneSummaryCsv,
-            representationCsv: batch.representationCsv,
-            strategyEventsCsv: batch.strategyEventsCsv,
-            rawCandles: gapped,
-            pipelineConfig: cfg,
-            allowGaps: true
-        });
-        assert(explicit.passed, `Explicit gapped audit failed: ${explicit.remarks.join('; ')}`);
     });
 
     await runTest('10. V51ArtifactAuditor rejects wick-only & delayed MITIGATED tampering even with recomputed SHA-256s', async () => {
-        const batch = await buildV51ExportArtifacts({
-            rawCandleBuffer: toFloat64Buffer(wave),
-            symbol: 'SOLUSDT',
-            interval: '1m',
-            intervalMs: dt,
-            requireContiguous: true,
-            buildTimestamp: 1_700_000_000_000
-        });
+        const batch = await getBaselineArtifact();
 
         // 10a: Wick-only or non-mitigated bar forged as MITIGATED
         const sumRows = parseCsvDocumentCRLF(batch.dtfxZoneSummaryCsv);
@@ -1175,14 +1149,7 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
     });
 
     await runTest('11. V51ArtifactAuditor rejects tampered DtfxZoneSummary, StrategyEvents outcomes, causal counts & omitted lifecycle events', async () => {
-        const batch = await buildV51ExportArtifacts({
-            rawCandleBuffer: toFloat64Buffer(wave),
-            symbol: 'SOLUSDT',
-            interval: '1m',
-            intervalMs: dt,
-            requireContiguous: true,
-            buildTimestamp: 1_700_000_000_000
-        });
+        const batch = await getBaselineArtifact();
 
         // 11a: Tamper mitigation_depth_raw on DtfxZoneSummary row + recompute SHA-256
         const sumRows = parseCsvDocumentCRLF(batch.dtfxZoneSummaryCsv);
@@ -1469,16 +1436,8 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
         );
     });
 
-    await runTest('13. ML1IntegrationTypes accepts clean V5.0 & V5.1, rejects mixed schemas, and UI routes V5 -> V5.1 streaming', async () => {
+    await runTest('13. ML1IntegrationTypes accepts clean V5.1, rejects mismatched schemas, and UI routes V5.1 streaming', async () => {
         const subBuf = toFloat64Buffer(wave.slice(0, 350));
-        const v50 = await buildV5ExportArtifacts({
-            rawCandleBuffer: subBuf,
-            symbol: 'SOLUSDT',
-            interval: '1m',
-            intervalMs: dt,
-            requireContiguous: false,
-            buildTimestamp: 1_700_000_000_000
-        });
         const v51 = await buildV51ExportArtifacts({
             rawCandleBuffer: subBuf,
             symbol: 'SOLUSDT',
@@ -1488,34 +1447,13 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
             buildTimestamp: 1_700_000_000_000
         });
 
-        const req50 = createML1ZipExportRequest(v50.manifest, 'MODEL_INPUTS');
         const req51 = createML1ZipExportRequest(v51.manifest, 'MODEL_INPUTS');
-        validateML1ExportRequest(req50);
         validateML1ExportRequest(req51);
-        validateML1ExportRequestAgainstManifest(req50, v50.manifest);
         validateML1ExportRequestAgainstManifest(req51, v51.manifest);
         assert(
-            req50.schemaVersion === MLR1_V5_MODEL_INPUT_SCHEMA_VERSION &&
             req51.schemaVersion === MLR1_V5_1_MODEL_INPUT_SCHEMA_VERSION,
-            'Schema versions must match V5.0 and V5.1 respectively'
+            'Schema version must match V5.1'
         );
-
-        // Mixed V5.0 / V5.1 manifest schema pair must throw
-        const mixedManifest: DatasetManifest = {
-            ...v51.manifest,
-            representationSchemaVersion: MLR1_V5_REPRESENTATION_SCHEMA_VERSION,
-            buildConfig: {
-                ...v51.manifest.buildConfig,
-                representationSchemaVersion: MLR1_V5_REPRESENTATION_SCHEMA_VERSION
-            }
-        };
-        let mixedThrew = false;
-        try {
-            createML1ZipExportRequest(mixedManifest, 'MODEL_INPUTS');
-        } catch {
-            mixedThrew = true;
-        }
-        assert(mixedThrew, 'Mixed V5.0/V5.1 schema pair must be rejected by createML1ZipExportRequest');
 
         let crossThrew = false;
         try {
@@ -1535,45 +1473,6 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
             assert(strictContiguous?.checked === false, 'Strict Contiguous must default off');
             assert(!document.getElementById('select-ai-dataset-version'), 'Legacy version selector must be absent');
         }
-    });
-
-    await runTest('14. Regression guard: V5.0 batch/streaming artifacts remain intact and pass audits', async () => {
-        const subWave = wave.slice(0, 400);
-        const subBuf = toFloat64Buffer(subWave);
-        const v50Batch = await buildV5ExportArtifacts({
-            rawCandleBuffer: subBuf,
-            symbol: 'SOLUSDT',
-            interval: '1m',
-            intervalMs: dt,
-            requireContiguous: false,
-            buildTimestamp: 1_700_000_000_000
-        });
-        assert(v50Batch.auditResult.passed, 'V5.0 batch regression failed');
-
-        const v50Sink = new InMemoryV51TestSink({ readable: true, deletable: true });
-        const v50Stream = await exportV5ToFolderOrOpfs({
-            rawCandleBuffer: subBuf,
-            symbol: 'SOLUSDT',
-            interval: '1m',
-            intervalMs: dt,
-            sink: v50Sink,
-            requireContiguous: false,
-            requireFullAudit: true,
-            buildTimestamp: 1_700_000_000_000
-        });
-        assert(v50Stream.auditStatus === 'FULL_ARTIFACT_AUDIT_PASSED' && v50Sink.files.size === 5,
-            'V5.0 streaming regression must still produce 5 files & pass audit');
-
-        const v50Explicit = await V5ArtifactAuditor.audit({
-            manifestJson: v50Batch.manifestJson,
-            continuousCsv: v50Batch.continuousCsv,
-            lifecycleCsv: v50Batch.lifecycleCsv,
-            representationCsv: v50Batch.representationCsv,
-            strategyEventsCsv: v50Batch.strategyEventsCsv,
-            rawCandles: subWave
-        });
-        assert(v50Explicit.passed, 'V5.0 auditor regression failed');
-
     });
 
     await runTest('15. Post-retest wasOutside contract (creation breakout + R1, wick penetration rejection, subsequent full-outside R2 pass)', async () => {

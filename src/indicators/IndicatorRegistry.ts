@@ -2,10 +2,9 @@ import type { BaseIndicator } from './Indicator';
 import { 
     SMAIndicator, EMAIndicator, VolumeIndicator, 
     ExhaustionIndicator, HTFBoxIndicator, HTFBiasIndicator, 
-    HTFProjectionsIndicator, ZigZag123Indicator, CBCFlipIndicator,
+    HTFProjectionsIndicator,
     PeriodSeparatorIndicator, MarketSessionsIndicator,
-    MarketStructurePullbackZonesIndicator, PullbackDoubleTopBottomIndicator,
-    StrictCBCPullbackZonesIndicator, EmaSmaCrossIndicator,
+    EmaSmaCrossIndicator,
     StrictCBCZigZagIndicator,
     VolumeCandleSizeIndicator,
     VolatilityAdjustedMeanIndicator,
@@ -32,11 +31,8 @@ export class IndicatorRegistry {
         else if (ind instanceof HTFBoxIndicator) type = 'HTF_BOX';
         else if (ind instanceof HTFBiasIndicator) type = 'HTF_BIAS';
         else if (ind instanceof HTFProjectionsIndicator) type = 'HTF_PROJ';
-        else if (ind instanceof ZigZag123Indicator) type = 'ZZ123';
-        else if (ind instanceof CBCFlipIndicator) type = 'CBC_FLIP';
         else if (ind instanceof PeriodSeparatorIndicator) type = 'PERIOD_SEP';
         else if (ind instanceof MarketSessionsIndicator) type = 'MARKET_SESSIONS';
-        else if (ind instanceof StrictCBCPullbackZonesIndicator) type = 'STRICT_CBC_PULLBACK';
         else if (ind instanceof StrictCBCZigZagIndicator) type = 'STRICT_CBC_ZIGZAG';
         else if (ind instanceof VolumeCandleSizeIndicator) type = 'VCS_360';
         else if (ind instanceof VolatilityAdjustedMeanIndicator) type = 'VAM';
@@ -44,8 +40,6 @@ export class IndicatorRegistry {
         else if (ind instanceof DTFXStrictCBCIndicator) type = 'DTFX_STRICTCBC_ZONES';
         else if (ind instanceof ChronosV52SystemIndicator) type = 'CHRONOS_V52_SYSTEM';
         else if (ind instanceof TemplateTeacherIndicator) type = 'TEMPLATE_TEACHER';
-        else if (ind instanceof MarketStructurePullbackZonesIndicator) type = 'PULLBACK_ZONES';
-        else if (ind instanceof PullbackDoubleTopBottomIndicator) type = 'MS_PULLBACK_DTDB';
 
         const params: Record<string, any> = {};
         ind.params.forEach(p => { params[p.id] = p.value; });
@@ -64,17 +58,9 @@ export class IndicatorRegistry {
             case 'HTF_BOX': ind = new HTFBoxIndicator(); break;
             case 'HTF_BIAS': ind = new HTFBiasIndicator(); break;
             case 'HTF_PROJ': ind = new HTFProjectionsIndicator(); break;
-            case 'ZZ123': ind = new ZigZag123Indicator(); break;
-            case 'CBC_FLIP': ind = new CBCFlipIndicator(); break;
             case 'PERIOD_SEP': ind = new PeriodSeparatorIndicator(); break;
             case 'MARKET_SESSIONS':
             case 'LUX_SESSIONS': ind = new MarketSessionsIndicator(); break;
-            case 'PULLBACK_ZONES':
-            case 'MS_PULLBACK_ZONES': ind = new MarketStructurePullbackZonesIndicator(); break;
-            case 'MS_PULLBACK_DTDB':
-            case 'PULLBACK_DTDB': ind = new PullbackDoubleTopBottomIndicator(); break;
-            case 'STRICT_CBC_PULLBACK':
-            case 'STRICT_CBC_PULLBACK_ZONES': ind = new StrictCBCPullbackZonesIndicator(); break;
             case 'STRICT_CBC_ZIGZAG': ind = new StrictCBCZigZagIndicator(); break;
             case 'VCS_360': ind = new VolumeCandleSizeIndicator(); break;
             case 'VAM': ind = new VolatilityAdjustedMeanIndicator(); break;
