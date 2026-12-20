@@ -47,6 +47,7 @@ function requiredColumn(header: readonly string[], name: string): number {
 }
 
 class MemoryAuditSink implements StreamingSink {
+    private static readonly activeSinks = new Set<MemoryAuditSink>();
     private readonly chunks = new Map<string, Uint8Array[]>();
     public readonly files = new Map<string, string>();
     private readonly openNow = new Set<string>();
@@ -64,6 +65,7 @@ class MemoryAuditSink implements StreamingSink {
         omitLocationKey?: boolean;
         deletable?: boolean;
     }) {
+        MemoryAuditSink.activeSinks.add(this);
         this.failAfterFile = opts?.failAfterFile;
         this.failDeleteFile = opts?.failDeleteFile;
         if (!opts?.omitLocationKey) {
@@ -79,6 +81,18 @@ class MemoryAuditSink implements StreamingSink {
                 this.chunks.delete(name);
             };
         }
+    }
+
+    public clearBuffers(): void {
+        this.files.clear();
+        this.chunks.clear();
+        this.openNow.clear();
+        MemoryAuditSink.activeSinks.delete(this);
+    }
+
+    public static clearAllBuffers(): void {
+        for (const sink of MemoryAuditSink.activeSinks) sink.clearBuffers();
+        MemoryAuditSink.activeSinks.clear();
     }
 
     public async openFile(name: string): Promise<void> { this.chunks.set(name, []); this.openNow.add(name); }
@@ -146,6 +160,7 @@ async function verifyTeacherChartArtifactParity(
     requireFullAudit = true
 ): Promise<void> {
     const sink = new MemoryAuditSink();
+    try {
     const res = await exportV51ToFolderOrOpfs({
         rawCandleBuffer: toFloat64Buffer(candles),
         symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, sink,
@@ -420,6 +435,9 @@ async function verifyTeacherChartArtifactParity(
             assert(sawGapReset, 'Gapped run expected GAP_RESET DTFX summary rows on 1m');
         }
     }
+    } finally {
+        sink.clearBuffers();
+    }
 }
 
 function tzAny(map: Map<string, any>): boolean {
@@ -458,6 +476,7 @@ export async function runPhaseFV51IntegrationAcceptanceTests(): Promise<boolean>
     });
 
     await runTest('F3. Zero-copy subarray view & chronological/locationKey/holdoutWarmupMode/warmup pre-validation', async () => {
+        try {
         const buf = toFloat64Buffer(wave);
         const view = viewCandleBufferByTimestampRange(buf, wave[0].time, wave[999].time, dt, true);
         assert(view.buffer === buf.buffer && view.byteLength === 1000 * 6 * 8, 'Split view must be zero-copy subarray');
@@ -494,6 +513,9 @@ export async function runPhaseFV51IntegrationAcceptanceTests(): Promise<boolean>
             let threw = false;
             try { await fn(); } catch { threw = true; }
             assert(threw, 'Invalid split/warmup configuration must reject');
+        }
+        } finally {
+            MemoryAuditSink.clearAllBuffers();
         }
     });
 
@@ -620,8 +642,12 @@ export async function runPhaseFV51IntegrationAcceptanceTests(): Promise<boolean>
             assert(threwV51, 'validateV51ManifestCompatibility must reject unpaired or mismatched warmup settings');
         }
     });
+    coldStartSplitPromise = null;
+    coldStartDiscSink.clearBuffers();
+    coldStartHoldSink.clearBuffers();
 
     await runTest('F6. 15m-aligned forward MTF warmup (idx 1101) & gapped Feature/MTF-warmed Holdout matches continuous reference (1e-12)', async () => {
+        try {
         const discSink = new MemoryAuditSink();
         const holdSink = new MemoryAuditSink();
         const split = await exportV51SplitToSinks({
@@ -647,12 +673,18 @@ export async function runPhaseFV51IntegrationAcceptanceTests(): Promise<boolean>
         const refCfg = createV51PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, requireContiguous: true });
         const fullRefRun = new V5PipelineRunner(refCfg);
         const fullRefByTime = new Map<number, ReturnType<V5PipelineRunner['stepCandle']>>();
-        for (let i = 0; i < wave.length; i++) fullRefByTime.set(wave[i].time, fullRefRun.stepCandle(wave[i]));
+        for (let i = 0; i < wave.length; i++) {
+            const step = fullRefRun.stepCandle(wave[i]);
+            if (i >= 1102 && i <= 1116) fullRefByTime.set(wave[i].time, step);
+        }
         fullRefRun.finalize();
 
         const winRefRun = new V5PipelineRunner(refCfg);
         const winRefByTime = new Map<number, ReturnType<V5PipelineRunner['stepCandle']>>();
-        for (let i = warmStartIdx; i < wave.length; i++) winRefByTime.set(wave[i].time, winRefRun.stepCandle(wave[i]));
+        for (let i = warmStartIdx; i < wave.length; i++) {
+            const step = winRefRun.stepCandle(wave[i]);
+            if (i >= 1102 && i <= 1116) winRefByTime.set(wave[i].time, step);
+        }
         winRefRun.finalize();
 
         const hCont = parseCsvDocumentCRLF(holdSink.files.get(split.holdout.fileNames.continuousFileName)!);
@@ -725,9 +757,13 @@ export async function runPhaseFV51IntegrationAcceptanceTests(): Promise<boolean>
             requireContiguous: false, requireFullAudit: true, buildTimestamp: 1_700_000_000_000
         });
         assert(gSplit.holdout.auditStatus === 'FULL_ARTIFACT_AUDIT_PASSED', 'Gapped warmup Holdout must pass full audit');
+        } finally {
+            MemoryAuditSink.clearAllBuffers();
+        }
     });
 
     await runTest('F7. Split cleanup, AggregateError rollback, onBeforeCommit failure, & suite/warmup isolation', async () => {
+        try {
         const buf = toFloat64Buffer(wave.slice(0, 1500));
 
         // 7a. Partial Discovery failure -> both sinks empty
@@ -834,6 +870,9 @@ export async function runPhaseFV51IntegrationAcceptanceTests(): Promise<boolean>
         assert(seqRes.allPassed === false && seqRes.results.length === 2 &&
             !seqRes.results[0].passed && seqRes.results[1].passed && ranSecond,
             'runSequentialVerificationSuites must catch exceptions and continue running subsequent suites');
+        } finally {
+            MemoryAuditSink.clearAllBuffers();
+        }
     });
 
     console.log(`\nStage D (V5.1 Integration & Split Export) Acceptance: ${passed} passed, ${failed} failed.\n`);

@@ -234,7 +234,7 @@ async function exportWithTeacher<TConfig, TState, TTelemetry>(
             if (observationBatch.length >= 500) await flushObservations();
 
             const barEvents = eventsByConfirmationBar[i];
-            const extracted = spec.extractEvents?.(run.events, i, candle);
+            const extracted = spec.extractEvents?.(barEvents, i, candle);
             const eventRows = extracted ?? barEvents.map(getEventPayload);
             for (let j = 0; j < eventRows.length; j++) {
                 const event = barEvents[j];
@@ -378,6 +378,33 @@ export async function exportDynamicTeacherBrowserToFolderOrOpfs(
             ...request,
             sink
         } as DynamicTeacherExportRequest<unknown, unknown, unknown>);
+        if (!usingPicker) {
+            if (typeof document === 'undefined') {
+                throw new Error('Dynamic Teacher Export requires a DOM for OPFS browser download fallback.');
+            }
+            for (const name of [result.fileNames.manifest, result.fileNames.observations, result.fileNames.events]) {
+                const fileHandle = await folderHandle.getFileHandle(name);
+                const diskFile = await fileHandle.getFile();
+                const url = URL.createObjectURL(diskFile);
+                const anchor = document.createElement('a');
+                anchor.href = url;
+                anchor.download = name;
+                document.body.appendChild(anchor);
+                anchor.click();
+                setTimeout(() => {
+                    anchor.remove();
+                    URL.revokeObjectURL(url);
+                }, 1500);
+                await new Promise(resolve => setTimeout(resolve, 250));
+            }
+            setTimeout(() => {
+                void rootHandle.removeEntry(folderName, { recursive: true }).catch((error: unknown) => {
+                    if (!(error instanceof DOMException) || error.name !== 'NotFoundError') {
+                        console.error('Dynamic Teacher OPFS cleanup failed.', error);
+                    }
+                });
+            }, 10_000);
+        }
         return Object.freeze({
             ...result,
             destinationType: usingPicker ? 'directory_picker' : 'opfs',

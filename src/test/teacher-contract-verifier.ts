@@ -298,11 +298,21 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
         const ind = options.createIndicator();
         if (options.nativeParams) ind.updateParams(options.nativeParams);
         if (params) ind.updateParams(params);
+        gateIndicators.push(ind);
         return ind;
     };
 
     const gateResults: GateVerificationResult[] = [];
     const gate1Result: { fullRun?: CausalTeacherRunOutput<TState, TTelemetry> } = {};
+    const gateIndicators: Array<{ destroy(): void }> = [];
+    const destroyGateIndicators = () => {
+        for (const indicator of gateIndicators.splice(0)) indicator.destroy();
+    };
+    const destroyGateIndicator = (indicator: { destroy(): void }) => {
+        const index = gateIndicators.indexOf(indicator);
+        if (index >= 0) gateIndicators.splice(index, 1);
+        indicator.destroy();
+    };
     const runGate = (gate: string, fn: () => string) => {
         try {
             const details = fn();
@@ -310,6 +320,8 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
         } catch (err: unknown) {
             const msg = err instanceof Error ? err.message : String(err);
             gateResults.push({ gate, passed: false, details: msg });
+        } finally {
+            destroyGateIndicators();
         }
     };
 
@@ -342,8 +354,8 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
             );
         }
 
+        const prefixInd = buildConfiguredIndicator();
         for (let k = 1; k <= N; k++) {
-            const prefixInd = buildConfiguredIndicator();
             const prefixRun = prefixInd.runTeacher(candles.slice(0, k), undefined, { baseIntervalMs, strictMode: false });
             assert(prefixRun.telemetry.length === k, `Prefix k=${k}: expected ${k} telemetry rows`);
             for (let j = 0; j < k; j++) {
@@ -867,6 +879,7 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
             assert(serialized.type !== 'UNKNOWN', `${name} is not registered in IndicatorRegistry`);
             const restored = IndicatorRegistry.deserialize(serialized, options.registryCatalog);
             assert(restored !== null, `IndicatorRegistry.deserialize failed for ${serialized.type}`);
+            if (restored instanceof CausalTeacherIndicator) gateIndicators.push(restored);
             assert(restored.visible === false, 'Registry round-trip did not preserve visible=false');
             for (const p of ind.params) {
                 assert(
@@ -892,7 +905,7 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
         assert(JSON.stringify(ind.getCachedEvents()) === preResetEv, 'Post-reset events mismatch');
 
         // destroy()
-        ind.destroy();
+        destroyGateIndicator(ind);
 
         return 'Passed GraphicsSpy, GPU prefix check, Registry round-trip, reset() & destroy()';
     });

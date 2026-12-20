@@ -223,9 +223,9 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
     public latestAntiPatternFlags: readonly ChronosAntiPatternFlag[] = [];
     public latestAtr14: number | null = null;
 
-    public barDirections = new Int8Array(20000);
-    public barSwingCounts = new Uint8Array(20000);
-    public barAntiPatternCounts = new Uint8Array(20000);
+    public barDirections = new Int8Array(0);
+    public barSwingCounts = new Uint8Array(0);
+    public barAntiPatternCounts = new Uint8Array(0);
 
     private runtimeChartTfMs: number | null = null;
     private lastSyncedLength = -1;
@@ -351,7 +351,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
 
     private ensureCapacity(len: number): void {
         if (len <= this.barDirections.length) return;
-        const cap = Math.max(len * 2, 20000);
+        const cap = Math.max(len, 256);
         this.barDirections = new Int8Array(cap);
         this.barSwingCounts = new Uint8Array(cap);
         this.barAntiPatternCounts = new Uint8Array(cap);

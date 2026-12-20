@@ -213,10 +213,10 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
     public confirmedPivots: PHLConfirmedPivotMarker[] = [];
     public targetSegments: PHLTargetSegment[] = [];
     public entryZones: PHLV5ChartEntryZone[] = [];
-    public trailPrices = new Float64Array(20000);
-    public trailDirs = new Int8Array(20000);
-    public bullStates = new Int8Array(20000);
-    public discontinuityBreaks = new Uint8Array(20000);
+    public trailPrices = new Float64Array(0);
+    public trailDirs = new Int8Array(0);
+    public bullStates = new Int8Array(0);
+    public discontinuityBreaks = new Uint8Array(0);
 
     private runtimeBaseIntervalMs: number | null = null;
     private lastCalculatedLength = -1;
@@ -458,7 +458,7 @@ export class ProtectedHighsLowsIndicator extends CausalTeacherIndicator<
 
     private ensureCapacity(len: number): void {
         if (len <= this.trailPrices.length) return;
-        const cap = Math.max(len * 2, 20000);
+        const cap = Math.max(len, 256);
         this.trailPrices = new Float64Array(cap);
         this.trailDirs = new Int8Array(cap);
         this.bullStates = new Int8Array(cap);

@@ -57,6 +57,7 @@ function assert(condition: boolean, msg: string): asserts condition {
 }
 
 class InMemoryV51TestSink implements StreamingSink {
+    private static readonly activeSinks = new Set<InMemoryV51TestSink>();
     private readonly chunks = new Map<string, Uint8Array[]>();
     public readonly files = new Map<string, string>();
     public readonly chunkByteSizes = new Map<string, number[]>();
@@ -73,6 +74,7 @@ class InMemoryV51TestSink implements StreamingSink {
     public deleteFile?: (fileName: string) => Promise<void>;
 
     public constructor(opts?: { readable?: boolean; deletable?: boolean; failAfterChunks?: { fileName: string; afterCount: number } }) {
+        InMemoryV51TestSink.activeSinks.add(this);
         this.failAfterChunks = opts?.failAfterChunks;
         if (opts?.readable ?? true) {
             this.readFile = async (fileName: string) => {
@@ -80,6 +82,7 @@ class InMemoryV51TestSink implements StreamingSink {
                 if (this.openNow.has(fileName) || !this.closed.has(fileName)) {
                     throw new Error(`Cannot read unclosed file '${fileName}'`);
                 }
+
                 const content = this.files.get(fileName);
                 if (content === undefined) throw new Error(`File not found in sink: ${fileName}`);
                 return content;
@@ -92,6 +95,22 @@ class InMemoryV51TestSink implements StreamingSink {
                 this.chunks.delete(fileName);
             };
         }
+    }
+
+    public clearBuffers(): void {
+        this.files.clear();
+        this.chunkByteSizes.clear();
+        this.chunks.clear();
+        this.lifecycleLog.length = 0;
+        this.openNow.clear();
+        this.opened.clear();
+        this.closed.clear();
+        this.deleted.clear();
+    }
+
+    public static clearAllBuffers(): void {
+        for (const sink of InMemoryV51TestSink.activeSinks) sink.clearBuffers();
+        InMemoryV51TestSink.activeSinks.clear();
     }
 
     public async openFile(fileName: string): Promise<void> {
@@ -384,6 +403,8 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
         } catch (e: any) {
             failed++;
             console.error(`  ❌ Failed: ${name} - ${e?.message || String(e)}`);
+        } finally {
+            InMemoryV51TestSink.clearAllBuffers();
         }
     };
 
@@ -405,6 +426,7 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
         return baselineArtifactPromise;
     };
 
+    try {
     await runTest('1. drainTerminatedV51ZoneSummaries drains each terminated zone once and union === getV51ZoneSummaries()', async () => {
         const cfg = createV51PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, requireContiguous: true });
         const runner = new V5PipelineRunner(cfg);
@@ -2001,4 +2023,8 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
 
     console.log(`\nStage B Part 2 (V5.1 Export & Audit) Acceptance: ${passed} passed, ${failed} failed.\n`);
     return failed === 0;
+    } finally {
+        baselineArtifactPromise = null;
+        InMemoryV51TestSink.clearAllBuffers();
+    }
 }

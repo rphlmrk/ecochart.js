@@ -135,20 +135,20 @@ export class StrictCBCZigZagIndicator extends CausalTeacherIndicator<
     private lastSyncedRev = -1;
 
     // Per-bar telemetry buffers for zero-allocation crosshair inspection
-    public pivotTypes: Int8Array = new Int8Array(20000);  // 1 = High, -1 = Low, 0 = None
-    public pivotPrices: Float64Array = new Float64Array(20000);
-    public trends: Int8Array = new Int8Array(20000);       // 1 = Bullish Push, -1 = Bearish Pullback
+    public pivotTypes: Int8Array = new Int8Array(0);  // 1 = High, -1 = Low, 0 = None
+    public pivotPrices: Float64Array = new Float64Array(0);
+    public trends: Int8Array = new Int8Array(0);       // 1 = Bullish Push, -1 = Bearish Pullback
 
     // Milestone 1: Point-in-Time Causal Candidate & Anchor Tracking (Zero Backfill)
-    public candidateTypes: Int8Array = new Int8Array(20000);       // 1 = High, -1 = Low
-    public candidatePrices: Float64Array = new Float64Array(20000);
-    public candidateBarIndices: Int32Array = new Int32Array(20000);
-    public candidateAges: Int32Array = new Int32Array(20000);
-    public anchorHighs: Float64Array = new Float64Array(20000);
-    public anchorLows: Float64Array = new Float64Array(20000);
-    public confirmedEvents: Int8Array = new Int8Array(20000);      // 1 = High, -1 = Low, 0 = None
-    public confirmedPrices: Float64Array = new Float64Array(20000);
-    public confirmedLags: Int32Array = new Int32Array(20000);
+    public candidateTypes: Int8Array = new Int8Array(0);       // 1 = High, -1 = Low
+    public candidatePrices: Float64Array = new Float64Array(0);
+    public candidateBarIndices: Int32Array = new Int32Array(0);
+    public candidateAges: Int32Array = new Int32Array(0);
+    public anchorHighs: Float64Array = new Float64Array(0);
+    public anchorLows: Float64Array = new Float64Array(0);
+    public confirmedEvents: Int8Array = new Int8Array(0);      // 1 = High, -1 = Low, 0 = None
+    public confirmedPrices: Float64Array = new Float64Array(0);
+    public confirmedLags: Int32Array = new Int32Array(0);
 
     constructor() {
         super('STRICT_CBC_ZIGZAG', 'Strict CBC ZigZag');
@@ -827,7 +827,7 @@ export class StrictCBCZigZagIndicator extends CausalTeacherIndicator<
     private ensureTelemetryCapacity(requiredLength: number): void {
         if (requiredLength <= this.pivotTypes.length) return;
 
-        const cap = Math.max(requiredLength * 2, 20000);
+        const cap = Math.max(requiredLength, 256);
         const resize = <T extends ArrayBufferView>(arr: any, TypedArray: new (len: number) => T): T => {
             const next = new TypedArray(cap);
             (next as any).set(arr);
@@ -959,6 +959,18 @@ export class StrictCBCZigZagIndicator extends CausalTeacherIndicator<
         this.cachedPivots = [];
         this.cachedLegs = [];
         this.activePivot = null;
+        this.pivotTypes = new Int8Array(0);
+        this.pivotPrices = new Float64Array(0);
+        this.trends = new Int8Array(0);
+        this.candidateTypes = new Int8Array(0);
+        this.candidatePrices = new Float64Array(0);
+        this.candidateBarIndices = new Int32Array(0);
+        this.candidateAges = new Int32Array(0);
+        this.anchorHighs = new Float64Array(0);
+        this.anchorLows = new Float64Array(0);
+        this.confirmedEvents = new Int8Array(0);
+        this.confirmedPrices = new Float64Array(0);
+        this.confirmedLags = new Int32Array(0);
         super.destroy();
     }
 

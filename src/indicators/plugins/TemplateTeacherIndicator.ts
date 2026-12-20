@@ -62,6 +62,8 @@ export class TemplateTeacherIndicator extends CausalTeacherIndicator<
     TemplateTeacherState,
     TemplateTeacherTelemetry
 > {
+    private runtimeBaseIntervalMs: number | null = null;
+
     constructor() {
         super('TEMPLATE_TEACHER', 'Template Causal Teacher');
         this.isOscillator = false;
@@ -99,11 +101,36 @@ export class TemplateTeacherIndicator extends CausalTeacherIndicator<
         };
     }
 
+    private detectDataStoreIntervalMs(ds: DataStore): number {
+        const len = ds.length;
+        if (len >= 2) {
+            let minDt = Infinity;
+            const limit = Math.min(len, 128);
+            for (let i = 1; i < limit; i++) {
+                const dt = ds.data[i * 6] - ds.data[(i - 1) * 6];
+                if (Number.isFinite(dt) && dt > 0 && dt < minDt) minDt = dt;
+            }
+            if (Number.isFinite(minDt)) return minDt;
+        }
+        const parsed = TimeframeResampler.parseMs((ds.interval || '1m').toLowerCase());
+        return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : 60_000;
+    }
+
+    public override calculate(ds: DataStore): void {
+        if (ds.length > 0) this.runtimeBaseIntervalMs = this.detectDataStoreIntervalMs(ds);
+        super.calculate(ds);
+    }
+
+    public override update(ds: DataStore, isClosedTick: boolean): void {
+        if (ds.length > 0) this.runtimeBaseIntervalMs = this.detectDataStoreIntervalMs(ds);
+        super.update(ds, isClosedTick);
+    }
+
     public override createConfig(): TemplateTeacherConfig {
         const tf = this.getParam<string>('timeframe', 'Current');
         const fastPeriod = Math.max(2, Math.floor(this.getParam<number>('fastPeriod', 5)));
         const slowPeriod = Math.max(fastPeriod + 1, Math.floor(this.getParam<number>('slowPeriod', 12)));
-        const baseIntervalMs = 60_000;
+        const baseIntervalMs = this.runtimeBaseIntervalMs ?? 60_000;
         const parsedMs = tf === 'Current' ? baseIntervalMs : TimeframeResampler.parseMs(tf.toLowerCase());
         const zoneIntervalMs = parsedMs > baseIntervalMs && parsedMs % baseIntervalMs === 0 ? parsedMs : baseIntervalMs;
 

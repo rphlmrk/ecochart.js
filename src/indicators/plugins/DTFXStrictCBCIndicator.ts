@@ -263,9 +263,9 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
     public cachedPivots: StrictZigZagPivot[] = [];
     public cachedZones: DTFXStrictCBCZone[] = [];
 
-    public pivotTypes: Int8Array = new Int8Array(20000);
-    public pivotPrices: Float64Array = new Float64Array(20000);
-    public trends: Int8Array = new Int8Array(20000);
+    public pivotTypes: Int8Array = new Int8Array(0);
+    public pivotPrices: Float64Array = new Float64Array(0);
+    public trends: Int8Array = new Int8Array(0);
 
     private runtimeBaseIntervalMs: number | null = null;
     private lastCalculatedLength = -1;
@@ -584,7 +584,7 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
 
     private ensureTelemetryCapacity(requiredLength: number): void {
         if (requiredLength <= this.pivotTypes.length) return;
-        const cap = Math.max(requiredLength * 2, 20000);
+        const cap = Math.max(requiredLength, 256);
         const resize = <T extends ArrayBufferView>(arr: any, TypedArray: new (len: number) => T): T => {
             const next = new TypedArray(cap);
             (next as any).set(arr);
