@@ -1182,7 +1182,9 @@ export function createV5PipelineConfig(params: {
     const phlConfigs = Object.freeze(createDefaultV5PHLMultiConfigs(symbol, interval, intervalMs, timeframes, {
         largeCandleSplit: '0.40% (Synth3)'
     }));
-    const dtfxConfigs = Object.freeze(createDefaultV5DTFXStrictCBCMultiConfigs(symbol, interval, intervalMs, timeframes));
+    const dtfxConfigs = Object.freeze(createDefaultV5DTFXStrictCBCMultiConfigs(symbol, interval, intervalMs, timeframes, {
+        largeCandleSplit: '0.40% (Synth3)'
+    }));
     const requireContiguous = params.requireContiguous ?? true;
 
     return Object.freeze({

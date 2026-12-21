@@ -14,6 +14,7 @@ import {
     V5_1_MITIGATION_TRIGGER_RULE,
     V5_1_MODEL_INPUT_SCHEMA_VERSION,
     V5_1_REPRESENTATION_SCHEMA_VERSION,
+    V5_1_TEACHER_VERSION,
     V5_1_ZONE_SUMMARY_SCHEMA_VERSION,
     V5_DATASET_VERSION,
     V5_MODEL_INPUT_SCHEMA_VERSION,
@@ -1280,7 +1281,9 @@ export function validateV5DatasetManifest(
         manifest.representationSchemaVersion !== V5_REPRESENTATION_SCHEMA_VERSION ||
         manifest.modelInputSchemaVersion !== V5_MODEL_INPUT_SCHEMA_VERSION ||
         manifest.outcomeVersion !== V5_OUTCOME_CONFIG_VERSION ||
-        manifest.teacherVersion !== V5_TEACHER_VERSION) {
+        (manifest.teacherVersion !== V5_TEACHER_VERSION &&
+         manifest.teacherVersion !== V5_1_TEACHER_VERSION &&
+         manifest.teacherVersion !== V5_2_TEACHER_VERSION)) {
         throw new Error('V5 Manifest Error: V5 dataset/schema/outcome/teacher version mismatch.');
     }
     if (!manifest.auditResults || !manifest.auditResults.passed ||

@@ -15,6 +15,11 @@ from typing import Iterable, Sequence
 import numpy as np
 import pandas as pd
 
+V5_1_TEACHER_VERSION = "CHRONOS_V5_1_PHL_ENTRY_ZONES_AND_DTFX_MITIGATION_v1"
+V5_2_TEACHER_VERSION = "CHRONOS_V5_2_STRICTCBC_PHL_AND_DTFX_MITIGATION_v1"
+V5_2_PHL_ENGINE = "StrictCBC_PB"
+V5_2_LARGE_CANDLE_SPLIT = "0.40% (Synth3)"
+
 
 def _require(condition: bool, message: str) -> None:
     if not condition:
@@ -280,6 +285,22 @@ def audit_v51_folder(dataset_dir: str | Path, split_name: str = "Discovery",
              "Bad lifecycleSchemaVersion")
     _require(manifest.get("zoneSummarySchemaVersion") == "MLR1_DTFX_ZONE_SUMMARY_V5_1",
              "Bad zoneSummarySchemaVersion")
+    teacher_version = manifest.get("teacherVersion")
+    _require(teacher_version in {V5_1_TEACHER_VERSION, V5_2_TEACHER_VERSION},
+             "Bad or missing teacherVersion")
+    pipeline_settings = manifest.get("v5PipelineSettings", {})
+    if teacher_version == V5_2_TEACHER_VERSION:
+        _require(
+            pipeline_settings.get("phlEngine") == V5_2_PHL_ENGINE
+            and pipeline_settings.get("largeCandleSplit") == V5_2_LARGE_CANDLE_SPLIT,
+            "V5.2 requires StrictCBC_PB with 0.40% (Synth3)",
+        )
+    else:
+        _require(
+            "phlEngine" not in pipeline_settings
+            and "largeCandleSplit" not in pipeline_settings,
+            "V5.1 Strength=8 archive must not declare V5.2 engine settings",
+        )
     _require(manifest.get("v51MitigationConfig", {}).get("triggerRule") == "BODY_FIB05",
              "Manifest triggerRule != BODY_FIB05")
     accounting = manifest.get("v5OutcomeAndCensoringAccounting", {})
@@ -523,6 +544,7 @@ def build_synthetic_v51_folder(
     warmup_count: int,
     ev_bars: Sequence[int],
     zone_prefix: str | None = None,
+    teacher_version: str = V5_1_TEACHER_VERSION,
 ) -> Path:
     """Create a TS-faithful 6-file V5.1 folder on disk for synthetic tests."""
     root = Path(folder)
@@ -785,6 +807,7 @@ def build_synthetic_v51_folder(
         "modelInputSchemaVersion": "MLR1_MODEL_INPUT_V5_1",
         "lifecycleSchemaVersion": "MLR1_LIFECYCLE_V5_1",
         "zoneSummarySchemaVersion": "MLR1_DTFX_ZONE_SUMMARY_V5_1",
+        "teacherVersion": teacher_version,
         "v51MitigationConfig": {"triggerRule": "BODY_FIB05"},
         "v5OutcomeAndCensoringAccounting": {
             "candidateAccounting": {"crossLegOutcomeCount": 0},
@@ -802,6 +825,11 @@ def build_synthetic_v51_folder(
         "v5PipelineSettings": {
             "warmupCandleCount": warmup_count,
             "warmupMode": "FEATURE_MTF_ONLY" if warmup_count else "NONE",
+            **(
+                {"phlEngine": V5_2_PHL_ENGINE, "largeCandleSplit": V5_2_LARGE_CANDLE_SPLIT}
+                if teacher_version == V5_2_TEACHER_VERSION
+                else {}
+            ),
         },
         "startTimestamp": base_ts,
         "fileChecksums": checksums,
@@ -845,6 +873,13 @@ def e2_synthetic_negative_tests() -> int:
         scaled = transform_train_only(baseline_res.continuous, scaler)
         _require(scaled.shape == (40, len(ML1_CONFIG_D_KEYS)), "Unexpected scaled matrix shape")
 
+        strictcbc_dir = build_synthetic_v51_folder(
+            tmp / "strictcbc_v52", "SOLUSDT", n_cont=40, base_ts=1_700_000_300_000,
+            warmup_count=0, ev_bars=(10, 20), teacher_version=V5_2_TEACHER_VERSION,
+        )
+        strictcbc_res = audit_v51_folder(strictcbc_dir, split_name="Discovery")
+        _require(len(strictcbc_res.continuous) == 40, "V5.2 StrictCBC fixture did not pass E2 audit")
+
         # 1. Manifest checksum mismatch on real 6-file folder
         chk_dir = build_synthetic_v51_folder(
             tmp / "bad_checksum", "SOLUSDT", n_cont=30, base_ts=1_700_000_100_000,
@@ -874,6 +909,7 @@ def e2_synthetic_negative_tests() -> int:
         )
         c_path = bool_dir / "SOLUSDT_Continuous_Observations.csv"
         c_df = pd.read_csv(c_path, keep_default_na=False)
+        c_df["valid_ATR_14"] = c_df["valid_ATR_14"].astype(object)
         c_df.loc[0, "valid_ATR_14"] = "maybe"
         c_df.to_csv(c_path, index=False)
         _rehash_manifest(bool_dir, "SOLUSDT")
@@ -886,6 +922,8 @@ def e2_synthetic_negative_tests() -> int:
         )
         inv_path = inv_dir / "SOLUSDT_Continuous_Observations.csv"
         inv_df = pd.read_csv(inv_path, keep_default_na=False)
+        inv_df["valid_ATR_14"] = inv_df["valid_ATR_14"].astype(object)
+        inv_df["ATR_14"] = inv_df["ATR_14"].astype(object)
         inv_df.loc[0, "valid_ATR_14"] = "false"
         inv_df.loc[0, "ATR_14"] = "NaN"
         inv_df.to_csv(inv_path, index=False)
@@ -942,10 +980,12 @@ def e2_synthetic_negative_tests() -> int:
         )
         s_path = leak_hold_dir / "SOLUSDT_StrategyEvents.csv"
         s_df = pd.read_csv(s_path, keep_default_na=False)
+        s_df["v5_confirmation_timestamp"] = s_df["v5_confirmation_timestamp"].astype(object)
         s_df.loc[0, "v5_confirmation_timestamp"] = str(1_700_008_000_000 - 60_000)
         s_df.to_csv(s_path, index=False)
         r_path = leak_hold_dir / "SOLUSDT_Representation_Features.csv"
         r_df = pd.read_csv(r_path, keep_default_na=False)
+        r_df["v5_confirmation_timestamp"] = r_df["v5_confirmation_timestamp"].astype(object)
         r_df.loc[0, "v5_confirmation_timestamp"] = str(1_700_008_000_000 - 60_000)
         r_df.to_csv(r_path, index=False)
         _rehash_manifest(leak_hold_dir, "SOLUSDT")
@@ -958,6 +998,8 @@ def e2_synthetic_negative_tests() -> int:
         )
         cold_atr_path = cold_atr_dir / "SOLUSDT_Continuous_Observations.csv"
         cold_atr_df = pd.read_csv(cold_atr_path, keep_default_na=False)
+        cold_atr_df["valid_ATR_14"] = cold_atr_df["valid_ATR_14"].astype(object)
+        cold_atr_df["IsDiscontinuity"] = cold_atr_df["IsDiscontinuity"].astype(object)
         cold_atr_df.loc[0, "valid_ATR_14"] = "false"
         cold_atr_df.loc[0, "IsDiscontinuity"] = "0"
         cold_atr_df.to_csv(cold_atr_path, index=False)

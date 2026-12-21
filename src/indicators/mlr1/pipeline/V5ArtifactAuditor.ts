@@ -1535,7 +1535,9 @@ export class V51ArtifactAuditor {
             const defaultPhlCfgs = createDefaultV5PHLMultiConfigs(cfg.symbol, cfg.interval, cfg.intervalMs, cfg.phlTimeframes, {
                 largeCandleSplit: '0.40% (Synth3)'
             });
-            const defaultDtfxCfgs = createDefaultV5DTFXStrictCBCMultiConfigs(cfg.symbol, cfg.interval, cfg.intervalMs, cfg.dtfxTimeframes);
+            const defaultDtfxCfgs = createDefaultV5DTFXStrictCBCMultiConfigs(cfg.symbol, cfg.interval, cfg.intervalMs, cfg.dtfxTimeframes, {
+                largeCandleSplit: '0.40% (Synth3)'
+            });
             const phlCfgs = params.pipelineConfig ? cfg.phlConfigs : defaultPhlCfgs;
             const dtfxCfgs = params.pipelineConfig ? cfg.dtfxConfigs : defaultDtfxCfgs;
 

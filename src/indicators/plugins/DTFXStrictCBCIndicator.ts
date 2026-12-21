@@ -30,7 +30,6 @@ import {
     type V5DTFXStrictCBCState
 } from '../mlr1/teachers/DTFXStrictCBCTeacher';
 import {
-    createDefaultPHLConfig,
     createInitialPHLState,
     createInitialV5PHLState,
     type PHLState,
@@ -362,14 +361,6 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
                 { name: 'trend_fill_end_bar', type: 'number', nullable: true, extract: t => t.trendFillRange?.endBar ?? null },
                 { name: 'v4_fib_extend_bar', type: 'number', nullable: true, extract: t => t.v4FibExtendBar }
             ]
-        };
-    }
-
-    public static createFallbackChartPhlConfig(chartTfMs: number) {
-        return {
-            ...createDefaultPHLConfig('CHART', `${Math.round(chartTfMs / 60_000)}m`, chartTfMs),
-            useValidPullbacks: true,
-            extraValidPullbacks: false
         };
     }
 
@@ -993,6 +984,7 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
                     sub,
                     chartBarIdx: barIndex,
                     chartTimeMs: t,
+                    symbol: config.symbol,
                     isBounded,
                     activePhlLegId: latestPhlLegId,
                     activePhlStartBar,
@@ -1022,6 +1014,7 @@ export class DTFXStrictCBCIndicator extends CausalTeacherIndicator<
                     if (passesFilter) {
                         if (config.v5ExtendUntilBroken) {
                             zoneSeq++;
+                            if (cbcActiveZones.some(z => z.zoneId === dc.zoneId)) continue;
                             const stZone: DtfxStateZone = {
                                 zoneId: dc.zoneId,
                                 phlLegId: dc.phlLegId,

@@ -1,4 +1,5 @@
 import type { V5PHLLifecycleEvent } from './ProtectedHighsLowsTeacher';
+import { buildV5ZoneId } from '../pipeline/V5OutcomeContracts';
 
 export const STRICT_CBC_ZIGZAG_TEACHER_VERSION = 'StrictCBCZigZag_v1';
 
@@ -1262,7 +1263,14 @@ export function stepStrictCbcPhlSubBar(params: {
                     phlTerminated = { zoneId: st.activePhl.zoneId, status: 'SUPERSEDED' };
                 }
                 st.zoneSeq++;
-                const zoneId = `CBC_PHL_${zoneTfLabel}_BULL_${st.zoneSeq}_${chartTimeMs}`;
+                const zoneId = buildV5ZoneId({
+                    symbol: sym,
+                    source: 'PHL',
+                    timeframe: zoneTfLabel,
+                    side: 'PHL_BUY_ZONE',
+                    createdSourceTimestamp: phPre.time,
+                    createdConfirmationTimestamp: chartTimeMs
+                });
                 const swingCount = isBos && st.activePhl?.dir === 1
                     ? Math.min(6, st.activePhl.swingCount + 1)
                     : 1;
@@ -1353,7 +1361,14 @@ export function stepStrictCbcPhlSubBar(params: {
                     phlTerminated = { zoneId: st.activePhl.zoneId, status: 'SUPERSEDED' };
                 }
                 st.zoneSeq++;
-                const zoneId = `CBC_PHL_${zoneTfLabel}_BEAR_${st.zoneSeq}_${chartTimeMs}`;
+                const zoneId = buildV5ZoneId({
+                    symbol: sym,
+                    source: 'PHL',
+                    timeframe: zoneTfLabel,
+                    side: 'PHL_SELL_ZONE',
+                    createdSourceTimestamp: plPre.time,
+                    createdConfirmationTimestamp: chartTimeMs
+                });
                 const swingCount = isBos && st.activePhl?.dir === -1
                     ? Math.min(6, st.activePhl.swingCount + 1)
                     : 1;
@@ -1514,6 +1529,7 @@ export function stepStrictCbcDtfxSubBar(params: {
     readonly sub: StrictCbcSubCandle;
     readonly chartBarIdx: number;
     readonly chartTimeMs: number;
+    readonly symbol: string;
     readonly isBounded: boolean;
     readonly activePhlLegId: string | null;
     readonly activePhlStartBar: number | null;
@@ -1538,6 +1554,7 @@ export function stepStrictCbcDtfxSubBar(params: {
         readonly fib05: number;
         readonly isChoch: boolean;
         readonly startBar: number;
+        readonly sourceTimestamp: number;
     } | null;
 } {
     const {
@@ -1545,6 +1562,7 @@ export function stepStrictCbcDtfxSubBar(params: {
         sub,
         chartBarIdx,
         chartTimeMs,
+        symbol,
         isBounded,
         activePhlLegId,
         activePhlStartBar,
@@ -1643,6 +1661,7 @@ export function stepStrictCbcDtfxSubBar(params: {
         readonly fib05: number;
         readonly isChoch: boolean;
         readonly startBar: number;
+        readonly sourceTimestamp: number;
     } | null = null;
 
     if (allowLeg) {
@@ -1664,17 +1683,24 @@ export function stepStrictCbcDtfxSubBar(params: {
                 const zBot = st.legDir === -1 ? st.legPhaseLow : (st.legB !== null ? st.legB.price : st.legPhaseLow);
                 if (zBot !== null && st.legT.price > zBot) {
                     st.dtfxZoneSeq++;
-                    const dZoneId = `CBC_DTFX_${zoneTfLabel}_BULL_${st.dtfxZoneSeq}_${chartTimeMs}`;
                     const top = st.legT.price;
                     dtfxCreated = {
-                        zoneId: dZoneId,
+                        zoneId: buildV5ZoneId({
+                            symbol,
+                            source: 'DTFX_STRICTCBC',
+                            timeframe: zoneTfLabel,
+                            side: 'DEMAND',
+                            createdSourceTimestamp: st.legT.time,
+                            createdConfirmationTimestamp: chartTimeMs
+                        }),
                         phlLegId: isBounded ? activePhlLegId : null,
                         dir: 1,
                         top,
                         bot: zBot,
                         fib05: zBot + (top - zBot) * 0.5,
                         isChoch: cUp,
-                        startBar: st.legT.barIndex
+                        startBar: st.legT.barIndex,
+                        sourceTimestamp: st.legT.time
                     };
                 }
             } else if ((bDn || cDn) && st.legB !== null) {
@@ -1682,17 +1708,24 @@ export function stepStrictCbcDtfxSubBar(params: {
                 const zTop = st.legDir === 1 ? st.legPhaseHigh : (st.legT !== null ? st.legT.price : st.legPhaseHigh);
                 if (zTop !== null && zTop > st.legB.price) {
                     st.dtfxZoneSeq++;
-                    const dZoneId = `CBC_DTFX_${zoneTfLabel}_BEAR_${st.dtfxZoneSeq}_${chartTimeMs}`;
                     const bot = st.legB.price;
                     dtfxCreated = {
-                        zoneId: dZoneId,
+                        zoneId: buildV5ZoneId({
+                            symbol,
+                            source: 'DTFX_STRICTCBC',
+                            timeframe: zoneTfLabel,
+                            side: 'SUPPLY',
+                            createdSourceTimestamp: st.legB.time,
+                            createdConfirmationTimestamp: chartTimeMs
+                        }),
                         phlLegId: isBounded ? activePhlLegId : null,
                         dir: -1,
                         top: zTop,
                         bot,
                         fib05: zTop - (zTop - bot) * 0.5,
                         isChoch: cDn,
-                        startBar: st.legB.barIndex
+                        startBar: st.legB.barIndex,
+                        sourceTimestamp: st.legB.time
                     };
                 }
             }
@@ -1702,4 +1735,3 @@ export function stepStrictCbcDtfxSubBar(params: {
     st.prevSubClose = sub.close;
     return { confirmedPivot, dtfxCreated };
 }
-

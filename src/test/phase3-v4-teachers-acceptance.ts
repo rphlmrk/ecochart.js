@@ -4,14 +4,11 @@ import type { ML1Candle } from '../indicators/mlr1/ML1FeatureTypes';
 import { updateWilderATR } from '../indicators/mlr1/volatility/ATR';
 import { createDefaultV4DTFXStrictCBCMultiConfigs } from '../indicators/mlr1/teachers/DTFXStrictCBCTeacher';
 import {
-    createDefaultPHLConfig,
     createDefaultPHLV4Config,
     createDefaultPHLV4MultiConfigs,
-    createInitialPHLState,
     createInitialPHLV4MultiState,
     createInitialPHLV4State,
     PHL_TIMEFRAME_MS,
-    stepPHL,
     stepPHLV4,
     stepPHLV4Multi,
     validatePHLV4MultiState,
@@ -100,7 +97,6 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         assert(dtfxCfgs.map(c => c.zoneTimeframe).join(',') === '1m,3m,5m', 'V4 DTFXStrictCBC timeframes');
         const phlCfgs = createDefaultPHLV4MultiConfigs('SOLUSDT', '1m', dt);
         assert(phlCfgs.map(c => c.phlTimeframe).join(',') === '1m,3m,5m', 'V4 PHL timeframes');
-        assert(phlCfgs.every(c => c.pivotStrength === 8), 'Default V4 PHL pivotStrength must be 8');
 
         const expectThrow = (fn: () => unknown, label: string) => {
             let threw = false;
@@ -130,15 +126,12 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         expectThrow(() => stepPHLV4Multi(stream[0], 0, createInitialPHLV4MultiState(), [phlCfgs[0], badIntervalCfg], false, null), 'stepPHLV4Multi mismatched baseIntervalMs');
     });
 
-    runTest('2. Complete native 1m parity against original stepPHL (pivotStrictCBC (PB))', () => {
-        const cfgV4 = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '1m');
-        const cfgOrig = { ...createDefaultPHLConfig('SOLUSDT', '1m', dt), pivotStrength: 8 };
+    runTest('2. StrictCBC-PHL emits causal canonical events on the native 1m stream', () => {
+        const cfgV4 = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '1m', { largeCandleSplit: '0.40% (Synth3)' });
         let sV4 = createInitialPHLV4State();
-        let sOrig = createInitialPHLState();
         let atrState: ReturnType<typeof updateWilderATR>['nextState'] | undefined;
         let prevClose: number | null = null;
-        const evV4: any[] = [];
-        const evOrig: any[] = [];
+        const events: any[] = [];
 
         for (let i = 0; i < stream.length; i++) {
             const c = stream[i];
@@ -148,32 +141,15 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
             const atrVal = atrRes.isValid && atrRes.atrValue > 0 ? atrRes.atrValue : null;
 
             const r4 = stepPHLV4(c, i, sV4, cfgV4, false, atrVal);
-            const rO = stepPHL(c, i, sOrig, cfgOrig, false, atrVal, null);
             sV4 = r4.nextState;
-            sOrig = rO.nextState;
-            evV4.push(...r4.events);
-            evOrig.push(...rO.events);
+            events.push(...r4.events);
         }
-        assert(evV4.length > 0 && evV4.length === evOrig.length, `1m PHL count mismatch: ${evV4.length} vs ${evOrig.length}`);
-        for (let k = 0; k < evV4.length; k++) {
-            const a = evV4[k];
-            const b = evOrig[k];
-            const expProt = Boolean(b.structuralContext['hasProtectedLevel']) ? Number(b.structuralContext['protectedLevelPrice']) : null;
-            assert(
-                a.eventType === b.eventType &&
-                a.eventDirection === b.eventDirection &&
-                a.sourceBarIndex === b.sourceBarIndex &&
-                a.sourceTimestamp === b.sourceTimestamp &&
-                a.confirmationBarIndex === b.confirmationBarIndex &&
-                a.confirmationTimestamp === b.confirmationTimestamp &&
-                a.structuralContext.breakType === b.structuralContext['breakType'] &&
-                a.structuralContext.brokenLevelPrice === b.structuralContext['brokenLevelPrice'] &&
-                a.structuralContext.hasProtectedLevel === b.structuralContext['hasProtectedLevel'] &&
-                a.structuralContext.protectedLevelPrice === expProt &&
-                a.structuralContext.pbFromLowValid === b.structuralContext['pbFromLowValid'] &&
-                a.structuralContext.pbFromHighValid === b.structuralContext['pbFromHighValid'],
-                `1m PHL full-context parity mismatch at event ${k}`
-            );
+        assert(events.length > 0, 'StrictCBC-PHL must create events on the deterministic 1m stream');
+        for (const event of events) {
+            assert(event.sourceBarIndex <= event.confirmationBarIndex &&
+                event.sourceTimestamp <= event.confirmationTimestamp &&
+                event.eventDiscriminator.startsWith('SOLUSDT_PHL_1m_'),
+                'StrictCBC-PHL event must be causal and have a canonical zone identifier');
         }
     });
 
@@ -181,7 +157,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         // 3a. Continuous prefix invariance + strict bucket close + HTF ATR (warms on 14th HTF bar, NOT 14th 1m bar!)
         const sub = stream.slice(0, 300);
         for (const tf of ['1m', '3m', '5m'] as const) {
-            const cfg = createDefaultPHLV4Config('SOLUSDT', '1m', dt, tf);
+            const cfg = createDefaultPHLV4Config('SOLUSDT', '1m', dt, tf, { largeCandleSplit: 'Off' });
             const tfMs = PHL_TIMEFRAME_MS[tf];
             const runPrefix = (arr: readonly ML1Candle[]) => {
                 let s = createInitialPHLV4State();
@@ -310,7 +286,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
             }
         }
 
-        // 3d. Deterministic non-identity HTF-to-chart mapping proof (3m, pivotStrength=1, useValidPullbacks=false)
+        // 3d. Deterministic non-identity HTF-to-chart mapping proof (3m, StrictCBC-PHL)
         // HTF idx=1 peaks at 1m bar 4 (high=115, != 1); HTF idx=3 troughs at 1m bar 10 (low=92, != 3); HTF idx=5 closes 120 > 115 at bar 17
         const det3mBars: Array<[number, number, number, number]> = [
             // Bucket 0 (htfIdx=0, bars 0..2)
@@ -326,7 +302,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
             // Bucket 5 (htfIdx=5, bars 15..17 -> close=120 breaks 115 at bar 17)
             [113, 116, 112, 115], [115, 119, 114, 118], [118, 121, 117, 120]
         ];
-        const detCfg = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '3m', { pivotStrength: 1, useValidPullbacks: false });
+        const detCfg = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '3m', { useValidPullbacks: false });
         let detSt = createInitialPHLV4State();
         const detEvs: any[] = [];
         for (let i = 0; i < det3mBars.length; i++) {
@@ -350,7 +326,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
 
     runTest('4. State resets (boundary, mid-bucket, pre-close gaps + explicit isDiscontinuity), corrupt state rejection & discriminators', () => {
         for (const tf of ['1m', '3m', '5m'] as const) {
-            const cfg = createDefaultPHLV4Config('SOLUSDT', '1m', dt, tf);
+            const cfg = createDefaultPHLV4Config('SOLUSDT', '1m', dt, tf, { largeCandleSplit: 'Off' });
 
             // 4a. Opening partial bucket rejected (starts at 00:02)
             const midStart = makeWaveStream(120, t0 + 2 * dt, dt);
@@ -402,7 +378,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         }
 
         // 4d. PHLV4State corruption validation + JSON checkpoint round-trip
-        const cfg5 = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '5m');
+        const cfg5 = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '5m', { largeCandleSplit: 'Off' });
         let st = createInitialPHLV4State();
         const fullEvs: any[] = [];
         let cp242 = '';
@@ -431,7 +407,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         const expectStateErr = (badState: any, label: string) => {
             let threw = false;
             try { validatePHLV4State(badState, cfg5); } catch (e: any) {
-                threw = e instanceof Error && e.message.includes('PHL V4 State Error');
+                threw = e instanceof Error && e.message.includes('State Error');
             }
             assert(threw, `${label}: expected PHL V4 State Error`);
         };
@@ -439,18 +415,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         expectStateErr({ ...restored, htfBarIndex: 999 }, 'htfBarIndex mismatch');
         expectStateErr({ ...restored, htfAtrState: { ...restored.htfAtrState, count: 1 } }, 'corrupt htfAtrState count');
         expectStateErr({ ...restored, prevHtfClose: 99999 }, 'prevHtfClose mismatch');
-        expectStateErr({ ...restored, htfBarAnchors: {} }, 'missing active htfBarAnchors');
-
-        assert(cpWithLastHigh !== '' && cpWithLastLow !== '', 'Stream must populate both lastHighIdx and lastLowIdx');
-        const stH = JSON.parse(cpWithLastHigh);
-        const withoutLastHigh = { ...stH.htfBarAnchors };
-        delete withoutLastHigh[String(stH.phlState.lastHighIdx)];
-        expectStateErr({ ...stH, htfBarAnchors: withoutLastHigh }, 'missing lastHighIdx anchor');
-
-        const stL = JSON.parse(cpWithLastLow);
-        const withoutLastLow = { ...stL.htfBarAnchors };
-        delete withoutLastLow[String(stL.phlState.lastLowIdx)];
-        expectStateErr({ ...stL, htfBarAnchors: withoutLastLow }, 'missing lastLowIdx anchor');
+        expectStateErr({ ...restored, strictState: { ...restored.strictState, zoneSeq: -1 } }, 'bad StrictCBC-PHL state');
         expectStateErr({ ...restored, formingBucket: { ...restored.formingBucket, barCount: 99 } }, 'bad formingBucket barCount');
         expectStateErr({ ...restored, formingBucket: { ...restored.formingBucket, high: 1, low: 500 } }, 'bad formingBucket OHLC');
 
@@ -475,7 +440,6 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
 
     runTest('5. Full normalized chart-vs-teacher parity (1m/3m/5m, continuous + gapped), customTf validation & Registry', () => {
         const indDefault = new ProtectedHighsLowsIndicator();
-        assert(indDefault.getParam<number>('pivotStrength', -1) === 8, 'Chart PHL default pivotStrength must be 8');
         assert(!indDefault.getTimeframeOptions('1m').includes('15m'), 'Chart PHL must exclude 15m option');
 
         // Incompatible / invalid customTfMins safely falls back to chartTfMs (never processes partial buckets)
@@ -495,7 +459,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
             ind.updateParams({ timeframe: tf === '1m' ? 'Current' : tf, phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: 'Off' });
             ind.calculate(ds);
 
-            const cfg = createDefaultPHLV4Config('SOLUSDT', '1m', dt, tf);
+            const cfg = createDefaultPHLV4Config('SOLUSDT', '1m', dt, tf, { largeCandleSplit: 'Off' });
             let s = createInitialPHLV4State();
             let atr1mState: ReturnType<typeof updateWilderATR>['nextState'] | undefined;
             let prev1mClose: number | null = null;
@@ -532,7 +496,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
             indGap.updateParams({ timeframe: '5m', phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: 'Off' });
             indGap.calculate(gapDs);
 
-            const cfg5 = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '5m');
+            const cfg5 = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '5m', { largeCandleSplit: 'Off' });
             let sGap = createInitialPHLV4State();
             const tGapEvs: any[] = [];
             for (let i = 0; i < gappedStream.length; i++) {
@@ -568,7 +532,7 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
         indCorrupt.calculate(corruptDs);
 
         // Teacher processes accepted valid candles (skipping corrupt bar 451 upstream)
-        const cfg5Corrupt = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '5m');
+        const cfg5Corrupt = createDefaultPHLV4Config('SOLUSDT', '1m', dt, '5m', { largeCandleSplit: 'Off' });
         let sCorrupt = createInitialPHLV4State();
         const tCorruptEvs: any[] = [];
         let acceptIdx = 0;
@@ -830,11 +794,11 @@ export function runPhase3V4TeachersAcceptanceTests(): boolean {
             'DTFX_STRICTCBC_ZONES round-trip');
 
         const phl5m = new ProtectedHighsLowsIndicator();
-        phl5m.updateParams({ timeframe: '5m', pivotStrength: 8 });
+        phl5m.updateParams({ timeframe: '5m', phlPivotEngine: 'StrictCBC (PB)' });
         const restoredPhl = IndicatorRegistry.deserialize(IndicatorRegistry.serialize(phl5m));
         assert(restoredPhl instanceof ProtectedHighsLowsIndicator &&
             restoredPhl.getParam('timeframe') === '5m' &&
-            restoredPhl.getParam('pivotStrength') === 8,
+            restoredPhl.getParam('phlPivotEngine') === 'StrictCBC (PB)',
             'HTF PHL_BOS_MSS round-trip');
     });
 

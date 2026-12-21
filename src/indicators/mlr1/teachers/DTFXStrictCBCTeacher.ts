@@ -1,6 +1,13 @@
 import type { ML1Candle } from '../ML1FeatureTypes';
 import {
+    cloneStrictCbcDtfxStandaloneState,
+    createInitialStrictCbcDtfxStandaloneState,
+    resetStrictCbcDtfxLegScope,
+    splitLarge5mCandleInto3Synth,
+    stepStrictCbcDtfxSubBar,
     stepStrictCBCWithReset,
+    type ChronosLargeCandleSplitMode,
+    type StrictCbcDtfxStandaloneState,
     type StrictCBCCandle,
     type StrictCBCState,
     type StrictZigZagPivot
@@ -79,6 +86,7 @@ export interface DTFXStrictCBCConfig {
     readonly maxActiveZones: number;
     readonly maxRetestsPerZone: number;
     readonly emitRetests: boolean;
+    readonly largeCandleSplit: ChronosLargeCandleSplitMode;
 }
 
 export interface DTFXStrictCBCActiveZone {
@@ -164,6 +172,7 @@ export function createDefaultDTFXStrictCBCConfig(
         maxActiveZones?: number;
         maxRetestsPerZone?: number;
         emitRetests?: boolean;
+        largeCandleSplit?: ChronosLargeCandleSplitMode;
     }
 ): DTFXStrictCBCConfig {
     if (typeof symbol !== 'string' || symbol.trim().length === 0) {
@@ -210,7 +219,8 @@ export function createDefaultDTFXStrictCBCConfig(
         expectedBarsPerBucket: zoneIntervalMs / baseIntervalMs,
         maxActiveZones,
         maxRetestsPerZone,
-        emitRetests: options?.emitRetests ?? true
+        emitRetests: options?.emitRetests ?? true,
+        largeCandleSplit: options?.largeCandleSplit ?? '0.40% (Synth3)'
     };
 }
 
@@ -896,7 +906,7 @@ export function createDefaultDTFXStrictCBCMultiConfigs(
     baseTimeframe: string,
     baseIntervalMs: number,
     timeframes: readonly DTFXStrictCBCTimeframe[],
-    options?: { maxActiveZones?: number; maxRetestsPerZone?: number; emitRetests?: boolean }
+    options?: { maxActiveZones?: number; maxRetestsPerZone?: number; emitRetests?: boolean; largeCandleSplit?: ChronosLargeCandleSplitMode }
 ): DTFXStrictCBCConfig[] {
     const uniqueTfs = Array.from(new Set(timeframes));
     return uniqueTfs.map(tf =>
@@ -1065,9 +1075,11 @@ export interface V5DTFXActiveZoneView {
 }
 
 export interface V5DTFXStrictCBCState {
+    readonly strictDtfxState: StrictCbcDtfxStandaloneState;
     // Continuous StrictCBC swing detector (never reset by PHL leg transitions)
     readonly strictCbcState: StrictCBCState | null;
     readonly strictPrevPivot: StrictZigZagPivot | null;
+    readonly strictSubIndex: number;
     readonly htfBarIndex: number;
     readonly formingBucket: V5DTFXFormingBucket3C | null;
     readonly phaseHighChart: ChartAnchor | null;
@@ -1111,7 +1123,7 @@ export function createDefaultV5DTFXStrictCBCMultiConfigs(
     baseTimeframe: string,
     baseIntervalMs: number,
     timeframes: readonly V5ZoneTimeframe[] = V5_DTFX_STRICTCBC_TIMEFRAMES,
-    options?: { maxActiveZones?: number }
+    options?: { maxActiveZones?: number; largeCandleSplit?: ChronosLargeCandleSplitMode }
 ): DTFXStrictCBCConfig[] {
     if (!Array.isArray(timeframes) || timeframes.length === 0) {
         throw new Error('V5 DTFX Config Error: timeframes must be a non-empty array of 1m/3m/5m.');
@@ -1130,14 +1142,17 @@ export function createDefaultV5DTFXStrictCBCMultiConfigs(
     return createDefaultDTFXStrictCBCMultiConfigs(symbol, baseTimeframe, baseIntervalMs, timeframes, {
         maxActiveZones,
         maxRetestsPerZone: Number.MAX_SAFE_INTEGER,
-        emitRetests: true
+        emitRetests: true,
+        largeCandleSplit: options?.largeCandleSplit ?? '0.40% (Synth3)'
     });
 }
 
 export function createInitialV5DTFXStrictCBCState(): V5DTFXStrictCBCState {
     return Object.freeze({
+        strictDtfxState: createInitialStrictCbcDtfxStandaloneState(),
         strictCbcState: null,
         strictPrevPivot: null,
+        strictSubIndex: 0,
         htfBarIndex: 0,
         formingBucket: null,
         phaseHighChart: null,
@@ -1378,7 +1393,7 @@ export function stepDTFXStrictCBCV5(
     }
     const boundaryTriggered = isLegCoupled ? phlLegContext!.phlLegBoundaryTriggered : false;
     const targetLegId: string | null = isLegCoupled ? phlLegContext!.currentPhlLegId : null;
-    const canOperateInLeg = !isLegCoupled || targetLegId !== null;
+    const canOperateInLeg = false;
 
     const lifecycleEvents: V5DTFXLifecycleEvent[] = [];
     const enableMitigation = options?.enableBodyFib05Mitigation === true;
@@ -1426,6 +1441,7 @@ export function stepDTFXStrictCBCV5(
             ...resetBase,
             strictCbcState: canonStep.nextState.cbcState,
             strictPrevPivot: canonStep.nextState.prevPivot,
+            strictSubIndex: 0,
             htfBarIndex: canonStep.nextState.htfBarIndex,
             formingBucket: resetForming,
             prevHtfClose: canonStep.nextState.prevHtfClose,
@@ -1621,6 +1637,7 @@ export function stepDTFXStrictCBCV5(
 
     let strictCbcState = state.strictCbcState;
     let strictPrevPivot = state.strictPrevPivot;
+    let strictSubIndex = state.strictSubIndex;
     let htfBarIndex = state.htfBarIndex;
     let phaseHighChart = state.phaseHighChart;
     let phaseLowChart = state.phaseLowChart;
@@ -1629,9 +1646,52 @@ export function stepDTFXStrictCBCV5(
     let prevHtfClose = state.prevHtfClose;
     let nextNumericZoneId = state.nextNumericZoneId;
     const finalActiveZones = [...survivingZones];
+    let strictDtfxState = cloneStrictCbcDtfxStandaloneState(state.strictDtfxState);
+    if (boundaryTriggered) resetStrictCbcDtfxLegScope(strictDtfxState);
+    const strictCoreCreations: Array<{
+        readonly created: NonNullable<ReturnType<typeof stepStrictCbcDtfxSubBar>['dtfxCreated']>;
+        readonly sourceTimestamp: number;
+        readonly close: number;
+    }> = [];
 
     // 5. Completed Native Bucket -> Step Continuous StrictCBC Detector & Enforce 3C Leg-Scoped Pivot Pairing
     if (isBucketComplete && activeBucket !== null) {
+        const strictSubs = splitLarge5mCandleInto3Synth({
+            time: activeBucket.bucketStart,
+            open: activeBucket.open,
+            high: activeBucket.high,
+            low: activeBucket.low,
+            close: activeBucket.close,
+            peakChartBar: activeBucket.peakChartBar,
+            troughChartBar: activeBucket.troughChartBar,
+            peakChartTime: activeBucket.peakChartTime,
+            troughChartTime: activeBucket.troughChartTime,
+            splitMode: config.largeCandleSplit
+        });
+        const strictCreatedIds = new Set<string>();
+        for (const sub of strictSubs) {
+            const result = stepStrictCbcDtfxSubBar({
+                st: strictDtfxState,
+                sub,
+                chartBarIdx: barIndex,
+                chartTimeMs: candle.time,
+                symbol: config.symbol,
+                isBounded: isLegCoupled,
+                activePhlLegId: targetLegId,
+                activePhlStartBar: phlLegContext?.currentPhlLegStartBar ?? 0,
+                zoneTfLabel: zoneTf
+            });
+            if (result.dtfxCreated) {
+                if (strictCreatedIds.has(result.dtfxCreated.zoneId)) continue;
+                strictCreatedIds.add(result.dtfxCreated.zoneId);
+                strictCoreCreations.push({
+                    created: result.dtfxCreated,
+                    sourceTimestamp: result.dtfxCreated.sourceTimestamp,
+                    close: sub.close
+                });
+            }
+        }
+
         const htfCandle: StrictCBCCandle = {
             time: activeBucket.bucketStart,
             open: activeBucket.open,
@@ -1640,30 +1700,62 @@ export function stepDTFXStrictCBCV5(
             close: activeBucket.close
         };
         const htfIdx = htfBarIndex;
-        const isFreshInit = strictCbcState === null;
-        const cbcStep = stepStrictCBCWithReset(htfCandle, htfIdx, strictCbcState, strictPrevPivot, isFreshInit);
-        strictCbcState = cbcStep.nextState;
-        if (cbcStep.confirmedPivot) strictPrevPivot = cbcStep.confirmedPivot;
+        const firstSubIndex = strictSubIndex;
+        let latestPivot: StrictZigZagPivot | null = null;
+        const subs = splitLarge5mCandleInto3Synth({
+            time: activeBucket.bucketStart,
+            open: activeBucket.open,
+            high: activeBucket.high,
+            low: activeBucket.low,
+            close: activeBucket.close,
+            peakChartBar: activeBucket.peakChartBar,
+            troughChartBar: activeBucket.troughChartBar,
+            peakChartTime: activeBucket.peakChartTime,
+            troughChartTime: activeBucket.troughChartTime,
+            splitMode: config.largeCandleSplit
+        });
+        for (const sub of subs) {
+            const subCandle: StrictCBCCandle = {
+                time: sub.time,
+                open: sub.open,
+                high: sub.high,
+                low: sub.low,
+                close: sub.close
+            };
+            const subIndex = strictSubIndex;
+            const cbcStep = stepStrictCBCWithReset(
+                subCandle,
+                subIndex,
+                strictCbcState,
+                strictPrevPivot,
+                strictCbcState === null
+            );
+            strictCbcState = cbcStep.nextState;
+            strictSubIndex++;
+            if (cbcStep.confirmedPivot) {
+                strictPrevPivot = cbcStep.confirmedPivot;
+                latestPivot = cbcStep.confirmedPivot;
+            }
+            if (phaseHighChart === null || strictCbcState.phaseHighIdx === subIndex) {
+                phaseHighChart = { bar: sub.peakChartBar, time: sub.peakChartTime ?? sub.time };
+                phaseHighPhlLegId = activeBucket.peakPhlLegId;
+            }
+            if (phaseLowChart === null || strictCbcState.phaseLowIdx === subIndex) {
+                phaseLowChart = { bar: sub.troughChartBar, time: sub.troughChartTime ?? sub.time };
+                phaseLowPhlLegId = activeBucket.troughPhlLegId;
+            }
+        }
         htfBarIndex = htfIdx + 1;
-
-        if (phaseHighChart === null || strictCbcState.phaseHighIdx === htfIdx) {
-            phaseHighChart = { bar: activeBucket.peakChartBar, time: activeBucket.peakChartTime };
-            phaseHighPhlLegId = activeBucket.peakPhlLegId;
-        }
-        if (phaseLowChart === null || strictCbcState.phaseLowIdx === htfIdx) {
-            phaseLowChart = { bar: activeBucket.troughChartBar, time: activeBucket.troughChartTime };
-            phaseLowPhlLegId = activeBucket.troughPhlLegId;
-        }
 
         if (canOperateInLeg) {
             legPhaseHigh = legPhaseHigh === null ? htfCandle.high : Math.max(legPhaseHigh, htfCandle.high);
             legPhaseLow = legPhaseLow === null ? htfCandle.low : Math.min(legPhaseLow, htfCandle.low);
         }
 
-        const rawPivot = cbcStep.confirmedPivot;
+        const rawPivot = latestPivot;
         if (rawPivot) {
             if (rawPivot.type === 'high') {
-                const isCurrBucket = rawPivot.barIndex === htfIdx;
+                const isCurrBucket = rawPivot.barIndex >= firstSubIndex;
                 const pBar = isCurrBucket ? activeBucket.peakChartBar : phaseHighChart!.bar;
                 const pTime = isCurrBucket ? activeBucket.peakChartTime : phaseHighChart!.time;
                 const extremumLeg = isCurrBucket ? activeBucket.peakPhlLegId : phaseHighPhlLegId;
@@ -1682,7 +1774,7 @@ export function stepDTFXStrictCBCV5(
                 phaseLowChart = { bar: activeBucket.troughChartBar, time: activeBucket.troughChartTime };
                 phaseLowPhlLegId = activeBucket.troughPhlLegId;
             } else {
-                const isCurrBucket = rawPivot.barIndex === htfIdx;
+                const isCurrBucket = rawPivot.barIndex >= firstSubIndex;
                 const pBar = isCurrBucket ? activeBucket.troughChartBar : phaseLowChart!.bar;
                 const pTime = isCurrBucket ? activeBucket.troughChartTime : phaseLowChart!.time;
                 const extremumLeg = isCurrBucket ? activeBucket.troughPhlLegId : phaseLowPhlLegId;
@@ -1797,6 +1889,67 @@ export function stepDTFXStrictCBCV5(
             }
         }
 
+        for (const { created, sourceTimestamp, close } of strictCoreCreations) {
+            if (finalActiveZones.some(z => z.v5ZoneId === created.zoneId)) continue;
+            const zoneDirection: V5Direction = created.dir === 1 ? 'bull' : 'bear';
+            const zoneSide: 'DEMAND' | 'SUPPLY' = zoneDirection === 'bull' ? 'DEMAND' : 'SUPPLY';
+            const range = created.top - created.bot;
+            const anchor = zoneDirection === 'bull' ? created.bot : created.top;
+            const meta: V5DTFXZoneMeta = Object.freeze({
+                v5ZoneId: created.zoneId,
+                numericZoneId: nextNumericZoneId++,
+                symbol: config.symbol,
+                phlLegId: created.phlLegId,
+                zoneTimeframe: zoneTf,
+                zoneSide,
+                zoneDirection,
+                isChoch: created.isChoch,
+                zoneTop: created.top,
+                zoneBot: created.bot,
+                fib03: anchor + range * 0.3,
+                fib05: created.fib05,
+                fib07: anchor + range * 0.7,
+                createdSourceBarIndex: created.startBar,
+                createdSourceTimestamp: sourceTimestamp,
+                createdBaseBarIndex: barIndex,
+                createdConfirmationTimestamp: candle.time,
+                createdNativeBarIndex: htfIdx,
+                v5RetestCount: 0,
+                v5WasOutsideSinceLastEvent: zoneDirection === 'bull'
+                    ? close > created.top
+                    : close < created.bot,
+                v5LastRetestBaseBarIndex: -1
+            });
+            lifecycleEvents.push(buildV5DTFXLifecycleEvent({
+                meta,
+                eventType: 'CREATED',
+                zoneActivity: 'ACTIVE',
+                eventDirection: zoneDirection,
+                retestCount: 0,
+                barIndex,
+                completedNativeCount: htfBarIndex,
+                candle,
+                atr14,
+                touchExtremePrice: null
+            }));
+            finalActiveZones.push(meta);
+            while (finalActiveZones.length > config.maxActiveZones) {
+                const evicted = finalActiveZones.shift()!;
+                lifecycleEvents.push(buildV5DTFXLifecycleEvent({
+                    meta: evicted,
+                    eventType: 'EVICTED',
+                    zoneActivity: 'EVICTED',
+                    eventDirection: null,
+                    retestCount: evicted.v5RetestCount,
+                    barIndex,
+                    completedNativeCount: htfBarIndex,
+                    candle,
+                    atr14,
+                    touchExtremePrice: null
+                }));
+            }
+        }
+
         prevHtfClose = activeBucket.close;
         activeBucket = null;
     }
@@ -1843,8 +1996,10 @@ export function stepDTFXStrictCBCV5(
     });
 
     const nextState: V5DTFXStrictCBCState = Object.freeze({
+        strictDtfxState,
         strictCbcState,
         strictPrevPivot,
+        strictSubIndex,
         htfBarIndex,
         formingBucket: activeBucket,
         phaseHighChart,

@@ -5,6 +5,7 @@ import {
     createInitialStrictCbcPhlStandaloneState,
     splitLarge5mCandleInto3Synth,
     stepStrictCbcPhlSubBar,
+    type StrictCbcPhlCreatedInfo,
     type StrictCbcPhlStandaloneState
 } from './StrictCBCCore';
 import { createStrategyEvent, type StrategyEvent } from './StrategyEventTypes';
@@ -698,7 +699,7 @@ export function stepPHL(
 }
 
 // =========================================================================
-// V4 HTF Multi-Timeframe PHL Teacher (1m, 3m, 5m — Default pivotStrength = 8)
+// V4 HTF Multi-Timeframe PHL Teacher (1m, 3m, 5m — StrictCBC-PHL)
 // =========================================================================
 export type PHLTimeframe = '1m' | '3m' | '5m';
 
@@ -747,7 +748,6 @@ export interface PHLV4Config {
     readonly phlTimeframe: PHLTimeframe;
     readonly phlIntervalMs: number;
     readonly expectedBarsPerBucket: number;
-    readonly pivotStrength: number; // Default 8
     readonly useValidPullbacks: boolean;
     readonly extraValidPullbacks: boolean;
     readonly largeCandleSplit: 'Off' | '0.40% (Synth3)' | '1.00% (Synth3)';
@@ -787,6 +787,13 @@ export interface PHLV4State {
     readonly lastProcessedTimestamp: number | null;
     readonly lastProcessedBarIndex: number | null;
     readonly strictState: StrictCbcPhlStandaloneState;
+    readonly lastCompletedNativeClose: number | null;
+    readonly strictTransitions: readonly StrictCbcPhlTransition[];
+}
+
+interface StrictCbcPhlTransition {
+    readonly terminated: { readonly zoneId: string; readonly status: 'BROKEN' | 'SUPERSEDED' } | null;
+    readonly created: StrictCbcPhlCreatedInfo | null;
 }
 
 function parsePHLBaseTfToMs(tf: string): number {
@@ -820,9 +827,6 @@ export function validatePHLV4Config(config: PHLV4Config): void {
         config.expectedBarsPerBucket !== config.phlIntervalMs / config.baseIntervalMs) {
         throw new Error('PHL V4 Config Error: expectedBarsPerBucket must equal phlIntervalMs / baseIntervalMs.');
     }
-    if (!Number.isSafeInteger(config.pivotStrength) || config.pivotStrength < 1) {
-        throw new Error(`PHL V4 Config Error: pivotStrength must be >= 1, got ${config.pivotStrength}.`);
-    }
     if (typeof config.useValidPullbacks !== 'boolean' || typeof config.extraValidPullbacks !== 'boolean') {
         throw new Error('PHL V4 Config Error: boolean flags required.');
     }
@@ -834,7 +838,6 @@ export function createDefaultPHLV4Config(
     baseIntervalMs: number,
     phlTimeframe: PHLTimeframe,
     options?: {
-        pivotStrength?: number;
         useValidPullbacks?: boolean;
         extraValidPullbacks?: boolean;
         largeCandleSplit?: 'Off' | '0.40% (Synth3)' | '1.00% (Synth3)';
@@ -851,7 +854,6 @@ export function createDefaultPHLV4Config(
         phlTimeframe,
         phlIntervalMs,
         expectedBarsPerBucket: phlIntervalMs / baseIntervalMs,
-        pivotStrength: options?.pivotStrength ?? 8,
         useValidPullbacks: options?.useValidPullbacks ?? true,
         extraValidPullbacks: options?.extraValidPullbacks ?? false,
         largeCandleSplit: options?.largeCandleSplit ?? '0.40% (Synth3)'
@@ -871,7 +873,9 @@ export function createInitialPHLV4State(): PHLV4State {
         formingBucket: null,
         lastProcessedTimestamp: null,
         lastProcessedBarIndex: null,
-        strictState: createInitialStrictCbcPhlStandaloneState()
+        strictState: createInitialStrictCbcPhlStandaloneState(),
+        lastCompletedNativeClose: null,
+        strictTransitions: Object.freeze([])
     });
 }
 
@@ -898,20 +902,17 @@ export function validatePHLV4State(state: PHLV4State, config: PHLV4Config): void
         throw new Error('PHL V4 State Error: initial state before bar 0 must have zero htfBarIndex, null bucket, and null HTF ATR.');
     }
 
-    const maxWindowLen = 2 * config.pivotStrength + 4;
-    validatePHLState(state.phlState, maxWindowLen, config.phlIntervalMs);
-    if (state.htfBarIndex === 0) {
-        if (state.phlState.window.length !== 0) {
-            throw new Error('PHL V4 State Error: phlState window must be empty when htfBarIndex === 0.');
-        }
-    } else {
-        if (state.phlState.window.length === 0 ||
-            state.phlState.window[state.phlState.window.length - 1].barIndex !== state.htfBarIndex - 1) {
-            throw new Error('PHL V4 State Error: htfBarIndex disagrees with phlState latest window bar.');
-        }
+    if (!state.strictState ||
+        !Number.isSafeInteger(state.strictState.phlSubIdx) || state.strictState.phlSubIdx < 0 ||
+        !Number.isSafeInteger(state.strictState.zoneSeq) || state.strictState.zoneSeq < 0 ||
+        !Array.isArray(state.strictTransitions)) {
+        throw new Error('PHL V5.2 State Error: malformed StrictCBC-PHL state.');
+    }
+    if (state.htfBarIndex === 0 && state.lastCompletedNativeClose !== null) {
+        throw new Error('PHL V5.2 State Error: initial state cannot have a completed native close.');
     }
 
-    // Validate HTF ATR state
+    // Validate ATR on completed native candles, independently of legacy PHL windows.
     if (config.expectedBarsPerBucket === 1) {
         if (state.htfAtrState !== null || state.prevHtfClose !== null) {
             throw new Error('PHL V4 State Error: 1m PHL state must keep htfAtrState and prevHtfClose null.');
@@ -921,9 +922,9 @@ export function validatePHLV4State(state: PHLV4State, config: PHLV4Config): void
             throw new Error('PHL V4 State Error: htfAtrState and prevHtfClose must be null when htfBarIndex === 0.');
         }
     } else {
-        const latestHtfClose = state.phlState.window[state.phlState.window.length - 1].close;
-        if (state.prevHtfClose === null || !Number.isFinite(state.prevHtfClose) || state.prevHtfClose !== latestHtfClose) {
-            throw new Error('PHL V4 State Error: prevHtfClose disagrees with latest completed HTF candle.');
+        if (state.prevHtfClose === null || !Number.isFinite(state.prevHtfClose) ||
+            state.prevHtfClose !== state.lastCompletedNativeClose) {
+            throw new Error('PHL V5.2 State Error: prevHtfClose disagrees with latest completed HTF candle.');
         }
         const atr = state.htfAtrState;
         if (!atr || typeof atr !== 'object' ||
@@ -954,21 +955,6 @@ export function validatePHLV4State(state: PHLV4State, config: PHLV4Config): void
             throw new Error(`PHL V4 State Error: invalid anchor entry at HTF index ${kStr}.`);
         }
     }
-    if (state.htfBarIndex > 0) {
-        const requiredIndices: number[] = [];
-        if (state.phlState.ph) requiredIndices.push(state.phlState.ph.barIndex);
-        if (state.phlState.pl) requiredIndices.push(state.phlState.pl.barIndex);
-        if (state.phlState.trackHighIdx !== null) requiredIndices.push(state.phlState.trackHighIdx);
-        if (state.phlState.trackLowIdx !== null) requiredIndices.push(state.phlState.trackLowIdx);
-        if (state.phlState.lastHighIdx !== null) requiredIndices.push(state.phlState.lastHighIdx);
-        if (state.phlState.lastLowIdx !== null) requiredIndices.push(state.phlState.lastLowIdx);
-        for (const reqIdx of requiredIndices) {
-            if (!Object.prototype.hasOwnProperty.call(state.htfBarAnchors, String(reqIdx))) {
-                throw new Error(`PHL V4 State Error: missing chart anchor for active PHL HTF index ${reqIdx}.`);
-            }
-        }
-    }
-
     // Validate formingBucket
     if (state.formingBucket !== null) {
         if (config.expectedBarsPerBucket === 1) {
@@ -1059,24 +1045,37 @@ function stepCompletedPHLBucket(
     readonly confirmedPivotHigh: PHLPivotSlot | null;
     readonly confirmedPivotLow: PHLPivotSlot | null;
 } {
+    return stepCompletedStrictCbcPHLBucket(
+        completedBucket,
+        confirmChartBarIndex,
+        confirmChartTimestamp,
+        callerAtr14,
+        config,
+        prevState,
+        isBucketDiscontinuity
+    );
+}
+
+function stepCompletedStrictCbcPHLBucket(
+    completedBucket: FormingPHLBucket,
+    confirmChartBarIndex: number,
+    confirmChartTimestamp: number,
+    callerAtr14: number | null,
+    config: PHLV4Config,
+    prevState: PHLV4State,
+    isBucketDiscontinuity: boolean
+): {
+    readonly nextState: PHLV4State;
+    readonly events: readonly PHLV4TeacherEvent[];
+    readonly confirmedPivotHigh: PHLPivotSlot | null;
+    readonly confirmedPivotLow: PHLPivotSlot | null;
+} {
     const htfIdx = prevState.htfBarIndex;
-    const htfCandle: ML1Candle = {
-        time: completedBucket.bucketStart,
-        open: completedBucket.open,
-        high: completedBucket.high,
-        low: completedBucket.low,
-        close: completedBucket.close,
-        volume: completedBucket.volume,
-        isSynthetic: false
-    };
-
-    // For 1m: use caller-supplied native 1m ATR; for 3m/5m HTF: compute canonical HTF Wilder ATR(14) from completed HTF buckets
-    let effectiveAtr14: number | null = callerAtr14;
-    let nextHtfAtrState: ATRPeriodState | null = null;
-    let nextPrevHtfClose: number | null = null;
-
+    let effectiveAtr14 = callerAtr14;
+    let htfAtrState: ATRPeriodState | null = null;
+    let prevHtfClose: number | null = null;
     if (config.expectedBarsPerBucket > 1) {
-        const atrStep = updateWilderATR(
+        const atr = updateWilderATR(
             completedBucket.high,
             completedBucket.low,
             prevState.prevHtfClose,
@@ -1084,12 +1083,12 @@ function stepCompletedPHLBucket(
             prevState.htfAtrState ?? undefined,
             isBucketDiscontinuity
         );
-        nextHtfAtrState = atrStep.nextState;
-        nextPrevHtfClose = completedBucket.close;
-        effectiveAtr14 = atrStep.isValid && atrStep.atrValue > 0 ? atrStep.atrValue : null;
+        htfAtrState = atr.nextState;
+        prevHtfClose = completedBucket.close;
+        effectiveAtr14 = atr.isValid && atr.atrValue > 0 ? atr.atrValue : null;
     }
 
-    const nextAnchorsMutable: Record<number, PHLChartBarAnchor> = {
+    const anchors = {
         ...prevState.htfBarAnchors,
         [htfIdx]: Object.freeze({
             peakBar: completedBucket.peakChartBar,
@@ -1098,181 +1097,17 @@ function stepCompletedPHLBucket(
             troughTime: completedBucket.troughChartTime
         })
     };
-
-    const innerCfg: PHLConfig = {
-        symbol: config.symbol,
-        timeframe: config.phlTimeframe,
-        intervalMs: config.phlIntervalMs,
-        pivotStrength: config.pivotStrength,
-        useValidPullbacks: config.useValidPullbacks,
-        extraValidPullbacks: config.extraValidPullbacks
-    };
-
-    const step = stepPHL(htfCandle, htfIdx, prevState.phlState, innerCfg, isBucketDiscontinuity, effectiveAtr14, null);
-    const nextPhl = step.nextState;
-
-    const mapHighSlot = (slot: PHLPivotSlot | null): PHLPivotSlot | null => {
-        if (!slot) return null;
-        const a = nextAnchorsMutable[slot.barIndex];
-        if (!a) {
-            throw new Error(`PHL V4 State Error: missing HTF-to-chart anchor for high slot ${slot.barIndex}.`);
-        }
-        return Object.freeze({ price: slot.price, barIndex: a.peakBar, time: a.peakTime });
-    };
-    const mapLowSlot = (slot: PHLPivotSlot | null): PHLPivotSlot | null => {
-        if (!slot) return null;
-        const a = nextAnchorsMutable[slot.barIndex];
-        if (!a) {
-            throw new Error(`PHL V4 State Error: missing HTF-to-chart anchor for low slot ${slot.barIndex}.`);
-        }
-        return Object.freeze({ price: slot.price, barIndex: a.troughBar, time: a.troughTime });
-    };
-
-    const atr14Valid = effectiveAtr14 !== null && Number.isFinite(effectiveAtr14) && effectiveAtr14 > 0;
-    const outEvents: PHLV4TeacherEvent[] = [];
-
-    // stepPHL uses mutually exclusive if/else-if single-break-per-bar semantics; enforce explicitly
-    if (step.events.length > 1) {
-        throw new Error(`PHL V4 Contract Error: expected <= 1 event per step, got ${step.events.length}.`);
-    }
-
-    for (const rawEv of step.events) {
-        if (rawEv.eventDirection !== 'bull' && rawEv.eventDirection !== 'bear') {
-            throw new Error(`PHL V4 Contract Error: invalid eventDirection '${String(rawEv.eventDirection)}'.`);
-        }
-        const ctx = rawEv.structuralContext;
-        if (!ctx || typeof ctx !== 'object') {
-            throw new Error('PHL V4 Contract Error: missing rawEv.structuralContext.');
-        }
-        const breakType = ctx['breakType'];
-        const brokenLevelPrice = ctx['brokenLevelPrice'];
-        const hasProtectedLevel = ctx['hasProtectedLevel'];
-        const rawProtPrice = ctx['protectedLevelPrice'];
-        const pbFromLowValid = ctx['pbFromLowValid'];
-        const pbFromHighValid = ctx['pbFromHighValid'];
-
-        if (breakType !== 'BOS' && breakType !== 'MSS') {
-            throw new Error(`PHL V4 Contract Error: invalid breakType '${String(breakType)}'.`);
-        }
-        if (typeof brokenLevelPrice !== 'number' || !Number.isFinite(brokenLevelPrice) || brokenLevelPrice <= 0) {
-            throw new Error(`PHL V4 Contract Error: invalid brokenLevelPrice '${String(brokenLevelPrice)}'.`);
-        }
-        if (typeof hasProtectedLevel !== 'boolean' ||
-            typeof pbFromLowValid !== 'boolean' ||
-            typeof pbFromHighValid !== 'boolean') {
-            throw new Error('PHL V4 Contract Error: hasProtectedLevel and pullback flags must be strict booleans.');
-        }
-
-        const isBull = rawEv.eventDirection === 'bull';
-        // rawEv.sourceBarIndex from stepPHL is an HTF bar index; require valid anchor mapping
-        const srcAnchor = nextAnchorsMutable[rawEv.sourceBarIndex];
-        if (!srcAnchor) {
-            throw new Error(`PHL V4 State Error: missing HTF-to-chart anchor for sourceBarIndex ${rawEv.sourceBarIndex}.`);
-        }
-        const sourceBarIndex = isBull ? srcAnchor.peakBar : srcAnchor.troughBar;
-        const sourceTimestamp = isBull ? srcAnchor.peakTime : srcAnchor.troughTime;
-
-        let protPrice: number | null = null;
-        let protBarIndex: number | null = null;
-        let protTimestamp: number | null = null;
-
-        const rawOptBar = (ctx as Record<string, unknown>)['protectedLevelBarIndex'];
-        const rawOptTime = (ctx as Record<string, unknown>)['protectedLevelTimestamp'];
-
-        if (hasProtectedLevel) {
-            if (typeof rawProtPrice !== 'number' || !Number.isFinite(rawProtPrice) || rawProtPrice <= 0) {
-                throw new Error('PHL V4 Contract Error: hasProtectedLevel=true requires finite positive protectedLevelPrice.');
-            }
-            protPrice = rawProtPrice;
-
-            // Optional protectedLevelBarIndex/Timestamp, if present on ctx, are already in 1m chart coordinates
-            if (rawOptBar !== undefined && rawOptBar !== null) {
-                if (typeof rawOptBar !== 'number' || !Number.isSafeInteger(rawOptBar) || rawOptBar < 0 || rawOptBar > confirmChartBarIndex) {
-                    throw new Error(`PHL V4 Contract Error: invalid chart protectedLevelBarIndex '${String(rawOptBar)}'.`);
-                }
-                protBarIndex = rawOptBar;
-            }
-            if (rawOptTime !== undefined && rawOptTime !== null) {
-                if (typeof rawOptTime !== 'number' || !Number.isSafeInteger(rawOptTime) || rawOptTime <= 0 || rawOptTime > confirmChartTimestamp) {
-                    throw new Error(`PHL V4 Contract Error: invalid protectedLevelTimestamp '${String(rawOptTime)}'.`);
-                }
-                protTimestamp = rawOptTime;
-            }
-
-            if (protBarIndex === null || protTimestamp === null) {
-                const stepSlot = isBull ? step.activeProtectedLow : step.activeProtectedHigh;
-                const mappedProt = isBull ? mapLowSlot(stepSlot) : mapHighSlot(stepSlot);
-                // Fallback to stepSlot (HTF index mapped to chart coords) only when price & optional coords match identically
-                if (stepSlot !== null &&
-                    mappedProt !== null &&
-                    stepSlot.price === protPrice &&
-                    (protBarIndex === null || protBarIndex === mappedProt.barIndex) &&
-                    (protTimestamp === null || protTimestamp === mappedProt.time)) {
-                    protBarIndex = protBarIndex ?? mappedProt.barIndex;
-                    protTimestamp = protTimestamp ?? mappedProt.time;
-                }
-            }
-        } else {
-            // Frozen stepPHL emits 0 sentinel when hasProtectedLevel=false; V4 normalizes output to null
-            if ((rawProtPrice !== undefined && rawProtPrice !== null && rawProtPrice !== 0) ||
-                (rawOptBar !== undefined && rawOptBar !== null) ||
-                (rawOptTime !== undefined && rawOptTime !== null)) {
-                throw new Error('PHL V4 Contract Error: hasProtectedLevel=false must not carry non-zero protected-level metadata.');
-            }
-        }
-
-        const distToProtectedAtr =
-            hasProtectedLevel && protPrice !== null && atr14Valid
-                ? (isBull
-                    ? (completedBucket.close - protPrice) / effectiveAtr14!
-                    : (protPrice - completedBucket.close) / effectiveAtr14!)
-                : null;
-
-        const eventDiscriminator = [
-            config.symbol,
-            config.baseTimeframe,
-            config.phlTimeframe,
-            breakType,
-            rawEv.eventDirection,
-            sourceTimestamp,
-            confirmChartTimestamp
-        ].join(':');
-
-        outEvents.push(
-            Object.freeze({
-                strategyId: 'PHL_BOS_MSS' as const,
-                strategyVersion: PHL_V4_TEACHER_VERSION,
-                symbol: config.symbol,
-                timeframe: config.baseTimeframe,
-                phlTimeframe: config.phlTimeframe,
-                eventType: rawEv.eventType as PHLV4TeacherEvent['eventType'],
-                eventDirection: rawEv.eventDirection,
-                eventDiscriminator,
-                sourceBarIndex,
-                sourceTimestamp,
-                confirmationBarIndex: confirmChartBarIndex,
-                confirmationTimestamp: confirmChartTimestamp,
-                structuralContext: Object.freeze({
-                    phlTimeframe: config.phlTimeframe,
-                    breakType,
-                    brokenLevelPrice,
-                    hasProtectedLevel,
-                    protectedLevelPrice: protPrice,
-                    protectedLevelBarIndex: protBarIndex,
-                    protectedLevelTimestamp: protTimestamp,
-                    atr14Valid,
-                    distToProtectedAtr,
-                    pbFromLowValid,
-                    pbFromHighValid
-                })
-            })
-        );
-    }
+    const anchorKeys = Object.keys(anchors).map(Number).sort((a, b) => b - a);
+    for (const oldIdx of anchorKeys.slice(128)) delete anchors[oldIdx];
 
     const strictState = isBucketDiscontinuity
         ? createInitialStrictCbcPhlStandaloneState(prevState.strictState.zoneSeq)
         : cloneStrictCbcPhlStandaloneState(prevState.strictState);
-    const strictSubs = splitLarge5mCandleInto3Synth({
+    const transitions: StrictCbcPhlTransition[] = [];
+    const events: PHLV4TeacherEvent[] = [];
+    let confirmedPivotHigh: PHLPivotSlot | null = null;
+    let confirmedPivotLow: PHLPivotSlot | null = null;
+    const subCandles = splitLarge5mCandleInto3Synth({
         time: completedBucket.bucketStart,
         open: completedBucket.open,
         high: completedBucket.high,
@@ -1284,9 +1119,9 @@ function stepCompletedPHLBucket(
         troughChartTime: completedBucket.troughChartTime,
         splitMode: config.largeCandleSplit
     });
-    outEvents.splice(0, outEvents.length);
-    for (const sub of strictSubs) {
-        const strictRes = stepStrictCbcPhlSubBar({
+
+    for (const sub of subCandles) {
+        const result = stepStrictCbcPhlSubBar({
             st: strictState,
             sub,
             chartBarIdx: confirmChartBarIndex,
@@ -1296,74 +1131,83 @@ function stepCompletedPHLBucket(
             useValidPullbacks: config.useValidPullbacks,
             symbol: config.symbol
         });
-        if (strictRes.phlCreatedInfo) {
-            const info = strictRes.phlCreatedInfo;
-            const isBull = info.dir === 1;
-            const eventType: PHLV4TeacherEvent['eventType'] =
-                info.breakType === 'BOS'
-                    ? (isBull ? 'PHL_BOS_BULL' : 'PHL_BOS_BEAR')
-                    : (isBull ? 'PHL_MSS_BULL' : 'PHL_MSS_BEAR');
-            outEvents.push(Object.freeze({
-                strategyId: 'PHL_BOS_MSS',
-                strategyVersion: PHL_V4_TEACHER_VERSION,
-                symbol: config.symbol,
-                timeframe: config.baseTimeframe,
-                phlTimeframe: config.phlTimeframe,
-                eventType,
-                eventDirection: isBull ? 'bull' : 'bear',
-                eventDiscriminator: info.zoneId,
-                sourceBarIndex: info.sourceBar,
-                sourceTimestamp: info.sourceTime,
-                confirmationBarIndex: confirmChartBarIndex,
-                confirmationTimestamp: confirmChartTimestamp,
-                structuralContext: Object.freeze({
-                    phlTimeframe: config.phlTimeframe,
-                    breakType: info.breakType,
-                    brokenLevelPrice: info.brokenPrice,
-                    hasProtectedLevel: true,
-                    protectedLevelPrice: info.protPrice,
-                    protectedLevelBarIndex: info.protBar,
-                    protectedLevelTimestamp: info.protTime,
-                    atr14Valid,
-                    distToProtectedAtr: atr14Valid
-                        ? (isBull ? completedBucket.close - info.protPrice : info.protPrice - completedBucket.close) / effectiveAtr14!
-                        : null,
-                    pbFromLowValid: strictState.pbFromLow.valid,
-                    pbFromHighValid: strictState.pbFromHigh.valid
-                })
-            }));
+        if (result.confirmedPivot) {
+            const pivot = Object.freeze({
+                price: result.confirmedPivot.price,
+                barIndex: result.confirmedPivot.barIndex,
+                time: result.confirmedPivot.time
+            });
+            if (result.confirmedPivot.type === 'high') confirmedPivotHigh = pivot;
+            else confirmedPivotLow = pivot;
         }
+        transitions.push(Object.freeze({
+            terminated: result.phlTerminated,
+            created: result.phlCreatedInfo
+        }));
+
+        const info = result.phlCreatedInfo;
+        if (!info) continue;
+        const isBull = info.dir === 1;
+        const eventType: PHLV4TeacherEvent['eventType'] = info.breakType === 'BOS'
+            ? (isBull ? 'PHL_BOS_BULL' : 'PHL_BOS_BEAR')
+            : (isBull ? 'PHL_MSS_BULL' : 'PHL_MSS_BEAR');
+        const atr14Valid = effectiveAtr14 !== null && Number.isFinite(effectiveAtr14) && effectiveAtr14 > 0;
+        events.push(Object.freeze({
+            strategyId: 'PHL_BOS_MSS',
+            strategyVersion: PHL_V4_TEACHER_VERSION,
+            symbol: config.symbol,
+            timeframe: config.baseTimeframe,
+            phlTimeframe: config.phlTimeframe,
+            eventType,
+            eventDirection: isBull ? 'bull' : 'bear',
+            eventDiscriminator: info.zoneId,
+            sourceBarIndex: info.sourceBar,
+            sourceTimestamp: info.sourceTime,
+            confirmationBarIndex: confirmChartBarIndex,
+            confirmationTimestamp: confirmChartTimestamp,
+            structuralContext: Object.freeze({
+                phlTimeframe: config.phlTimeframe,
+                breakType: info.breakType,
+                brokenLevelPrice: info.brokenPrice,
+                hasProtectedLevel: true,
+                protectedLevelPrice: info.protPrice,
+                protectedLevelBarIndex: info.protBar,
+                protectedLevelTimestamp: info.protTime,
+                atr14Valid,
+                distToProtectedAtr: atr14Valid
+                    ? (isBull
+                        ? completedBucket.close - info.protPrice
+                        : info.protPrice - completedBucket.close) / effectiveAtr14!
+                    : null,
+                pbFromLowValid: strictState.pbFromLow.valid,
+                pbFromHighValid: strictState.pbFromHigh.valid
+            })
+        }));
     }
 
-    const keepMinIndices: number[] = [];
-    if (nextPhl.window.length > 0) keepMinIndices.push(nextPhl.window[0].barIndex);
-    if (nextPhl.ph) keepMinIndices.push(nextPhl.ph.barIndex);
-    if (nextPhl.pl) keepMinIndices.push(nextPhl.pl.barIndex);
-    if (nextPhl.trackHighIdx !== null) keepMinIndices.push(nextPhl.trackHighIdx);
-    if (nextPhl.trackLowIdx !== null) keepMinIndices.push(nextPhl.trackLowIdx);
-    if (nextPhl.lastHighIdx !== null) keepMinIndices.push(nextPhl.lastHighIdx);
-    if (nextPhl.lastLowIdx !== null) keepMinIndices.push(nextPhl.lastLowIdx);
-    const minKeep = keepMinIndices.length > 0 ? Math.min(...keepMinIndices) : htfIdx;
-    for (const k of Object.keys(nextAnchorsMutable)) {
-        if (Number(k) < minKeep) delete nextAnchorsMutable[Number(k)];
-    }
-
+    const phlState = Object.freeze({
+        ...createInitialPHLState(),
+        bull: strictState.bull
+    });
+    const nextState: PHLV4State = Object.freeze({
+        stateVersion: 2,
+        phlState,
+        htfAtrState,
+        prevHtfClose,
+        htfBarIndex: htfIdx + 1,
+        htfBarAnchors: Object.freeze(anchors),
+        formingBucket: null,
+        lastProcessedTimestamp: confirmChartTimestamp,
+        lastProcessedBarIndex: confirmChartBarIndex,
+        strictState,
+        lastCompletedNativeClose: completedBucket.close,
+        strictTransitions: Object.freeze(transitions)
+    });
     return {
-        nextState: Object.freeze({
-            stateVersion: 2 as const,
-            phlState: nextPhl,
-            htfAtrState: nextHtfAtrState,
-            prevHtfClose: nextPrevHtfClose,
-            htfBarIndex: htfIdx + 1,
-            htfBarAnchors: Object.freeze(nextAnchorsMutable),
-            formingBucket: null,
-            lastProcessedTimestamp: confirmChartTimestamp,
-            lastProcessedBarIndex: confirmChartBarIndex,
-            strictState
-        }),
-        events: Object.freeze(outEvents),
-        confirmedPivotHigh: mapHighSlot(step.confirmedPivotHigh),
-        confirmedPivotLow: mapLowSlot(step.confirmedPivotLow)
+        nextState,
+        events: Object.freeze(events),
+        confirmedPivotHigh,
+        confirmedPivotLow
     };
 }
 
@@ -1500,7 +1344,8 @@ export function stepPHLV4(
                 ...workingState,
                 formingBucket: activeBucket,
                 lastProcessedTimestamp: candle.time,
-                lastProcessedBarIndex: barIndex
+                lastProcessedBarIndex: barIndex,
+                strictTransitions: Object.freeze([])
             }),
             events: Object.freeze([]),
             confirmedPivotHigh: null,
@@ -1525,7 +1370,7 @@ export function createDefaultPHLV4MultiConfigs(
     baseTimeframe: string,
     baseIntervalMs: number,
     timeframes: readonly PHLTimeframe[] = V4_PHL_TIMEFRAMES,
-    options?: { pivotStrength?: number; useValidPullbacks?: boolean; extraValidPullbacks?: boolean; largeCandleSplit?: 'Off' | '0.40% (Synth3)' | '1.00% (Synth3)' }
+    options?: { useValidPullbacks?: boolean; extraValidPullbacks?: boolean; largeCandleSplit?: 'Off' | '0.40% (Synth3)' | '1.00% (Synth3)' }
 ): PHLV4Config[] {
     if (!Array.isArray(timeframes) || timeframes.length === 0) {
         throw new Error('PHL V4 Multi Config Error: timeframes must be a non-empty array of 1m/3m/5m.');
@@ -1665,6 +1510,7 @@ export interface V5PHLActiveZoneView {
 
 export interface V5PHLLegContext {
     readonly currentPhlLegId: string | null;
+    readonly currentPhlLegStartBar?: number | null;
     readonly previousPhlLegId: string | null;
     readonly phlLegBoundaryTriggered: boolean;
     readonly boundaryEventType:
@@ -1692,10 +1538,9 @@ export function createDefaultV5PHLMultiConfigs(
     baseTimeframe: string,
     baseIntervalMs: number,
     timeframes: readonly V5ZoneTimeframe[] = V5_PHL_TIMEFRAMES,
-    options?: { pivotStrength?: number; useValidPullbacks?: boolean; extraValidPullbacks?: boolean; largeCandleSplit?: 'Off' | '0.40% (Synth3)' | '1.00% (Synth3)' }
+    options?: { useValidPullbacks?: boolean; extraValidPullbacks?: boolean; largeCandleSplit?: 'Off' | '0.40% (Synth3)' | '1.00% (Synth3)' }
 ): PHLV4Config[] {
     return createDefaultPHLV4MultiConfigs(symbol, baseTimeframe, baseIntervalMs, timeframes, {
-        pivotStrength: options?.pivotStrength ?? 8,
         useValidPullbacks: options?.useValidPullbacks ?? true,
         extraValidPullbacks: options?.extraValidPullbacks ?? false,
         largeCandleSplit: options?.largeCandleSplit ?? '0.40% (Synth3)'
@@ -1853,8 +1698,7 @@ export function assertV5PHLStateConsistency(state: V5PHLState, config: PHLV4Conf
             createdSourceTimestamp: z.createdSourceTimestamp,
             createdConfirmationTimestamp: z.createdConfirmationTimestamp
         });
-        const strictZoneId = z.zoneId.startsWith('CBC_PHL_');
-        if (!strictZoneId && z.zoneId !== expectedZoneId) {
+        if (z.zoneId !== expectedZoneId) {
             throw new Error(`V5 PHL Consistency Error: zoneId '${z.zoneId}' !== canonical '${expectedZoneId}'.`);
         }
 
@@ -2056,6 +1900,7 @@ export function buildV5PHLLegContext(
 
     return Object.freeze({
         currentPhlLegId: nextActiveLegId,
+        currentPhlLegStartBar: nextActiveZones[0]?.createdBaseBarIndex ?? null,
         previousPhlLegId: prevActiveLegId,
         phlLegBoundaryTriggered: boundaryEventType !== null,
         boundaryEventType
@@ -2141,47 +1986,52 @@ export function stepPHLV5(
     }
 
     const nativeBucketCompleted = nextPhl.htfBarIndex > prevPhl.htfBarIndex;
-    const completedNativeClose = nativeBucketCompleted && nextPhl.phlState.window.length > 0
-        ? nextPhl.phlState.window[nextPhl.phlState.window.length - 1].close
-        : null;
+    const completedNativeClose = nativeBucketCompleted ? nextPhl.lastCompletedNativeClose : null;
 
     let survivingZones: V5PHLActiveZone[] = [...state.activeZones];
 
     // 3. Structural invalidation (BROKEN) & creation/supersession ONLY on completed native-timeframe candles
     if (nativeBucketCompleted && completedNativeClose !== null) {
-        // 3a. Evaluate BROKEN FIRST (close past protected boundary always produces BROKEN, never SUPERSEDED)
-        const notBroken: V5PHLActiveZone[] = [];
-        for (const z of survivingZones) {
-            const brokeStructurally = z.zoneDirection === 'bull'
-                ? completedNativeClose < z.zoneBot
-                : completedNativeClose > z.zoneTop;
-
-            if (brokeStructurally) {
-                if (z.zoneDirection === 'bull') brokenBuyCount++;
+        const transitions = nextPhl.strictTransitions;
+        for (let i = 0; i < transitions.length; i++) {
+            const transition = transitions[i];
+            const ended = transition.terminated;
+            if (!ended) continue;
+            const zoneIndex = survivingZones.findIndex((zone) => zone.zoneId === ended.zoneId);
+            if (zoneIndex < 0) continue;
+            const [zone] = survivingZones.splice(zoneIndex, 1);
+            const eventType = ended.status;
+            if (eventType === 'BROKEN') {
+                if (zone.zoneDirection === 'bull') brokenBuyCount++;
                 else brokenSellCount++;
-
-                lifecycleEvents.push(buildV5PHLLifecycleEvent({
-                    zone: z,
-                    eventType: 'BROKEN',
-                    zoneActivity: 'BROKEN',
-                    eventDirection: z.zoneDirection === 'bull' ? 'bear' : 'bull',
-                    retestCount: z.retestCount,
-                    retestEpisodeId: null,
-                    barIndex,
-                    completedNativeCount: nextPhl.htfBarIndex,
-                    candle,
-                    effectiveAtr14,
-                    touchExtremePrice: null,
-                    eventClosePrice: completedNativeClose,
-                    supersededByZoneId: null
-                }));
             } else {
-                notBroken.push(z);
+                supersededCount++;
             }
+            const replacementId = eventType === 'SUPERSEDED'
+                ? transition.created?.zoneId ??
+                    transitions.slice(i + 1).find((candidate) => candidate.created)?.created?.zoneId ??
+                    null
+                : null;
+            lifecycleEvents.push(buildV5PHLLifecycleEvent({
+                zone,
+                eventType,
+                zoneActivity: eventType,
+                eventDirection: eventType === 'BROKEN'
+                    ? (zone.zoneDirection === 'bull' ? 'bear' : 'bull')
+                    : null,
+                retestCount: zone.retestCount,
+                retestEpisodeId: null,
+                barIndex,
+                completedNativeCount: nextPhl.htfBarIndex,
+                candle,
+                effectiveAtr14,
+                touchExtremePrice: null,
+                eventClosePrice: completedNativeClose,
+                supersededByZoneId: replacementId
+            }));
         }
-        survivingZones = notBroken;
 
-        // 3b. Evaluate newly created PHL directional entry zone from canonical BOS/MSS
+        // Create lifecycle records from the same ordered StrictCBC transition results.
         for (const ev of stepRes.events) {
             const ctx = ev.structuralContext;
             if (!ctx.hasProtectedLevel ||
@@ -2212,26 +2062,6 @@ export function stepPHLV5(
                     createdConfirmationTimestamp: ev.confirmationTimestamp
                 });
 
-            // Any non-broken prior zone on this same timeframe is SUPERSEDED by the new zone
-            for (const oldZ of survivingZones) {
-                supersededCount++;
-                lifecycleEvents.push(buildV5PHLLifecycleEvent({
-                    zone: oldZ,
-                    eventType: 'SUPERSEDED',
-                    zoneActivity: 'SUPERSEDED',
-                    eventDirection: null,
-                    retestCount: oldZ.retestCount,
-                    retestEpisodeId: null,
-                    barIndex,
-                    completedNativeCount: nextPhl.htfBarIndex,
-                    candle,
-                    effectiveAtr14,
-                    touchExtremePrice: null,
-                    eventClosePrice: completedNativeClose,
-                    supersededByZoneId: newZoneId
-                }));
-            }
-
             const newZone: V5PHLActiveZone = Object.freeze({
                 zoneId: newZoneId,
                 symbol: config.symbol,
@@ -2258,7 +2088,25 @@ export function stepPHLV5(
                 lastRetestBaseBarIndex: -1
             });
 
-            survivingZones = [newZone];
+            for (const oldZone of survivingZones) {
+                supersededCount++;
+                lifecycleEvents.push(buildV5PHLLifecycleEvent({
+                    zone: oldZone,
+                    eventType: 'SUPERSEDED',
+                    zoneActivity: 'SUPERSEDED',
+                    eventDirection: null,
+                    retestCount: oldZone.retestCount,
+                    retestEpisodeId: null,
+                    barIndex,
+                    completedNativeCount: nextPhl.htfBarIndex,
+                    candle,
+                    effectiveAtr14,
+                    touchExtremePrice: null,
+                    eventClosePrice: completedNativeClose,
+                    supersededByZoneId: newZoneId
+                }));
+            }
+            survivingZones = [];
             lifecycleEvents.push(buildV5PHLLifecycleEvent({
                 zone: newZone,
                 eventType: 'CREATED',
@@ -2274,6 +2122,45 @@ export function stepPHLV5(
                 eventClosePrice: completedNativeClose,
                 supersededByZoneId: null
             }));
+
+            const createdTransitionIndex = transitions.findIndex(
+                (transition) => transition.created?.zoneId === newZoneId
+            );
+            const endedTransition = createdTransitionIndex < 0
+                ? undefined
+                : transitions.slice(createdTransitionIndex + 1)
+                    .find((transition) => transition.terminated?.zoneId === newZoneId)?.terminated;
+            if (endedTransition) {
+                if (endedTransition.status === 'BROKEN') {
+                    if (newZone.zoneDirection === 'bull') brokenBuyCount++;
+                    else brokenSellCount++;
+                } else {
+                    supersededCount++;
+                }
+                const replacementId = endedTransition.status === 'SUPERSEDED'
+                    ? transitions.slice(createdTransitionIndex + 1)
+                        .find((transition) => transition.created)?.created?.zoneId ?? null
+                    : null;
+                lifecycleEvents.push(buildV5PHLLifecycleEvent({
+                    zone: newZone,
+                    eventType: endedTransition.status,
+                    zoneActivity: endedTransition.status,
+                    eventDirection: endedTransition.status === 'BROKEN'
+                        ? (newZone.zoneDirection === 'bull' ? 'bear' : 'bull')
+                        : null,
+                    retestCount: newZone.retestCount,
+                    retestEpisodeId: null,
+                    barIndex,
+                    completedNativeCount: nextPhl.htfBarIndex,
+                    candle,
+                    effectiveAtr14,
+                    touchExtremePrice: null,
+                    eventClosePrice: completedNativeClose,
+                    supersededByZoneId: replacementId
+                }));
+            } else {
+                survivingZones = [newZone];
+            }
         }
     }
 

@@ -29,7 +29,7 @@ import {
     V5_1_MITIGATION_THRESHOLD,
     V5_1_MODEL_INPUT_SCHEMA_VERSION,
     V5_1_REPRESENTATION_SCHEMA_VERSION,
-    V5_1_TEACHER_VERSION,
+    V5_2_TEACHER_VERSION,
     V5_1_ZONE_SUMMARY_SCHEMA_VERSION,
     validateV51ManifestCompatibility
 } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
@@ -229,7 +229,7 @@ async function verifyTeacherChartArtifactParity(
                     case 'GAP_RESET':
                     case 'EVICTED': {
                         const ez = teacherPhlById.get(ev.zoneId); assert(ez !== undefined, `Teacher PHL terminal missing CREATED ${ev.zoneId}`);
-                        ez.status = ev.eventType; ez.endBar = i;
+                        ez.status = ev.eventType; ez.endBar = ev.eventType === 'GAP_RESET' ? Math.max(ez.startBar, i - 1) : i;
                         break;
                     }
                     case 'LEG_ENDED':
@@ -333,7 +333,7 @@ async function verifyTeacherChartArtifactParity(
         // PHL Chart <-> Teacher <-> CSV
         const phlInd = new ProtectedHighsLowsIndicator();
         phlInd.currentSymbol = 'SOLUSDT';
-        phlInd.updateParams({ timeframe: tf === '1m' ? 'Current' : tf, phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: 'Off', pivotStrength: 8, showEntryZones: true });
+        phlInd.updateParams({ timeframe: tf === '1m' ? 'Current' : tf, phlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)', showEntryZones: true });
         phlInd.calculate(ds);
         const chartPhlById = new Map<string, (typeof phlInd.entryZones)[number]>();
         for (const cz of phlInd.entryZones) {
@@ -352,9 +352,9 @@ async function verifyTeacherChartArtifactParity(
         const dtfxInd = new DTFXStrictCBCIndicator();
         dtfxInd.updateParams({
             timeframe: tf === '1m' ? 'Current' : tf, dispAll: true,
-            v5PhlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: 'Off',
+            v5PhlPivotEngine: 'StrictCBC (PB)', largeCandleSplit: '0.40% (Synth3)',
             v5ExtendUntilBroken: true, v5EnableBodyMitigation: true,
-            v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs', v5PhlPivotStrength: 8
+            v5PhlBoundingTf: 'Matched', v5PhlLegHistoryMode: 'All Legs'
         });
         dtfxInd.calculate(ds);
 
@@ -470,8 +470,8 @@ export async function runPhaseFV51IntegrationAcceptanceTests(): Promise<boolean>
         await verifyTeacherChartArtifactParity(wave.slice(0, 1500), true, dt, false);
     });
 
-    await runTest('F2. Gapped (2-bar gap @ 800) independent teacher-chart-artifact parity (1m/3m/5m)', async () => {
-        const gapped = [...wave.slice(0, 800), ...wave.slice(802, 1500)];
+    await runTest('F2. Gapped (2-bar gap @ 540) independent teacher-chart-artifact parity (1m/3m/5m)', async () => {
+        const gapped = [...wave.slice(0, 540), ...wave.slice(542, 1500)];
         await verifyTeacherChartArtifactParity(gapped, false, dt, false);
     });
 
@@ -605,7 +605,7 @@ export async function runPhaseFV51IntegrationAcceptanceTests(): Promise<boolean>
                 man.modelInputSchemaVersion === V5_1_MODEL_INPUT_SCHEMA_VERSION &&
                 man.lifecycleSchemaVersion === V5_1_LIFECYCLE_SCHEMA_VERSION &&
                 man.zoneSummarySchemaVersion === V5_1_ZONE_SUMMARY_SCHEMA_VERSION &&
-                man.teacherVersion === V5_1_TEACHER_VERSION &&
+                man.teacherVersion === V5_2_TEACHER_VERSION &&
                 part.auditStatus === 'FULL_ARTIFACT_AUDIT_PASSED' &&
                 man.exportAccounting.actualFileRowCounts[part.fileNames.continuousFileName] === expCount,
                 'Manifest version/config/dateRange/count/audit mismatch');
