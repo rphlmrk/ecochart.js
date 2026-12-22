@@ -18,332 +18,33 @@ import { TimeAxisRenderer } from './renderer/TimeAxisRenderer';
 import { favoritesManager } from './data/FavoritesManager';
 import { DataWorkerClient } from './workers/DataWorkerClient';
 import { TimeframeResampler } from './data/TimeframeResampler';
-import type { RawSourceTimestampBounds } from './indicators/mlr1/dataset/ObservationBackbone';
 import { INDICATOR_CATALOG } from './indicators/IndicatorCatalog';
-import { CausalTeacherIndicator } from './indicators/CausalTeacherIndicator';
 export { alertManager } from './alerts/AlertManager';
-import { AIExporter } from './data/AIExporter';
-import {
-    exportDynamicTeacherBrowserToFolderOrOpfs,
-    exportDynamicTeacherToSinks
-} from './data/DynamicTeacherExporter';
-import { getV51FileNames } from './indicators/mlr1/pipeline/V5CsvSerializer';
-import {
-    StreamingDatasetExporter,
-    exportV51BrowserToFolderOrOpfs,
-    exportV51SplitToSinks,
-    exportV51ToFolderOrOpfs
-} from './data/StreamingDatasetExporter';
-import type { StreamingSink } from './data/StreamingDatasetExporter';
-export {
-    AIExporter,
-    StreamingDatasetExporter,
-    exportDynamicTeacherBrowserToFolderOrOpfs,
-    exportDynamicTeacherToSinks,
-    exportV51SplitToSinks,
-    exportV51ToFolderOrOpfs
-};
-
-export async function exportV51SplitToFolderOrOpfs(params: {
-    readonly rawCandleBuffer: Float64Array;
-    readonly symbol: string;
-    readonly interval: string;
-    readonly intervalMs: number;
-    readonly splitTimestampInclusive: number;
-    readonly rootDirHandle?: any;
-    readonly discoveryFolderName?: string;
-    readonly holdoutFolderName?: string;
-    readonly holdoutWarmupMode?: 'CAUSALLY_WARMED' | 'COLD_START';
-    readonly maxWarmupCandles?: number;
-    readonly include3m5mMtf?: boolean;
-    readonly requireContiguous?: boolean;
-    readonly requireFullAudit?: boolean;
-    readonly requirePositiveWarmup?: boolean;
-    readonly buildTimestamp?: number;
-    readonly onProgress?: (pct: number, detail: string) => void;
-    readonly sourceTimestampBounds?: RawSourceTimestampBounds;
-    readonly signal?: AbortSignal;
-}): Promise<{
-    readonly result: Awaited<ReturnType<typeof exportV51SplitToSinks>>;
-    readonly destinationType: 'directory_picker' | 'opfs';
-    readonly discoveryFolderName: string;
-    readonly holdoutFolderName: string;
-}> {
-    const requirePositiveWarmup = params.requirePositiveWarmup ?? true;
-    const executionId =
-        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
-            ? crypto.randomUUID()
-            : `${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-    const discoveryFolderName = params.discoveryFolderName ?? `MLR1_${params.symbol}_${params.interval}_V5_1_Discovery_${executionId}`;
-    const holdoutFolderName = params.holdoutFolderName ?? `MLR1_${params.symbol}_${params.interval}_V5_1_Holdout_${executionId}`;
-
-    let parentHandle: any;
-    let destinationType: 'directory_picker' | 'opfs';
-    if (params.rootDirHandle) {
-        parentHandle = params.rootDirHandle;
-        destinationType = 'directory_picker';
-    } else if (StreamingDatasetExporter.isOpfsSupported()) {
-        parentHandle = await navigator.storage.getDirectory();
-        destinationType = 'opfs';
-    } else {
-        throw new Error('Neither File System Access API nor OPFS is supported.');
-    }
-
-    const discoveryHandle = await parentHandle.getDirectoryHandle(discoveryFolderName, { create: true });
-    const holdoutHandle = await parentHandle.getDirectoryHandle(holdoutFolderName, { create: true });
-
-    const makeSink = (folderHandle: any, locationKey: string): StreamingSink => {
-        const writableMap = new Map<string, any>();
-        return {
-            getLocationKey: () => locationKey,
-            openFile: async (fileName: string) => {
-                const fileHandle = await folderHandle.getFileHandle(fileName, { create: true });
-                writableMap.set(fileName, await fileHandle.createWritable());
-            },
-            writeChunk: async (fileName: string, data: Uint8Array) => {
-                const writable = writableMap.get(fileName);
-                if (!writable) throw new Error(`V5.1 Sink Error: '${fileName}' is not open.`);
-                await writable.write(data);
-            },
-            closeFile: async (fileName: string) => {
-                const writable = writableMap.get(fileName);
-                if (!writable) return;
-                try {
-                    await writable.close();
-                } catch (closeErr) {
-                    try { await writable.abort(); } catch { }
-                    throw closeErr;
-                } finally {
-                    writableMap.delete(fileName);
-                }
-            },
-            readFile: async (fileName: string) => {
-                const fileHandle = await folderHandle.getFileHandle(fileName);
-                return await (await fileHandle.getFile()).text();
-            },
-            deleteFile: async (fileName: string) => {
-                const writable = writableMap.get(fileName);
-                if (writable) {
-                    writableMap.delete(fileName);
-                    try { await writable.abort(); } catch { }
-                }
-                try {
-                    await folderHandle.removeEntry(fileName);
-                } catch (e: any) {
-                    if (e?.name !== 'NotFoundError') throw e;
-                }
-            },
-            isSameDirectory: async (other: StreamingSink) => {
-                return typeof other.getLocationKey === 'function' &&
-                    other.getLocationKey() === locationKey;
-            }
-        } as StreamingSink;
-    };
-
-    const discoverySink = makeSink(
-        discoveryHandle,
-        `${destinationType}:${discoveryFolderName}`
-    );
-    const holdoutSink = makeSink(
-        holdoutHandle,
-        `${destinationType}:${holdoutFolderName}`
-    );
-
-    const includeMtf = params.include3m5mMtf ?? true;
-    const warmupMode = params.holdoutWarmupMode ?? 'CAUSALLY_WARMED';
-    const maxWarmup = params.maxWarmupCandles ?? 1050;
-    let discoveryEndIndex = -1;
-    for (let i = 0; i < params.rawCandleBuffer.length / 6; i++) {
-        const ts = params.rawCandleBuffer[i * 6];
-        if (ts <= params.splitTimestampInclusive) discoveryEndIndex = i;
-    }
-    if (discoveryEndIndex < 0) {
-        throw new Error('V5.1 Production Holdout Guard: splitTimestamp has no Discovery candle.');
-    }
-    let warmStartIndex = discoveryEndIndex + 1;
-    if (warmupMode === 'CAUSALLY_WARMED' && maxWarmup > 0) {
-        warmStartIndex = Math.max(0, discoveryEndIndex + 1 - maxWarmup);
-        if (includeMtf) {
-            let alignedIndex = warmStartIndex;
-            while (alignedIndex <= discoveryEndIndex &&
-                params.rawCandleBuffer[alignedIndex * 6] % 900_000 !== 0) {
-                alignedIndex++;
-            }
-            warmStartIndex = alignedIndex <= discoveryEndIndex ? alignedIndex : discoveryEndIndex + 1;
-        }
-    }
-    const warmupCandleCount = warmupMode === 'CAUSALLY_WARMED' && maxWarmup > 0
-        ? Math.max(0, discoveryEndIndex + 1 - warmStartIndex)
-        : 0;
-    const warmupContract = warmupCandleCount > 0 ? 'FEATURE_MTF_ONLY' : 'NONE';
-
-    let result: Awaited<ReturnType<typeof exportV51SplitToSinks>>;
-    try {
-        result = await exportV51SplitToSinks({
-            rawCandleBuffer: params.rawCandleBuffer,
-            symbol: params.symbol,
-            interval: params.interval,
-            intervalMs: params.intervalMs,
-            splitTimestampInclusive: params.splitTimestampInclusive,
-            discoverySink,
-            holdoutSink,
-            holdoutWarmupMode: params.holdoutWarmupMode,
-            maxWarmupCandles: params.maxWarmupCandles,
-            include3m5mMtf: params.include3m5mMtf,
-            requireContiguous: params.requireContiguous,
-            requireFullAudit: params.requireFullAudit,
-            buildTimestamp: params.buildTimestamp,
-            onProgress: params.onProgress,
-            sourceTimestampBounds: params.sourceTimestampBounds,
-            signal: params.signal,
-            onBeforeCommit: requirePositiveWarmup
-                ? async () => {
-                    if (warmupContract !== 'FEATURE_MTF_ONLY' ||
-                        warmupCandleCount <= 0 ||
-                        warmupCandleCount > 1050) {
-                        throw new Error(
-                            'V5.1 Production Holdout Guard: positive warm-up must be FEATURE_MTF_ONLY and contain 1..1050 candles.'
-                        );
-                    }
-                    const warmupStartTimestamp = params.rawCandleBuffer[warmStartIndex * 6];
-                    if (includeMtf && warmupStartTimestamp % 900_000 !== 0) {
-                        throw new Error(
-                            'V5.1 Production Holdout Guard: warm-up start is not aligned to a 900_000 ms UTC boundary.'
-                        );
-                    }
-                }
-                : undefined
-        });
-
-        if (destinationType === 'opfs') {
-            if (typeof document === 'undefined') {
-                throw new Error('V5.1 Split Export requires Chrome/Edge folder picker (DOM unavailable for browser download fallback).');
-            }
-            const fileNames = getV51FileNames(params.symbol, params.interval);
-            const orderedNames = [
-                fileNames.manifestFileName,
-                fileNames.continuousFileName,
-                fileNames.lifecycleFileName,
-                fileNames.dtfxZoneSummaryFileName,
-                fileNames.representationFileName,
-                fileNames.strategyEventsFileName
-            ];
-            const splitTargets: ReadonlyArray<readonly ['Discovery' | 'Holdout', any]> = [
-                ['Discovery', discoveryHandle],
-                ['Holdout', holdoutHandle]
-            ];
-            for (const [splitTag, folderHandle] of splitTargets) {
-                for (const name of orderedNames) {
-                    const fileHandle = await folderHandle.getFileHandle(name);
-                    const diskFile: File = await fileHandle.getFile();
-                    const url = URL.createObjectURL(diskFile);
-                    const anchor = document.createElement('a');
-                    anchor.href = url;
-                    anchor.download = `${splitTag}__${name}`;
-                    document.body.appendChild(anchor);
-                    anchor.click();
-                    setTimeout(() => {
-                        if (anchor.parentNode) document.body.removeChild(anchor);
-                        URL.revokeObjectURL(url);
-                    }, 1500);
-                    await new Promise(resolve => setTimeout(resolve, 250));
-                }
-            }
-            setTimeout(() => {
-                if (typeof parentHandle?.removeEntry === 'function') {
-                    parentHandle.removeEntry(discoveryFolderName, { recursive: true }).catch(() => { });
-                    parentHandle.removeEntry(holdoutFolderName, { recursive: true }).catch(() => { });
-                }
-            }, 10_000);
-        }
-    } catch (err) {
-        if (typeof parentHandle?.removeEntry === 'function') {
-            await parentHandle.removeEntry(discoveryFolderName, { recursive: true }).catch(() => { });
-            await parentHandle.removeEntry(holdoutFolderName, { recursive: true }).catch(() => { });
-        }
-        throw err;
-    }
-
-    return Object.freeze({
-        result,
-        destinationType,
-        discoveryFolderName,
-        holdoutFolderName
-    });
-}
 import { BackgroundDataMiner } from './data/BackgroundDataMiner';
 import { AlertUI } from './alerts/AlertUI';
-export * from './indicators/mlr1/mtf/MTFTypes';
-export * from './indicators/mlr1/mtf/MTFConfig';
-export * from './indicators/mlr1/mtf/MTFState';
-export * from './indicators/mlr1/mtf/MTFAggregator';
-export * from './indicators/mlr1/mtf/MTFFeatureEngine';
-export * from './indicators/mlr1/mtf/MTFAligner';
-export * from './indicators/mlr1/mtf/MTFEngine';
-
-// Milestone 4: Dataset Contracts
-export * from './indicators/mlr1/dataset/DatasetConfig';
-export * from './indicators/mlr1/dataset/DatasetTypes';
-export * from './indicators/mlr1/dataset/DatasetManifest';
-export * from './indicators/mlr1/dataset/DatasetSchema';
-
-// Milestone 4: Backbone & Integrity
-export * from './indicators/mlr1/dataset/ObservationBackbone';
-
-// Milestone 5: Integration Contracts
-export * from './indicators/mlr1/integration/ML1IntegrationTypes';
-import { runPhase1V6AcceptanceTests } from './test/phase1-v6-acceptance';
-import { runPhase2V4MTFAcceptanceTests } from './test/phase2-v4-mtf-acceptance';
-import { runPhase3V4TeachersAcceptanceTests } from './test/phase3-v4-teachers-acceptance';
-import { runPhaseAV5DtfxAcceptanceTests } from './test/phaseA-v5-dtfx-acceptance';
-import { runPhaseBV5PhlAcceptanceTests } from './test/phaseB-v5-phl-acceptance';
-import { runPhaseCV5ChartAcceptanceTests } from './test/phaseC-v5-chart-acceptance';
-import { runPhaseDV5Step3AAcceptanceTests } from './test/phaseD-v5-pipeline-censoring-acceptance';
-import { runPhaseEV51StageAContractAcceptanceTests } from './test/phaseE-v51-stageA-contract-acceptance';
-import { runPhaseAV51MitigationAcceptanceTests } from './test/phaseA-v51-mitigation-acceptance';
-import { runPhaseEV51ExportAcceptanceTests } from './test/phaseE-v51-export-acceptance';
-import { runSequentialVerificationSuites } from './data/VerificationRunner';
-import { runPhaseFV51IntegrationAcceptanceTests } from './test/phaseF-v51-integration-acceptance';
-import { runChronosV52SystemAcceptanceTests } from './test/chronos-v52-system-acceptance';
-import {
-    verifyTeacherIndicatorContract,
-    runTeacherContractVerificationTests
-} from './test/teacher-contract-verifier';
-export {
-    runPhase1V6AcceptanceTests,
-    runPhase2V4MTFAcceptanceTests,
-    runPhase3V4TeachersAcceptanceTests,
-    runPhaseAV5DtfxAcceptanceTests,
-    runPhaseBV5PhlAcceptanceTests,
-    runPhaseCV5ChartAcceptanceTests,
-    runPhaseDV5Step3AAcceptanceTests,
-    runPhaseEV51StageAContractAcceptanceTests,
-    runPhaseAV51MitigationAcceptanceTests,
-    runPhaseEV51ExportAcceptanceTests,
-    runPhaseFV51IntegrationAcceptanceTests,
-    runChronosV52SystemAcceptanceTests,
-    verifyTeacherIndicatorContract,
-    runTeacherContractVerificationTests,
-    runFastVerificationSuites
-};
 export { INDICATOR_CATALOG };
 
 export async function runAllChronosV5VerificationSuites(
     suitesOverride?: ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>
 ): Promise<boolean> {
-    const suites: ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]> = suitesOverride ?? [
-        ['Shared ML1_CONFIG_D features', runPhase1V6AcceptanceTests],
-        ['Shared 3m/5m MTF', runPhase2V4MTFAcceptanceTests],
-        ['Shared PHL/DTFX teachers', runPhase3V4TeachersAcceptanceTests],
-        ['V5 Phase A', runPhaseAV5DtfxAcceptanceTests],
-        ['V5 Phase B', runPhaseBV5PhlAcceptanceTests],
-        ['V5 Step 3A', runPhaseDV5Step3AAcceptanceTests],
-        ['V5.1 Stage A', runPhaseEV51StageAContractAcceptanceTests],
-        ['V5.1 Stage B Part 1', runPhaseAV51MitigationAcceptanceTests],
-        ['V5.1 Stage B Part 2', runPhaseEV51ExportAcceptanceTests],
-        ['V5.1 Stage C (Chart)', runPhaseCV5ChartAcceptanceTests],
-        ['V5.1 Stage D (Integration)', runPhaseFV51IntegrationAcceptanceTests]
-    ];
+    const [{ runSequentialVerificationSuites }, suites] = await Promise.all([
+        import('./data/VerificationRunner'),
+        suitesOverride
+            ? Promise.resolve(suitesOverride)
+            : Promise.resolve([
+                ['Shared ML1_CONFIG_D features', async () => (await import('./test/phase1-v6-acceptance')).runPhase1V6AcceptanceTests()],
+                ['Shared 3m/5m MTF', async () => (await import('./test/phase2-v4-mtf-acceptance')).runPhase2V4MTFAcceptanceTests()],
+                ['Shared PHL/DTFX teachers', async () => (await import('./test/phase3-v4-teachers-acceptance')).runPhase3V4TeachersAcceptanceTests()],
+                ['V5 Phase A', async () => (await import('./test/phaseA-v5-dtfx-acceptance')).runPhaseAV5DtfxAcceptanceTests()],
+                ['V5 Phase B', async () => (await import('./test/phaseB-v5-phl-acceptance')).runPhaseBV5PhlAcceptanceTests()],
+                ['V5 Step 3A', async () => (await import('./test/phaseD-v5-pipeline-censoring-acceptance')).runPhaseDV5Step3AAcceptanceTests()],
+                ['V5.1 Stage A', async () => (await import('./test/phaseE-v51-stageA-contract-acceptance')).runPhaseEV51StageAContractAcceptanceTests()],
+                ['V5.1 Stage B Part 1', async () => (await import('./test/phaseA-v51-mitigation-acceptance')).runPhaseAV51MitigationAcceptanceTests()],
+                ['V5.1 Stage B Part 2', async () => (await import('./test/phaseE-v51-export-acceptance')).runPhaseEV51ExportAcceptanceTests()],
+                ['V5.1 Stage C (Chart)', async () => (await import('./test/phaseC-v5-chart-acceptance')).runPhaseCV5ChartAcceptanceTests()],
+                ['V5.1 Stage D (Integration)', async () => (await import('./test/phaseF-v51-integration-acceptance')).runPhaseFV51IntegrationAcceptanceTests()]
+            ] as ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>)
+    ]);
     const res = await runSequentialVerificationSuites(suites);
     return res.allPassed;
 }
@@ -351,19 +52,24 @@ export async function runAllChronosV5VerificationSuites(
 async function runFastVerificationSuites(
     suitesOverride?: ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>
 ): Promise<boolean> {
-    const suites: ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]> = suitesOverride ?? [
-        ['Teacher Contract (8 Gates)', runTeacherContractVerificationTests],
-        ['Chronos V5.2 System', runChronosV52SystemAcceptanceTests],
-        ['V5 Phase C Chart', runPhaseCV5ChartAcceptanceTests],
-        ['Shared ML1_CONFIG_D features', runPhase1V6AcceptanceTests],
-        ['Shared 3m/5m MTF', runPhase2V4MTFAcceptanceTests],
-        ['Shared PHL/DTFX teachers', runPhase3V4TeachersAcceptanceTests],
-        ['V5 Phase A', runPhaseAV5DtfxAcceptanceTests],
-        ['V5 Phase B', runPhaseBV5PhlAcceptanceTests],
-        ['V5 Step 3A', runPhaseDV5Step3AAcceptanceTests],
-        ['V5.1 Stage A', runPhaseEV51StageAContractAcceptanceTests],
-        ['V5.1 Stage B Part 1', runPhaseAV51MitigationAcceptanceTests]
-    ];
+    const [{ runSequentialVerificationSuites }, suites] = await Promise.all([
+        import('./data/VerificationRunner'),
+        suitesOverride
+            ? Promise.resolve(suitesOverride)
+            : Promise.resolve([
+                ['Teacher Contract (8 Gates)', async () => (await import('./test/teacher-contract-verifier')).runTeacherContractVerificationTests()],
+                ['Chronos V5.2 System', async () => (await import('./test/chronos-v52-system-acceptance')).runChronosV52SystemAcceptanceTests()],
+                ['V5 Phase C Chart', async () => (await import('./test/phaseC-v5-chart-acceptance')).runPhaseCV5ChartAcceptanceTests()],
+                ['Shared ML1_CONFIG_D features', async () => (await import('./test/phase1-v6-acceptance')).runPhase1V6AcceptanceTests()],
+                ['Shared 3m/5m MTF', async () => (await import('./test/phase2-v4-mtf-acceptance')).runPhase2V4MTFAcceptanceTests()],
+                ['Shared PHL/DTFX teachers', async () => (await import('./test/phase3-v4-teachers-acceptance')).runPhase3V4TeachersAcceptanceTests()],
+                ['V5 Phase A', async () => (await import('./test/phaseA-v5-dtfx-acceptance')).runPhaseAV5DtfxAcceptanceTests()],
+                ['V5 Phase B', async () => (await import('./test/phaseB-v5-phl-acceptance')).runPhaseBV5PhlAcceptanceTests()],
+                ['V5 Step 3A', async () => (await import('./test/phaseD-v5-pipeline-censoring-acceptance')).runPhaseDV5Step3AAcceptanceTests()],
+                ['V5.1 Stage A', async () => (await import('./test/phaseE-v51-stageA-contract-acceptance')).runPhaseEV51StageAContractAcceptanceTests()],
+                ['V5.1 Stage B Part 1', async () => (await import('./test/phaseA-v51-mitigation-acceptance')).runPhaseAV51MitigationAcceptanceTests()]
+            ] as ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>)
+    ]);
     const totalStarted = performance.now();
     const timedSuites = suites.map(([name, run]) => [
         name,
@@ -2476,7 +2182,7 @@ export class EcoChart {
             });
         }
 
-        await this.startLiveBinance(this.currentSymbol, this.currentInterval);
+        await this.startLiveBinance(this.currentSymbol, this.currentInterval, true);
         this.updateLegend();
         this.updateControlsLayout();
         this.updateHtfOverlayControl();
@@ -2566,14 +2272,16 @@ export class EcoChart {
         WorkspaceManager.triggerAutoSave();
     }
 
-    public async startLiveBinance(symbol: string, interval: string) {
+    public async startLiveBinance(symbol: string, interval: string, skipLoadDrawings = false) {
         this.currentSymbol = symbol;
         this.renderer.currentSymbol = symbol;
         this.indicatorManager.currentSymbol = symbol;
         this.currentInterval = interval;
         this.renderer.currentInterval = interval;
 
-        await this.drawingManager.loadDrawings(symbol);
+        if (!skipLoadDrawings) {
+            await this.drawingManager.loadDrawings(symbol);
+        }
 
         await this.renderer.init(this.canvas);
 
@@ -4921,9 +4629,7 @@ export class WorkspaceManager {
         const splitDateInput = document.getElementById('ai-split-date') as HTMLInputElement | null;
         const autoSplitNote = document.getElementById('ai-split-auto-note');
         const exportStartLabel = document.getElementById('btn-ai-export-start');
-        const dynamicTeacherEntries = INDICATOR_CATALOG.filter(entry => {
-            return entry.showInPicker && entry.factory() instanceof CausalTeacherIndicator;
-        });
+        const dynamicTeacherEntries = INDICATOR_CATALOG.filter(entry => entry.showInPicker && entry.isCausalTeacher === true);
         if (dynamicTeacherSelect) {
             dynamicTeacherSelect.replaceChildren();
             for (const entry of dynamicTeacherEntries) {
@@ -5034,8 +4740,7 @@ export class WorkspaceManager {
             if (loadingDetail) loadingDetail.textContent = 'Executing shared feature, MTF, teacher, chart, and V5.1 export suites.';
             try {
                 const suitesPassed = await runAllChronosV5VerificationSuites();
-                const chartPassed = runPhaseCV5ChartAcceptanceTests();
-                if (!suitesPassed || !chartPassed) {
+                if (!suitesPassed) {
                     throw new Error('One or more V5.1 verification suites failed.');
                 }
                 if (loadingDetail) loadingDetail.textContent = 'V5.1 verification passed.';
@@ -5113,6 +4818,7 @@ export class WorkspaceManager {
             const fetchStartTimestamp = customStartMs ?? expectedStartOpenTimestamp;
             const fetchEndTimestamp = customEndMs ?? expectedEndOpenTimestamp;
 
+            const { StreamingDatasetExporter } = await import('./data/StreamingDatasetExporter');
             let selectedDirHandle: any = null;
             try {
                 selectedDirHandle = await StreamingDatasetExporter.promptDirectoryHandle();
@@ -5160,6 +4866,7 @@ export class WorkspaceManager {
                     return;
                 }
 
+                const { AIExporter } = await import('./data/AIExporter');
                 if (customStartMs !== undefined && customEndMs !== undefined) {
                     AIExporter.assertCandleBufferWithinBounds(rawCandleBuffer, {
                         startTimestamp: customStartMs,
@@ -5199,6 +4906,7 @@ export class WorkspaceManager {
                         throw new Error('Choose a catalog CausalTeacherIndicator to export.');
                     }
                     if (loadingTitle) loadingTitle.textContent = 'Streaming Dynamic Teacher Export';
+                    const { exportDynamicTeacherBrowserToFolderOrOpfs } = await import('./data/DynamicTeacherExporter');
                     const dynamicResult = await exportDynamicTeacherBrowserToFolderOrOpfs({
                         indicator: teacherType,
                         rawCandleBuffer,
@@ -5251,6 +4959,7 @@ export class WorkspaceManager {
                     }
                     const splitTimestampInclusive = rawCandleBuffer[splitIndex * 6];
                     if (loadingTitle) loadingTitle.textContent = 'Streaming V5.1 Discovery + Holdout';
+                    const { exportV51SplitToFolderOrOpfs } = await import('./data/V51SplitBrowserExporter');
                     const splitResult = await exportV51SplitToFolderOrOpfs({
                         rawCandleBuffer,
                         symbol: exportSymbol,
@@ -5274,6 +4983,7 @@ export class WorkspaceManager {
                     console.info('V5.1 split export complete:', splitResult);
                 } else {
                     if (loadingTitle) loadingTitle.textContent = 'Streaming V5.1 Single Folder';
+                    const { exportV51BrowserToFolderOrOpfs } = await import('./data/StreamingDatasetExporter');
                     const streamResult = await exportV51BrowserToFolderOrOpfs({
                         rawCandleBuffer,
                         symbol: exportSymbol,
@@ -6205,21 +5915,21 @@ export class WorkspaceManager {
         });
 
         window.addEventListener('online', triggerAggressiveWakeup);
-        (window as any).runPhase1V6AcceptanceTests = runPhase1V6AcceptanceTests;
-        (window as any).runPhase2V4MTFAcceptanceTests = runPhase2V4MTFAcceptanceTests;
-        (window as any).runPhase3V4TeachersAcceptanceTests = runPhase3V4TeachersAcceptanceTests;
-        (window as any).runPhaseAV5DtfxAcceptanceTests = runPhaseAV5DtfxAcceptanceTests;
-        (window as any).runPhaseBV5PhlAcceptanceTests = runPhaseBV5PhlAcceptanceTests;
-        (window as any).runPhaseCV5ChartAcceptanceTests = runPhaseCV5ChartAcceptanceTests;
-        (window as any).runPhaseDV5Step3AAcceptanceTests = runPhaseDV5Step3AAcceptanceTests;
-        (window as any).runPhaseEV51StageAContractAcceptanceTests = runPhaseEV51StageAContractAcceptanceTests;
-        (window as any).runPhaseAV51MitigationAcceptanceTests = runPhaseAV51MitigationAcceptanceTests;
-        (window as any).runPhaseEV51ExportAcceptanceTests = runPhaseEV51ExportAcceptanceTests;
-        (window as any).runPhaseFV51IntegrationAcceptanceTests = runPhaseFV51IntegrationAcceptanceTests;
+        (window as any).runPhase1V6AcceptanceTests = async () => (await import('./test/phase1-v6-acceptance')).runPhase1V6AcceptanceTests();
+        (window as any).runPhase2V4MTFAcceptanceTests = async () => (await import('./test/phase2-v4-mtf-acceptance')).runPhase2V4MTFAcceptanceTests();
+        (window as any).runPhase3V4TeachersAcceptanceTests = async () => (await import('./test/phase3-v4-teachers-acceptance')).runPhase3V4TeachersAcceptanceTests();
+        (window as any).runPhaseAV5DtfxAcceptanceTests = async () => (await import('./test/phaseA-v5-dtfx-acceptance')).runPhaseAV5DtfxAcceptanceTests();
+        (window as any).runPhaseBV5PhlAcceptanceTests = async () => (await import('./test/phaseB-v5-phl-acceptance')).runPhaseBV5PhlAcceptanceTests();
+        (window as any).runPhaseCV5ChartAcceptanceTests = async () => (await import('./test/phaseC-v5-chart-acceptance')).runPhaseCV5ChartAcceptanceTests();
+        (window as any).runPhaseDV5Step3AAcceptanceTests = async () => (await import('./test/phaseD-v5-pipeline-censoring-acceptance')).runPhaseDV5Step3AAcceptanceTests();
+        (window as any).runPhaseEV51StageAContractAcceptanceTests = async () => (await import('./test/phaseE-v51-stageA-contract-acceptance')).runPhaseEV51StageAContractAcceptanceTests();
+        (window as any).runPhaseAV51MitigationAcceptanceTests = async () => (await import('./test/phaseA-v51-mitigation-acceptance')).runPhaseAV51MitigationAcceptanceTests();
+        (window as any).runPhaseEV51ExportAcceptanceTests = async () => (await import('./test/phaseE-v51-export-acceptance')).runPhaseEV51ExportAcceptanceTests();
+        (window as any).runPhaseFV51IntegrationAcceptanceTests = async () => (await import('./test/phaseF-v51-integration-acceptance')).runPhaseFV51IntegrationAcceptanceTests();
         (window as any).runAllChronosV5VerificationSuites = runAllChronosV5VerificationSuites;
         (window as any).runFastVerificationSuites = runFastVerificationSuites;
-        (window as any).runChronosV52SystemAcceptanceTests = runChronosV52SystemAcceptanceTests;
-        (window as any).runTeacherContractVerificationTests = runTeacherContractVerificationTests;
-        (window as any).exportV51SplitToFolderOrOpfs = exportV51SplitToFolderOrOpfs;
+        (window as any).runChronosV52SystemAcceptanceTests = async () => (await import('./test/chronos-v52-system-acceptance')).runChronosV52SystemAcceptanceTests();
+        (window as any).runTeacherContractVerificationTests = async () => (await import('./test/teacher-contract-verifier')).runTeacherContractVerificationTests();
+        (window as any).exportV51SplitToFolderOrOpfs = async (params: any) => (await import('./data/V51SplitBrowserExporter')).exportV51SplitToFolderOrOpfs(params);
     }
 }

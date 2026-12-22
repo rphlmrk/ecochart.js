@@ -107,6 +107,7 @@ class MemoryAuditSink implements StreamingSink {
         let off = 0;
         for (const c of arr) { merged.set(c, off); off += c.length; }
         this.files.set(name, this.decoder.decode(merged));
+        this.chunks.delete(name);
     }
     public async readFile(name: string): Promise<string> {
         if (this.openNow.has(name)) throw new Error(`Cannot read open file '${name}'`);

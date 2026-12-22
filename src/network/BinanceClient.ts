@@ -47,6 +47,9 @@ export class BinanceClient {
 
     private currentSyncKey = '';
 
+    private static cachedWorkspaceRaw: string | null | undefined = undefined;
+    private static cachedDataLimits: Record<string, number> | null = null;
+
     private getLimitMs(interval: string): number {
         let limits: Record<string, number> = {
             'limit_1m_3m': 7, 'limit_4m_8m': 7, 'limit_9m_12m': 30, 'limit_15m': 90,
@@ -55,9 +58,12 @@ export class BinanceClient {
         };
         try {
             const raw = localStorage.getItem('ecochart_workspace_v1');
-            if (raw) {
-                const state = JSON.parse(raw);
-                if (state.dataLimits) limits = { ...limits, ...state.dataLimits };
+            if (raw !== BinanceClient.cachedWorkspaceRaw) {
+                BinanceClient.cachedWorkspaceRaw = raw;
+                BinanceClient.cachedDataLimits = raw ? (JSON.parse(raw).dataLimits ?? null) : null;
+            }
+            if (BinanceClient.cachedDataLimits) {
+                limits = { ...limits, ...BinanceClient.cachedDataLimits };
             }
         } catch { }
 

@@ -36,6 +36,7 @@ export interface IndicatorCatalogEntry {
     readonly type: string;
     readonly name: string;
     readonly showInPicker: boolean;
+    readonly isCausalTeacher?: boolean;
     readonly factory: () => BaseIndicator;
     readonly matches: (indicator: BaseIndicator) => boolean;
     readonly legacyAliases?: readonly string[];
@@ -96,6 +97,7 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
         type: 'PHL_BOS_MSS',
         name: 'Protected Highs/Lows (BOS/MSS)',
         showInPicker: true,
+        isCausalTeacher: true,
         factory: () => new ProtectedHighsLowsIndicator(),
         matches: indicator => indicator instanceof ProtectedHighsLowsIndicator,
         contractProfiles: [
@@ -115,6 +117,7 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
         type: 'DTFX_STRICTCBC_ZONES',
         name: 'DTFX Algo Zones (StrictCBC)',
         showInPicker: true,
+        isCausalTeacher: true,
         factory: () => new DTFXStrictCBCIndicator(),
         matches: indicator => indicator instanceof DTFXStrictCBCIndicator,
         contractProfiles: [
@@ -134,6 +137,7 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
         type: 'CHRONOS_V52_SYSTEM',
         name: 'Chronos V5.2 System [5m]',
         showInPicker: true,
+        isCausalTeacher: true,
         factory: () => new ChronosV52SystemIndicator(),
         matches: indicator => indicator instanceof ChronosV52SystemIndicator,
         contractProfiles: [{
@@ -169,6 +173,7 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
         type: 'STRICT_CBC_ZIGZAG',
         name: 'Strict CBC ZigZag',
         showInPicker: true,
+        isCausalTeacher: true,
         factory: () => new StrictCBCZigZagIndicator(),
         matches: indicator => indicator instanceof StrictCBCZigZagIndicator,
         contractProfiles: [
@@ -208,6 +213,7 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
         type: 'TEMPLATE_TEACHER',
         name: 'Template Causal Teacher',
         showInPicker: false,
+        isCausalTeacher: true,
         factory: () => new TemplateTeacherIndicator(),
         matches: indicator => indicator instanceof TemplateTeacherIndicator,
         contractProfiles: [{

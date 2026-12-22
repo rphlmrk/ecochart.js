@@ -1879,6 +1879,7 @@ export class V51ArtifactAuditor {
                     expectedOutcomeRowsById.set(outRow.v5_event_id, outRow);
                 }
             }
+            contRows.length = 0;
             const runFin = fullReplayRunner.finalize();
             for (const outRow of (runFin.v51TrailingOutcomeRows ?? runFin.trailingOutcomeRows)) {
                 if (expectedOutcomeRowsById.has(outRow.v5_event_id)) {
@@ -2087,6 +2088,7 @@ export class V51ArtifactAuditor {
                     }
                 }
             }
+            lifeRows.length = 0;
 
             if (seenLifecycleIds.size !== expectedLifecycleById.size) {
                 return fail(
@@ -2760,6 +2762,7 @@ export class V51ArtifactAuditor {
                     }
                 }
             }
+            sumRows.length = 0;
             if (seenSummaryZoneIds.size !== expectedSummaryById.size) {
                 return fail('other', `V5_DtfxZoneSummary zoneId set size (${seenSummaryZoneIds.size}) !== expected (${expectedSummaryById.size}).`);
             }
@@ -2807,6 +2810,34 @@ export class V51ArtifactAuditor {
             let fullyCensored = 0;
             const countsByTf: Record<V5ZoneTimeframe, number> = { '1m': 0, '3m': 0, '5m': 0 };
 
+            const repColIdx: Record<string, number> = Object.create(null);
+            for (let c = 0; c < V5_1_REPRESENTATION_COLUMNS.length; c++) {
+                repColIdx[String(V5_1_REPRESENTATION_COLUMNS[c])] = c;
+            }
+            const evColIdx: Record<string, number> = Object.create(null);
+            for (let c = 0; c < V5_1_STRATEGY_EVENT_COLUMNS.length; c++) {
+                evColIdx[String(V5_1_STRATEGY_EVENT_COLUMNS[c])] = c;
+            }
+            const repToEvIdx = new Int32Array(V5_1_REPRESENTATION_COLUMNS.length);
+            for (let c = 0; c < V5_1_REPRESENTATION_COLUMNS.length; c++) {
+                const evIdx = evColIdx[String(V5_1_REPRESENTATION_COLUMNS[c])];
+                repToEvIdx[c] = evIdx === undefined ? -1 : evIdx;
+            }
+            let curRepCells: string[] = [];
+            let curEvCells: string[] = [];
+            const repMap = {
+                get(col: string): string | undefined {
+                    const idx = repColIdx[col];
+                    return idx === undefined ? undefined : curRepCells[idx];
+                }
+            };
+            const evMap = {
+                get(col: string): string | undefined {
+                    const idx = evColIdx[col];
+                    return idx === undefined ? undefined : curEvCells[idx];
+                }
+            };
+
             for (let r = 1; r <= evDataCount; r++) {
                 const repCells = repRows[r];
                 const evCells = evRows[r];
@@ -2817,19 +2848,13 @@ export class V51ArtifactAuditor {
                     return fail('other', `V5.1 StrategyEvents row ${r} column count mismatch.`);
                 }
 
-                const repMap = new Map<string, string>();
-                for (let c = 0; c < V5_1_REPRESENTATION_COLUMNS.length; c++) {
-                    repMap.set(String(V5_1_REPRESENTATION_COLUMNS[c]), repCells[c]);
-                }
-                const evMap = new Map<string, string>();
-                for (let c = 0; c < V5_1_STRATEGY_EVENT_COLUMNS.length; c++) {
-                    evMap.set(String(V5_1_STRATEGY_EVENT_COLUMNS[c]), evCells[c]);
-                }
+                curRepCells = repCells;
+                curEvCells = evCells;
 
-                for (const colKey of V5_1_REPRESENTATION_COLUMNS) {
-                    const col = String(colKey);
-                    if (repMap.get(col) !== evMap.get(col)) {
-                        return fail('sep', `1:1 parity mismatch on column '${col}' at row ${r}.`);
+                for (let c = 0; c < V5_1_REPRESENTATION_COLUMNS.length; c++) {
+                    const evIdx = repToEvIdx[c];
+                    if (repCells[c] !== (evIdx >= 0 ? evCells[evIdx] : undefined)) {
+                        return fail('sep', `1:1 parity mismatch on column '${String(V5_1_REPRESENTATION_COLUMNS[c])}' at row ${r}.`);
                     }
                 }
 
@@ -3195,6 +3220,8 @@ export class V51ArtifactAuditor {
                     }
                 }
             }
+            repRows.length = 0;
+            evRows.length = 0;
 
             let indTotalCands = 0, indExclMissing = 0, indExclAtr = 0;
             const indEligibleCandidateIds = new Set<string>();

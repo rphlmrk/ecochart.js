@@ -10,95 +10,126 @@ export function parseCsvDocumentCRLF(csv: string): string[][] {
     if (typeof csv !== 'string' || csv.length === 0) {
         throw new Error('CSV Parse Error: CSV must be a non-empty string.');
     }
+    const len = csv.length;
     const records: string[][] = [];
     let row: string[] = [];
-    let field = '';
-    let state: CsvParserState = 'FIELD_START';
     let justEndedRecord = false;
+    let i = 0;
 
-    for (let i = 0; i < csv.length; i++) {
-        const ch = csv[i];
+    while (i < len) {
         justEndedRecord = false;
+        const code = csv.charCodeAt(i);
 
-        if (state === 'FIELD_START') {
-            if (ch === '"') {
-                state = 'IN_QUOTES';
-            } else if (ch === ',') {
-                row.push('');
-            } else if (ch === '\r') {
-                if (csv[i + 1] !== '\n') throw new Error('CSV Parse Error: CR without LF.');
-                row.push('');
-                records.push(row);
-                row = [];
-                justEndedRecord = true;
-                i++;
-            } else if (ch === '\n') {
-                throw new Error('CSV Parse Error: unpaired LF outside quoted field.');
-            } else {
-                field += ch;
-                state = 'IN_UNQUOTED';
-            }
-        } else if (state === 'IN_UNQUOTED') {
-            if (ch === '"') {
-                throw new Error('CSV Parse Error: quote inside unquoted field.');
-            } else if (ch === ',') {
-                row.push(field);
-                field = '';
-                state = 'FIELD_START';
-            } else if (ch === '\r') {
-                if (csv[i + 1] !== '\n') throw new Error('CSV Parse Error: CR without LF.');
-                row.push(field);
-                records.push(row);
-                row = [];
-                field = '';
-                state = 'FIELD_START';
-                justEndedRecord = true;
-                i++;
-            } else if (ch === '\n') {
-                throw new Error('CSV Parse Error: unpaired LF outside quoted field.');
-            } else {
-                field += ch;
-            }
-        } else if (state === 'IN_QUOTES') {
-            if (ch === '"') {
-                if (csv[i + 1] === '"') {
-                    field += '"';
+        if (code === 34) { // '"'
+            const start = i + 1;
+            let runStart = start;
+            let field = '';
+            let closed = false;
+            i = start;
+
+            while (i < len) {
+                const qc = csv.charCodeAt(i);
+                if (qc === 34) { // '"'
+                    if (csv.charCodeAt(i + 1) === 34) {
+                        field += csv.slice(runStart, i) + '"';
+                        i += 2;
+                        runStart = i;
+                        continue;
+                    }
+                    const val = field.length === 0 ? csv.slice(runStart, i) : field + csv.slice(runStart, i);
+                    row.push(val);
+                    closed = true;
                     i++;
-                } else {
-                    state = 'AFTER_QUOTE';
+                    if (i < len) {
+                        const after = csv.charCodeAt(i);
+                        if (after === 44) { // ','
+                            i++;
+                        } else if (after === 13) { // '\r'
+                            if (csv.charCodeAt(i + 1) !== 10) {
+                                throw new Error('CSV Parse Error: CR without LF after quote.');
+                            }
+                            records.push(row);
+                            row = [];
+                            justEndedRecord = true;
+                            i += 2;
+                        } else {
+                            throw new Error('CSV Parse Error: unexpected character after closing quote.');
+                        }
+                    } else {
+                        records.push(row);
+                        justEndedRecord = true;
+                    }
+                    break;
                 }
-            } else if (ch === '\r') {
-                if (csv[i + 1] !== '\n') {
-                    throw new Error('CSV Parse Error: bare CR inside quoted field.');
+                if (qc === 13) { // '\r'
+                    if (csv.charCodeAt(i + 1) !== 10) {
+                        throw new Error('CSV Parse Error: bare CR inside quoted field.');
+                    }
+                    i += 2;
+                    continue;
                 }
-                field += '\r\n';
+                if (qc === 10) { // '\n'
+                    throw new Error('CSV Parse Error: bare LF inside quoted field.');
+                }
                 i++;
-            } else if (ch === '\n') {
-                throw new Error('CSV Parse Error: bare LF inside quoted field.');
-            } else {
-                field += ch;
             }
-        } else if (ch === ',') {
-            row.push(field);
-            field = '';
-            state = 'FIELD_START';
-        } else if (ch === '\r') {
-            if (csv[i + 1] !== '\n') throw new Error('CSV Parse Error: CR without LF after quote.');
-            row.push(field);
+
+            if (!closed) {
+                throw new Error('CSV Parse Error: unterminated quoted field.');
+            }
+        } else if (code === 44) { // ','
+            row.push('');
+            i++;
+        } else if (code === 13) { // '\r'
+            if (csv.charCodeAt(i + 1) !== 10) {
+                throw new Error('CSV Parse Error: CR without LF.');
+            }
+            row.push('');
             records.push(row);
             row = [];
-            field = '';
-            state = 'FIELD_START';
             justEndedRecord = true;
-            i++;
+            i += 2;
+        } else if (code === 10) { // '\n'
+            throw new Error('CSV Parse Error: unpaired LF outside quoted field.');
         } else {
-            throw new Error('CSV Parse Error: unexpected character after closing quote.');
+            const fieldStart = i;
+            i++;
+            while (i < len) {
+                const uc = csv.charCodeAt(i);
+                if (uc === 44) { // ','
+                    row.push(csv.slice(fieldStart, i));
+                    i++;
+                    break;
+                }
+                if (uc === 13) { // '\r'
+                    if (csv.charCodeAt(i + 1) !== 10) {
+                        throw new Error('CSV Parse Error: CR without LF.');
+                    }
+                    row.push(csv.slice(fieldStart, i));
+                    records.push(row);
+                    row = [];
+                    justEndedRecord = true;
+                    i += 2;
+                    break;
+                }
+                if (uc === 10) { // '\n'
+                    throw new Error('CSV Parse Error: unpaired LF outside quoted field.');
+                }
+                if (uc === 34) { // '"'
+                    throw new Error('CSV Parse Error: quote inside unquoted field.');
+                }
+                i++;
+            }
+            if (i === len && !justEndedRecord && csv.charCodeAt(len - 1) !== 44) {
+                row.push(csv.slice(fieldStart, len));
+                records.push(row);
+                justEndedRecord = true;
+            }
         }
     }
 
-    if (state === 'IN_QUOTES') throw new Error('CSV Parse Error: unterminated quoted field.');
     if (!justEndedRecord) {
-        row.push(field);
+        row.push('');
         records.push(row);
     }
     return records;
