@@ -966,8 +966,8 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                         sub,
                         chartBarIdx: i,
                         chartTimeMs: t,
-                        chartHigh: h,
-                        chartLow: l,
+                        chartHigh: sub.high,
+                        chartLow: sub.low,
                         chartClose: c,
                         symbol: config.dtfxCfg.symbol
                     });

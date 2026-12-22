@@ -21,25 +21,35 @@ function assert(condition: boolean, msg: string): asserts condition {
     if (!condition) throw new Error(`[PhaseAV51MitigationFailed] ${msg}`);
 }
 
-function makeWaveCandles(count: number, startTime: number, dt = 60_000): ML1Candle[] {
+function makeStrictCbcMitigationCandles(startTime: number, dt = 60_000): ML1Candle[] {
     const out: ML1Candle[] = [];
-    let p = 100;
-    for (let i = 0; i < count; i++) {
-        const leg = Math.floor(i / 180) % 2 === 0 ? 1 : -1;
-        const swing = (i % 60) < 35 ? leg : -0.65 * leg;
-        const micro = (i % 5 === 0) ? -0.4 * swing : 0.65 * swing;
-        const open = p;
-        const close = Math.max(20, open + micro);
-        out.push({
+    let price = 150;
+    for (let i = 0; i < 1200; i++) {
+        const macro = Math.floor(i / 600) % 2 === 0 ? 1 : -1;
+        const medium = (i % 200) < 120 ? macro : -0.8 * macro;
+        const micro = (i % 25) < 14 ? medium : -0.85 * medium;
+        const open = price;
+        const stepSize = 0.35 + (i % 5) * 0.08;
+        const close = Math.max(30, open + micro * stepSize);
+        let candle: ML1Candle = {
             time: startTime + i * dt,
             open,
-            high: Math.max(open, close) + 0.5,
-            low: Math.min(open, close) - 0.5,
+            high: Math.max(open, close) + 0.4,
+            low: Math.min(open, close) - 0.4,
             close,
             volume: 100 + (i % 7) * 15,
             isSynthetic: false
-        });
-        p = close;
+        };
+        if (i % 45 === 15) {
+            const high = Math.max(candle.high, candle.open * 1.0075);
+            candle = {
+                ...candle,
+                high,
+                close: Math.max(candle.open, Math.min(high - 0.1, candle.open * 1.0055))
+            };
+        }
+        out.push(candle);
+        price = close;
     }
     return out;
 }
@@ -281,7 +291,7 @@ export function runPhaseAV51MitigationAcceptanceTests(): boolean {
 
         // 3m config increments 3m mitigation counter strictly once per mitigated 3m zone (not once per 1m bar)
         const cfg3 = createDefaultV5DTFXStrictCBCMultiConfigs('SOLUSDT', '1m', dt, ['3m'])[0];
-        const wave = makeWaveCandles(1500, t0, dt);
+        const wave = makeStrictCbcMitigationCandles(t0, dt);
         const runner3m = new V5PipelineRunner(createV51PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, timeframes: ['3m'] }));
         let evMit3m = 0;
         for (const c of wave) {
@@ -378,7 +388,7 @@ export function runPhaseAV51MitigationAcceptanceTests(): boolean {
             'Immediate unmitigated termination must record explicit 0.0 depth sentinel');
 
         // End-to-end V51 V5PipelineRunner wave test checking canonical Stage A bridge fields
-        const wave = makeWaveCandles(1500, t0, dt);
+        const wave = makeStrictCbcMitigationCandles(t0, dt);
         const runner = new V5PipelineRunner(createV51PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt }));
         const allV51Life = [];
         let prevMitTotal = 0;
@@ -419,7 +429,7 @@ export function runPhaseAV51MitigationAcceptanceTests(): boolean {
     });
 
     runTest('6. Direct validateV51LifecycleRecord negative checks (MITIGATED & non-MITIGATED)', () => {
-        const wave = makeWaveCandles(1500, t0, dt);
+        const wave = makeStrictCbcMitigationCandles(t0, dt);
         const runner = new V5PipelineRunner(createV51PipelineConfig({ symbol: 'SOLUSDT', interval: '1m', intervalMs: dt }));
         let createdSample: ReturnType<typeof toV51LifecycleRecord> | null = null;
         let mitigatedSample: ReturnType<typeof toV51LifecycleRecord> | null = null;

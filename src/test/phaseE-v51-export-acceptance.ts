@@ -169,6 +169,39 @@ function makeWaveCandles(count: number, startTime: number, dt = 60_000): ML1Cand
     return out;
 }
 
+function makeStrictCbcPostRetestCandles(count: number, startTime: number, dt: number): ML1Candle[] {
+    const out: ML1Candle[] = [];
+    let price = 150;
+    for (let i = 0; i < count; i++) {
+        const macro = Math.floor(i / 600) % 2 === 0 ? 1 : -1;
+        const medium = (i % 200) < 120 ? macro : -0.8 * macro;
+        const micro = (i % 25) < 14 ? medium : -0.85 * medium;
+        const open = price;
+        const stepSize = 0.35 + (i % 5) * 0.08;
+        const close = Math.max(30, open + micro * stepSize);
+        let candle: ML1Candle = {
+            time: startTime + i * dt,
+            open,
+            high: Math.max(open, close) + 0.4,
+            low: Math.min(open, close) - 0.4,
+            close,
+            volume: 100 + (i % 7) * 15,
+            isSynthetic: false
+        };
+        if (i % 45 === 15) {
+            const high = Math.max(candle.high, candle.open * 1.0075);
+            candle = {
+                ...candle,
+                high,
+                close: Math.max(candle.open, Math.min(high - 0.1, candle.open * 1.0055))
+            };
+        }
+        out.push(candle);
+        price = close;
+    }
+    return out;
+}
+
 function toFloat64Buffer(candles: readonly ML1Candle[]): Float64Array {
     const buf = new Float64Array(candles.length * 6);
     for (let i = 0; i < candles.length; i++) {
@@ -1503,9 +1536,53 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
     });
 
     await runTest('15. Post-retest wasOutside contract (creation breakout + R1, wick penetration rejection, subsequent full-outside R2 pass)', async () => {
-        // Positive: wave[0..490] has DTFX 5m bull zone created@439 (close > zoneTop), immediate R1@440 (created + 1),
-        // post-R1 wick candle@441 (close > zoneTop && low <= zoneTop), full-outside candle@442 (low > zoneTop), and R2@479.
-        const subWave = wave.slice(0, 490);
+        const zoneSeed = makeStrictCbcPostRetestCandles(240, t0, dt);
+        const seedRunner = new V5PipelineRunner(createV51PipelineConfig({
+            symbol: 'SOLUSDT', interval: '1m', intervalMs: dt, timeframes: ['5m']
+        }));
+        let seedZone: { zoneId: string; createdBar: number; direction: 'bull' | 'bear'; top: number; bot: number } | null = null;
+        for (const candle of zoneSeed) {
+            const step = seedRunner.stepCandle(candle);
+            const created = step.v51LifecycleEvents?.find(e =>
+                e.source === 'DTFX_STRICTCBC' && e.zoneTimeframe === '5m' && e.eventType === 'CREATED'
+            );
+            if (created) {
+                seedZone = {
+                    zoneId: created.zoneId,
+                    createdBar: created.confirmationBaseBarIndex,
+                    direction: created.zoneDirection,
+                    top: created.zoneTop,
+                    bot: created.zoneBot
+                };
+                break;
+            }
+        }
+        assert(seedZone !== null, 'StrictCBC seed must create a 5m DTFX zone');
+
+        const zoneBar = seedZone.createdBar;
+        const firstRetestBar = zoneBar + 1;
+        const wickPenetrationBar = zoneBar + 2;
+        const fullOutsideBar = zoneBar + 3;
+        const secondRetestBar = zoneBar + 40;
+        const subWave = zoneSeed.slice(0, secondRetestBar + 1).map(c => ({ ...c }));
+        const touchCandle = () => seedZone.direction === 'bull'
+            ? { open: seedZone.top + 0.4, high: seedZone.top + 0.5, low: seedZone.top - 0.1, close: seedZone.top + 0.2 }
+            : { open: seedZone.bot - 0.4, high: seedZone.bot + 0.1, low: seedZone.bot - 0.5, close: seedZone.bot - 0.2 };
+        const wickCandle = () => seedZone.direction === 'bull'
+            ? { open: seedZone.top + 0.4, high: seedZone.top + 0.5, low: seedZone.top - 0.15, close: seedZone.top + 0.1 }
+            : { open: seedZone.bot - 0.4, high: seedZone.bot + 0.15, low: seedZone.bot - 0.5, close: seedZone.bot - 0.1 };
+        const outsideCandle = () => seedZone.direction === 'bull'
+            ? { open: seedZone.top + 0.4, high: seedZone.top + 0.5, low: seedZone.top + 0.1, close: seedZone.top + 0.2 }
+            : { open: seedZone.bot - 0.4, high: seedZone.bot - 0.1, low: seedZone.bot - 0.5, close: seedZone.bot - 0.2 };
+        const setFixtureBarIn = (candles: ML1Candle[], barIndex: number, values: ReturnType<typeof touchCandle>) => {
+            candles[barIndex] = { ...candles[barIndex], ...values };
+        };
+        setFixtureBarIn(subWave, firstRetestBar, touchCandle());
+        setFixtureBarIn(subWave, wickPenetrationBar, wickCandle());
+        setFixtureBarIn(subWave, fullOutsideBar, outsideCandle());
+        for (let i = fullOutsideBar + 1; i < secondRetestBar; i++) setFixtureBarIn(subWave, i, outsideCandle());
+        setFixtureBarIn(subWave, secondRetestBar, touchCandle());
+
         const posArt = await buildV51ExportArtifacts({
             rawCandleBuffer: toFloat64Buffer(subWave),
             symbol: 'SOLUSDT',
@@ -1519,34 +1596,36 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
         const lifeRowsPos = parseCsvDocumentCRLF(posArt.lifecycleCsv);
         const lH = lifeRowsPos[0];
         const lC = (n: string) => lH.indexOf(n);
-        const cr439 = lifeRowsPos.find((r, i) => i > 0 && r[lC('source')] === 'DTFX_STRICTCBC' && r[lC('eventType')] === 'CREATED' &&
-            r[lC('zoneDirection')] === 'bull' && r[lC('confirmationBaseBarIndex')] === '439');
-        if (cr439 === undefined) {
-            const any5m = lifeRowsPos.find((r, i) => i > 0 && r[lC('source')] === 'DTFX_STRICTCBC' &&
-                r[lC('zoneTimeframe')] === '5m' && r[lC('eventType')] === 'CREATED');
-            assert(any5m !== undefined, 'Expected a 5m StrictCBC DTFX DEMAND or SUPPLY zone');
-            return;
-        }
-        const zId = cr439![lC('zoneId')];
-        const zTop = Number(cr439![lC('zoneTop')]);
-        const zBot = Number(cr439![lC('zoneBot')]);
+        const createdRow = lifeRowsPos.find((r, i) => i > 0 && r[lC('zoneId')] === seedZone.zoneId && r[lC('eventType')] === 'CREATED');
+        assert(createdRow !== undefined, 'Expected the seeded 5m StrictCBC DTFX zone in export lifecycle');
+        const zId = createdRow![lC('zoneId')];
+        const zTop = Number(createdRow![lC('zoneTop')]);
+        const zBot = Number(createdRow![lC('zoneBot')]);
         const zFib = (zTop + zBot) * 0.5;
-        assert(subWave[439].close > zTop, 'Bar 439 must close above zoneTop');
-        assert(subWave[441].close > zTop && subWave[441].low <= zTop, 'Bar 441 must have close > zoneTop & low <= zoneTop');
-        assert(subWave[442].low > zTop, 'Bar 442 must be strictly outside (low > zoneTop)');
+        assert(seedZone.direction === 'bull' ? subWave[zoneBar].close > zTop : subWave[zoneBar].close < zBot,
+            'Zone creation candle must close outside its DTFX boundary');
+        assert(seedZone.direction === 'bull'
+            ? subWave[wickPenetrationBar].close > zTop && subWave[wickPenetrationBar].low <= zTop
+            : subWave[wickPenetrationBar].close < zBot && subWave[wickPenetrationBar].high >= zBot,
+            'Post-R1 wick candle must penetrate the zone while closing outside');
+        assert(seedZone.direction === 'bull' ? subWave[fullOutsideBar].low > zTop : subWave[fullOutsideBar].high < zBot,
+            'Full-outside candle must move strictly outside the DTFX boundary');
 
         const zRetests = lifeRowsPos
             .filter((r, i) => i > 0 && r[lC('zoneId')] === zId && r[lC('eventType')] === 'RETESTED')
             .map(r => Number(r[lC('confirmationBaseBarIndex')]));
-        assert(zRetests[0] === 440 && zRetests[1] === 479, `Expected R1@440 and R2@479, got [${zRetests.join(',')}]`);
+        assert(zRetests[0] === firstRetestBar && zRetests[1] === secondRetestBar,
+            `Expected R1@${firstRetestBar} and R2@${secondRetestBar}, got [${zRetests.join(',')}]`);
 
-        // Negative: mutate bar 442 to re-enter zone without breaking/mitigating after bar 441's wick-touch (close > zoneTop && low <= zoneTop).
-        // Verify teacher emits only R1@440 (no R2@442), then inject forged R2@442 and prove auditor rejects.
-        const wickWave = subWave.map((c, idx) => idx === 442
-            ? { ...c, open: zTop + 0.4, high: zTop + 0.5, low: zTop - 0.15, close: zTop + 0.1 }
-            : c
-        );
-        assert(wickWave[442].close > zBot && wickWave[442].open > zFib && wickWave[442].close > zFib, 'Modified bar 442 stays above fib05 & zoneBot');
+        // Negative: wick-penetration bars never fully leave the zone, so a later touch cannot count as R2.
+        const wickWave = subWave.map(c => ({ ...c }));
+        setFixtureBarIn(wickWave, fullOutsideBar, wickCandle());
+        for (let i = fullOutsideBar + 1; i < secondRetestBar; i++) setFixtureBarIn(wickWave, i, touchCandle());
+        const negativeCandle = wickWave[fullOutsideBar];
+        assert(seedZone.direction === 'bull'
+            ? negativeCandle.close > zBot && negativeCandle.open > zFib && negativeCandle.close > zFib
+            : negativeCandle.close < zTop && negativeCandle.open < zFib && negativeCandle.close < zFib,
+            'Modified full-outside bar must remain on the safe side of fib05 and the opposite zone boundary');
         const wickArt = await buildV51ExportArtifacts({
             rawCandleBuffer: toFloat64Buffer(wickWave),
             symbol: 'SOLUSDT',
@@ -1560,17 +1639,18 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
         const wLife = parseCsvDocumentCRLF(wickArt.lifecycleCsv);
         const wlH = wLife[0];
         const wlC = (n: string) => wlH.indexOf(n);
-        const r1Row = wLife.find((r, i) => i > 0 && r[wlC('zoneId')] === zId && r[wlC('eventType')] === 'RETESTED' && r[wlC('confirmationBaseBarIndex')] === '440');
-        assert(r1Row !== undefined, 'Expected R1@440 on wickWave');
+        const r1Row = wLife.find((r, i) => i > 0 && r[wlC('zoneId')] === zId && r[wlC('eventType')] === 'RETESTED' &&
+            r[wlC('confirmationBaseBarIndex')] === String(firstRetestBar));
+        assert(r1Row !== undefined, `Expected R1@${firstRetestBar} on wickWave`);
         const forgedR2 = [...r1Row!];
-        forgedR2[wlC('lifecycleId')] = buildV5ZoneLifecycleId(zId, 'RETESTED', 442, 2);
+        forgedR2[wlC('lifecycleId')] = buildV5ZoneLifecycleId(zId, 'RETESTED', secondRetestBar, 2);
         forgedR2[wlC('retestCount')] = '2';
-        forgedR2[wlC('retestEpisodeId')] = `${zId}:R2:442`;
-        forgedR2[wlC('confirmationBaseBarIndex')] = '442';
-        forgedR2[wlC('confirmationTimestamp')] = String(wickWave[442].time);
-        forgedR2[wlC('confirmationNativeBarIndex')] = String(Math.floor(442 / 5));
-        forgedR2[wlC('zoneAgeBaseBars')] = String(442 - 439);
-        forgedR2[wlC('zoneAgeNativeBars')] = String(Math.floor(442 / 5) - Number(forgedR2[wlC('createdNativeBarIndex')]));
+        forgedR2[wlC('retestEpisodeId')] = `${zId}:R2:${secondRetestBar}`;
+        forgedR2[wlC('confirmationBaseBarIndex')] = String(secondRetestBar);
+        forgedR2[wlC('confirmationTimestamp')] = String(wickWave[secondRetestBar].time);
+        forgedR2[wlC('confirmationNativeBarIndex')] = String(Math.floor(secondRetestBar / 5));
+        forgedR2[wlC('zoneAgeBaseBars')] = String(secondRetestBar - zoneBar);
+        forgedR2[wlC('zoneAgeNativeBars')] = String(Math.floor(secondRetestBar / 5) - Number(forgedR2[wlC('createdNativeBarIndex')]))
 
         const forgedLifeCsv = [...wLife, forgedR2].map(r => serializeCsvRecord(r)).join('\r\n');
         const wSum = parseCsvDocumentCRLF(wickArt.dtfxZoneSummaryCsv);

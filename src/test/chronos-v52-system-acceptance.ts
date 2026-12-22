@@ -66,30 +66,63 @@ function makeWaveCandles(count: number, startTime: number, dt = 60_000): ML1Cand
     return out;
 }
 
-function makeExhaustionTrendCandles(startTime: number, dt = 60_000): ML1Candle[] {
+function makeStrictCbcTradeWaveCandles(count: number, startTime: number, dt = 60_000): ML1Candle[] {
     const out: ML1Candle[] = [];
     let p = 150;
-    for (let i = 0; i < 3200; i++) {
-        const leg = i < 480 ? -1 : 1;
-        const cyc = i % 300;
-        const trend = cyc < 180 ? 1 : -0.72;
-        const sub = (i % 60) < 36 ? 1 : -0.62;
-        const dir = leg * (trend > 0 ? sub : -sub);
-        const micro = (i % 5 === 0) ? -0.45 * dir : 0.72 * dir;
+    for (let i = 0; i < count; i++) {
+        const macro = Math.floor(i / 300) % 2 === 0 ? 1 : -1;
+        const medium = i % 90 < 54 ? macro : -0.85 * macro;
+        const micro = i % 15 < 9 ? medium : -0.7 * medium;
+        const stepSize = 0.35 + (i % 5) * 0.07;
         const open = p;
-        const close = Math.max(20, open + micro);
+        const close = Math.max(20, open + micro * stepSize);
         out.push({
             time: startTime + i * dt,
             open,
-            high: Math.max(open, close) + 0.55,
-            low: Math.min(open, close) - 0.55,
+            high: Math.max(open, close) + 0.45,
+            low: Math.min(open, close) - 0.45,
             close,
-            volume: 120 + (i % 9) * 15,
+            volume: 100,
             isSynthetic: false
         });
         p = close;
     }
     return out;
+}
+
+function makeStrictCbcExhaustionCandles(startTime: number): ML1Candle[] {
+    const dt = 300_000;
+    const makeSegment = (
+        params: { readonly medium: number; readonly micro: number; readonly upFraction: number; readonly pullback: number; readonly scale: number },
+        segmentStart: number
+    ): ML1Candle[] => {
+        const out: ML1Candle[] = [];
+        let p = 150;
+        for (let i = 0; i < 1200; i++) {
+            const macro = i < 120 ? -1 : 1;
+            const med = i % params.medium < params.medium * params.upFraction ? macro : -params.pullback * macro;
+            const micro = i % params.micro < params.micro * 0.6 ? med : -0.7 * med;
+            const stepSize = params.scale + (i % 5) * 0.07;
+            const open = p;
+            const close = Math.max(20, open + micro * stepSize);
+            out.push({
+                time: segmentStart + i * dt,
+                open,
+                high: Math.max(open, close) + 0.45,
+                low: Math.min(open, close) - 0.45,
+                close,
+                volume: 100,
+                isSynthetic: false
+            });
+            p = close;
+        }
+        return out;
+    };
+
+    return [
+        ...makeSegment({ medium: 36, micro: 6, upFraction: 0.68, pullback: 0.68, scale: 0.5 }, startTime),
+        ...makeSegment({ medium: 18, micro: 4, upFraction: 0.6, pullback: 0.85, scale: 0.4 }, startTime + 1202 * dt)
+    ];
 }
 
 function makeSyntheticV5Event(params: {
@@ -276,8 +309,8 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
             let dtfxSt = createInitialV5DTFXStrictCBCState();
             let atrSt: ATRPeriodState | undefined;
             let prevClose: number | null = null;
-            const expectedPhlIds: string[] = [];
-            const expectedDtfxIds: string[] = [];
+            const expectedPhlZones: Array<{ direction: 1 | -1; top: number; bot: number; confirmationBarIndex: number }> = [];
+            const expectedDtfxZones: Array<{ direction: 1 | -1; top: number; bot: number; startBar: number }> = [];
 
             for (let i = 0; i < candles.length; i++) {
                 const c = candles[i];
@@ -289,24 +322,46 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
                 const phlRes = stepPHLV5(c, i, phlSt, phlCfg, false, atrVal);
                 phlSt = phlRes.nextState;
                 for (const ev of phlRes.lifecycleEvents) {
-                    if (ev.eventType === 'CREATED') expectedPhlIds.push(ev.zoneId);
+                    if (ev.eventType === 'CREATED') {
+                        expectedPhlZones.push({
+                            direction: ev.zoneDirection === 'bull' ? 1 : -1,
+                            top: ev.zoneTop,
+                            bot: ev.zoneBot,
+                            confirmationBarIndex: ev.confirmationBaseBarIndex
+                        });
+                    }
                 }
 
                 const dtfxRes = stepDTFXStrictCBCV5(c, i, dtfxSt, dtfxCfg, false, atrVal, phlRes.legContext, { enableBodyFib05Mitigation: true });
                 dtfxSt = dtfxRes.nextState;
                 for (const ev of dtfxRes.lifecycleEvents) {
-                    if (ev.eventType === 'CREATED') expectedDtfxIds.push(ev.zoneId);
+                    if (ev.eventType === 'CREATED') {
+                        expectedDtfxZones.push({
+                            direction: ev.zoneDirection === 'bull' ? 1 : -1,
+                            top: ev.zoneTop,
+                            bot: ev.zoneBot,
+                            startBar: ev.createdSourceBarIndex
+                        });
+                    }
                 }
             }
 
-            assert(expectedPhlIds.length > 0, `Expected 5m PHL zones on ${baseLabel} wave candles`);
-            assert(ind.phlZones.length === expectedPhlIds.length, `${baseLabel} PHL zone count mismatch: ${ind.phlZones.length} vs ${expectedPhlIds.length}`);
-            assert(ind.dtfxZones.length === expectedDtfxIds.length, `${baseLabel} DTFX zone count mismatch: ${ind.dtfxZones.length} vs ${expectedDtfxIds.length}`);
-            for (let k = 0; k < expectedPhlIds.length; k++) {
-                assert(ind.phlZones[k].zoneId === expectedPhlIds[k], `${baseLabel} PHL zoneId parity mismatch at ${k}`);
+            assert(expectedPhlZones.length > 0, `Expected 5m PHL zones on ${baseLabel} wave candles`);
+            assert(ind.phlZones.length === expectedPhlZones.length, `${baseLabel} PHL zone count mismatch: ${ind.phlZones.length} vs ${expectedPhlZones.length}`);
+            assert(ind.dtfxZones.length === expectedDtfxZones.length, `${baseLabel} DTFX zone count mismatch: ${ind.dtfxZones.length} vs ${expectedDtfxZones.length}`);
+            for (let k = 0; k < expectedPhlZones.length; k++) {
+                const actual = ind.phlZones[k];
+                const expected = expectedPhlZones[k];
+                assert(actual.direction === expected.direction && actual.top === expected.top && actual.bot === expected.bot &&
+                    actual.startBar === expected.confirmationBarIndex,
+                    `${baseLabel} PHL zone structure mismatch at ${k}`);
             }
-            for (let k = 0; k < expectedDtfxIds.length; k++) {
-                assert(ind.dtfxZones[k].zoneId === expectedDtfxIds[k], `${baseLabel} DTFX zoneId parity mismatch at ${k}`);
+            for (let k = 0; k < expectedDtfxZones.length; k++) {
+                const actual = ind.dtfxZones[k];
+                const expected = expectedDtfxZones[k];
+                assert(actual.direction === expected.direction && actual.top === expected.top && actual.bot === expected.bot &&
+                    actual.startBar === expected.startBar,
+                    `${baseLabel} DTFX zone structure mismatch at ${k}`);
             }
         }
 
@@ -694,8 +749,9 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         assert(approxEq(summary.maxDrawdownR, 3.0), `Expected maxDrawdownR=3.0 (from +2.0 down to -1.0), got ${summary.maxDrawdownR}`);
 
         // D. Full-indicator multi-wave trades: zero-lookahead entry, allowOverlappingTrades, onlyFirstFlipPerZone, censorOnPhlLegEnd, GPU layer, reset/destroy
-        const wave = makeWaveCandles(1600, t0, 60_000);
+        const wave = makeStrictCbcTradeWaveCandles(1600, t0, 60_000);
         const dsWave = new DataStore(wave.length);
+        dsWave.interval = '1m';
         dsWave.setAll(wave.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
 
         const seqInd = new ChronosV52SystemIndicator();
@@ -850,8 +906,9 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         assert(de.getParam('showDirectionSignals') === false, 'showDirectionSignals round-trip mismatch');
 
         // B. Sustained uptrend generating MSS (S1), BOS (S2..S4), and BOS S5+ exhaustion
-        const trend = makeExhaustionTrendCandles(t0, 60_000);
+        const trend = makeStrictCbcExhaustionCandles(t0);
         const dsTrend = new DataStore(trend.length);
+        dsTrend.interval = '5m';
         dsTrend.setAll(trend.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
 
         const indDefault = new ChronosV52SystemIndicator();
@@ -1036,8 +1093,9 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         assert(indSplit.phlZones.length >= indOff.phlZones.length, '0.40% Synth3 split should preserve or refine PHL detections vs Off');
 
         // C. onlyMssS1 blocks S2+ BOS trades (tested non-vacuously on StrictCBC (PB) S1..S4+ trend data)
-        const trend = makeExhaustionTrendCandles(t0, 60_000);
+        const trend = makeStrictCbcExhaustionCandles(t0);
         const dsTrend = new DataStore(trend.length);
+        dsTrend.interval = '5m';
         dsTrend.setAll(trend.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
         const indS1Only = new ChronosV52SystemIndicator();
         indS1Only.updateParams({ phlPivotEngine: 'StrictCBC (PB)', onlyMssS1: true, allowOverlappingTrades: true });
@@ -1063,8 +1121,9 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
 
         // E. Weekday Only filter (blocks Sat/Sun UTC entries while still opening weekday trades)
         const friStart = Date.UTC(2026, 9, 16, 12, 0, 0); // Friday Oct 16, 2026 12:00 UTC through Sunday
-        const wkndCandles = makeWaveCandles(2880, friStart, 60_000);
+        const wkndCandles = makeStrictCbcTradeWaveCandles(2880, friStart, 60_000);
         const dsWknd = new DataStore(wkndCandles.length);
+        dsWknd.interval = '1m';
         dsWknd.setAll(wkndCandles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
         const indWkday = new ChronosV52SystemIndicator();
         indWkday.updateParams({ phlPivotEngine: 'StrictCBC (PB)', weekdayOnly: true, allowOverlappingTrades: true });

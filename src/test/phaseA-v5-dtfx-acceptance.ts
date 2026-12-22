@@ -714,24 +714,25 @@ export async function runPhaseAV5DtfxAcceptanceTests(): Promise<boolean> {
             'Coupled DTFX checkpoint state/events mismatch');
 
         // Negative: unscoped zone (phlLegId: null) or wrong-leg zone injected into coupled state must throw!
-        const sampleActiveTf = (['1m', '3m', '5m'] as const).find(tf => dtfxSt[tf].activeZones.length > 0)!;
-        const sampleZone = dtfxSt[sampleActiveTf].activeZones[0];
+        const sampleState = JSON.parse(cpDtfxJson);
+        const sampleActiveTf = (['1m', '3m', '5m'] as const).find(tf => sampleState[tf].activeZones.length > 0)!;
+        const sampleZone = sampleState[sampleActiveTf].activeZones[0];
         const cfgForSample = dtfxCfgs.find(c => c.zoneTimeframe === sampleActiveTf)!;
         for (const badPhlLegId of [null, 'WRONG_PHL_LEG_ID']) {
             const badState = {
-                ...dtfxSt[sampleActiveTf],
+                ...sampleState[sampleActiveTf],
                 activeZones: [{ ...sampleZone, phlLegId: badPhlLegId }]
             };
             let threw = false;
             try {
                 stepDTFXStrictCBCV5(
-                    { ...longWave[longWave.length - 1], time: longWave[longWave.length - 1].time + dt },
-                    longWave.length,
+                    longWave[cpIdx + 1],
+                    cpIdx + 1,
                     badState,
                     cfgForSample,
                     false,
                     1.5,
-                    { currentPhlLegId: dtfxSt[sampleActiveTf].currentPhlLegId, previousPhlLegId: dtfxSt[sampleActiveTf].currentPhlLegId, phlLegBoundaryTriggered: false, boundaryEventType: null }
+                    { currentPhlLegId: sampleState[sampleActiveTf].currentPhlLegId, previousPhlLegId: sampleState[sampleActiveTf].currentPhlLegId, phlLegBoundaryTriggered: false, boundaryEventType: null }
                 );
             } catch { threw = true; }
             assert(threw, `Coupled state must reject active zone with phlLegId=${String(badPhlLegId)}`);

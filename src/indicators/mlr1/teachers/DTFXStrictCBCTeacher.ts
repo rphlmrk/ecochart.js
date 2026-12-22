@@ -220,7 +220,7 @@ export function createDefaultDTFXStrictCBCConfig(
         maxActiveZones,
         maxRetestsPerZone,
         emitRetests: options?.emitRetests ?? true,
-        largeCandleSplit: options?.largeCandleSplit ?? '0.40% (Synth3)'
+        largeCandleSplit: options?.largeCandleSplit ?? 'Off'
     };
 }
 
@@ -1093,6 +1093,7 @@ export interface V5DTFXStrictCBCState {
     // Leg-scoped DTFX MSS & active zones (Decision 3C)
     readonly isLegCoupled: boolean;
     readonly currentPhlLegId: string | null;
+    readonly currentPhlLegStartBar: number | null;
     readonly legT: V5DTFXLegPivotBound | null;
     readonly legB: V5DTFXLegPivotBound | null;
     readonly legDir: 1 | -1 | 0;
@@ -1164,6 +1165,7 @@ export function createInitialV5DTFXStrictCBCState(): V5DTFXStrictCBCState {
         lastProcessedBarIndex: null,
         isLegCoupled: false,
         currentPhlLegId: null,
+        currentPhlLegStartBar: null,
         legT: null,
         legB: null,
         legDir: 0,
@@ -1393,6 +1395,9 @@ export function stepDTFXStrictCBCV5(
     }
     const boundaryTriggered = isLegCoupled ? phlLegContext!.phlLegBoundaryTriggered : false;
     const targetLegId: string | null = isLegCoupled ? phlLegContext!.currentPhlLegId : null;
+    const nextLegStartBar = boundaryTriggered
+        ? targetLegId === null ? null : (phlLegContext?.currentPhlLegStartBar ?? barIndex)
+        : state.currentPhlLegStartBar;
     const canOperateInLeg = false;
 
     const lifecycleEvents: V5DTFXLifecycleEvent[] = [];
@@ -1449,6 +1454,7 @@ export function stepDTFXStrictCBCV5(
             lastProcessedBarIndex: barIndex,
             isLegCoupled,
             currentPhlLegId: isLegCoupled ? phlLegContext!.currentPhlLegId : null,
+            currentPhlLegStartBar: nextLegStartBar,
             nextNumericZoneId: state.nextNumericZoneId,
             historicalDemandBreakCount: demandBreaks,
             historicalSupplyBreakCount: supplyBreaks,
@@ -1678,9 +1684,21 @@ export function stepDTFXStrictCBCV5(
                 symbol: config.symbol,
                 isBounded: isLegCoupled,
                 activePhlLegId: targetLegId,
-                activePhlStartBar: phlLegContext?.currentPhlLegStartBar ?? 0,
+                activePhlStartBar: nextLegStartBar,
                 zoneTfLabel: zoneTf
             });
+            if (result.confirmedPivot && isLegCoupled && targetLegId !== null &&
+                nextLegStartBar !== null && result.confirmedPivot.barIndex >= nextLegStartBar) {
+                const admittedPivot: V5DTFXLegPivotBound = {
+                    price: result.confirmedPivot.price,
+                    bar: result.confirmedPivot.barIndex,
+                    time: result.confirmedPivot.time,
+                    extremumPhlLegId: targetLegId,
+                    confirmationPhlLegId: targetLegId
+                };
+                if (result.confirmedPivot.type === 'high') legT = admittedPivot;
+                else legB = admittedPivot;
+            }
             if (result.dtfxCreated) {
                 if (strictCreatedIds.has(result.dtfxCreated.zoneId)) continue;
                 strictCreatedIds.add(result.dtfxCreated.zoneId);
@@ -2011,6 +2029,7 @@ export function stepDTFXStrictCBCV5(
         lastProcessedBarIndex: barIndex,
         isLegCoupled,
         currentPhlLegId: targetLegId,
+        currentPhlLegStartBar: nextLegStartBar,
         legT,
         legB,
         legDir,
