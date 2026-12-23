@@ -519,9 +519,10 @@ export function stepV4MTFAggregation(
     isSourceValid: boolean,
     previousMTFState: V4MTFState,
     config: ValidatedV4MTFGlobalConfig,
-    barIndex?: number
+    barIndex?: number,
+    options: { readonly skipDeepValidation?: boolean } = {}
 ): V4MTFAggregatorStepResult {
-    validateV4MTFState(previousMTFState, config);
+    if (!options.skipDeepValidation) validateV4MTFState(previousMTFState, config);
     const isBackwardsOrDuplicate = previousMTFState.last1mTimestamp !== null &&
         candle.time <= previousMTFState.last1mTimestamp;
     const previousBarIndex = previousMTFState.last1mBarIndex;

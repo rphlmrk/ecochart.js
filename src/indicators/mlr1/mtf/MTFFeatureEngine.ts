@@ -379,9 +379,10 @@ export function stepV4TimeframeFeatureEngine(
     previousState: V4MTFTimeframeState,
     completedCandle: V4MTFCandle | null,
     diagnostic: V4HTFIncompleteDiagnostic | null,
-    config: V4MTFTimeframeConfig
+    config: V4MTFTimeframeConfig,
+    options: { readonly skipDeepValidation?: boolean } = {}
 ): V4HTFFeatureStepResult {
-    validateV4MTFTimeframeState(previousState, config);
+    if (!options.skipDeepValidation) validateV4MTFTimeframeState(previousState, config);
 
     if (completedCandle !== null) {
         validateV4CompletedCandle(completedCandle, config);
@@ -423,9 +424,10 @@ export function stepV4MTFFeatureEngine(
     diagnostic3m: V4HTFIncompleteDiagnostic | null,
     completed5m: V4MTFCandle | null,
     diagnostic5m: V4HTFIncompleteDiagnostic | null,
-    config: ValidatedV4MTFGlobalConfig
+    config: ValidatedV4MTFGlobalConfig,
+    options: { readonly skipDeepValidation?: boolean } = {}
 ): V4MTFFeatureEngineStepResult {
-    validateV4MTFState(previousMTFState, config);
+    if (!options.skipDeepValidation) validateV4MTFState(previousMTFState, config);
     if (completed3m !== null) validateV4CompletedCandle(completed3m, config.config3m);
     if (diagnostic3m !== null) validateV4Diagnostic(diagnostic3m, config.config3m);
     if (completed5m !== null) validateV4CompletedCandle(completed5m, config.config5m);
@@ -435,13 +437,15 @@ export function stepV4MTFFeatureEngine(
         previousMTFState.state3m,
         completed3m,
         diagnostic3m,
-        config.config3m
+        config.config3m,
+        options
     );
     const res5m = stepV4TimeframeFeatureEngine(
         previousMTFState.state5m,
         completed5m,
         diagnostic5m,
-        config.config5m
+        config.config5m,
+        options
     );
 
     const nextState: V4MTFState = Object.freeze({
@@ -462,7 +466,8 @@ export function stepV4MTFCombined(
     isSourceValid: boolean,
     previousMTFState: V4MTFState,
     config: ValidatedV4MTFGlobalConfig,
-    barIndex?: number
+    barIndex?: number,
+    options: { readonly skipDeepValidation?: boolean } = {}
 ): {
     nextState: V4MTFState;
     completed3m: V4MTFCandle | null;
@@ -472,15 +477,16 @@ export function stepV4MTFCombined(
     diagnostic3m: V4HTFIncompleteDiagnostic | null;
     diagnostic5m: V4HTFIncompleteDiagnostic | null;
 } {
-    validateV4MTFState(previousMTFState, config);
-    const aggRes = stepV4MTFAggregation(candle, isSourceValid, previousMTFState, config, barIndex);
+    if (!options.skipDeepValidation) validateV4MTFState(previousMTFState, config);
+    const aggRes = stepV4MTFAggregation(candle, isSourceValid, previousMTFState, config, barIndex, options);
     const featRes = stepV4MTFFeatureEngine(
         previousMTFState,
         aggRes.completed3m,
         aggRes.diagnostic3m,
         aggRes.completed5m,
         aggRes.diagnostic5m,
-        config
+        config,
+        options
     );
 
     const nextState: V4MTFState = Object.freeze({
@@ -497,7 +503,13 @@ export function stepV4MTFCombined(
         })
     });
 
-    validateV4MTFState(nextState, config);
+    if (!options.skipDeepValidation ||
+        aggRes.diagnostic3m !== null ||
+        aggRes.diagnostic5m !== null ||
+        aggRes.diagnostics3m.length > 0 ||
+        aggRes.diagnostics5m.length > 0) {
+        validateV4MTFState(nextState, config);
+    }
 
     return {
         nextState,

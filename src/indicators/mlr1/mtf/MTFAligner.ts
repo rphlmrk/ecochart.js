@@ -138,10 +138,11 @@ export function alignMTFContext(
 export function alignV4TimeframeContext(
     observationTimestamp: number,
     timeframeState: V4MTFState['state3m'] | V4MTFState['state5m'],
-    config: V4MTFTimeframeConfig
+    config: V4MTFTimeframeConfig,
+    options: { readonly skipDeepValidation?: boolean } = {}
 ): V4MTFTimeframeContext {
     validateObservationTimestamp(observationTimestamp);
-    validateV4MTFTimeframeState(timeframeState, config);
+    if (!options.skipDeepValidation) validateV4MTFTimeframeState(timeframeState, config);
 
     const candle = timeframeState.aggregation.lastCompletedCandle;
     const diag = timeframeState.aggregation.lastDiagnostic;
@@ -188,7 +189,8 @@ export function alignV4MTFContext(
     observationTimestamp: number,
     symbol: string,
     mtfState: V4MTFState,
-    config: ValidatedV4MTFGlobalConfig
+    config: ValidatedV4MTFGlobalConfig,
+    options: { readonly skipDeepValidation?: boolean } = {}
 ): V4MTFContext {
     validateObservationTimestamp(observationTimestamp);
     if (symbol !== config.symbol ||
@@ -198,17 +200,19 @@ export function alignV4MTFContext(
             `V4 MTF Alignment Error: symbol mismatch ('${symbol}' vs config '${config.symbol}').`
         );
     }
-    validateV4MTFState(mtfState, config);
+    if (!options.skipDeepValidation) validateV4MTFState(mtfState, config);
 
     const context3m = alignV4TimeframeContext(
         observationTimestamp,
         mtfState.state3m,
-        config.config3m
+        config.config3m,
+        options
     );
     const context5m = alignV4TimeframeContext(
         observationTimestamp,
         mtfState.state5m,
-        config.config5m
+        config.config5m,
+        options
     );
 
     return Object.freeze({
@@ -218,4 +222,3 @@ export function alignV4MTFContext(
         context5m
     });
 }
-

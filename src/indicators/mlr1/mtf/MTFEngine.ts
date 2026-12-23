@@ -150,7 +150,8 @@ export function stepIntegratedV4MTFPipeline(
     config: {
         m1Config: ValidatedML1FeatureConfigV6;
         mtfConfig: ValidatedV4MTFGlobalConfig;
-    }
+    },
+    options: { readonly skipDeepValidation?: boolean } = {}
 ): {
     nextState: IntegratedV4MTFState;
     observation: IntegratedV4MTFObservation;
@@ -170,14 +171,16 @@ export function stepIntegratedV4MTFPipeline(
         isSourceValid,
         previousState.mtfState,
         config.mtfConfig,
-        barIndex
+        barIndex,
+        options
     );
 
     const mtfContext = alignV4MTFContext(
         candle.time,
         config.mtfConfig.symbol,
         combinedMTF.nextState,
-        config.mtfConfig
+        config.mtfConfig,
+        options
     );
 
     const nextState: IntegratedV4MTFState = Object.freeze({

@@ -141,6 +141,7 @@ export async function exportV51SplitToFolderOrOpfs(params: {
 
     let result: Awaited<ReturnType<typeof exportV51SplitToSinks>>;
     try {
+        const { exportV51ToFolderOrOpfsInWorker } = await import('../workers/V51StreamingExportWorkerClient');
         result = await exportV51SplitToSinks({
             rawCandleBuffer: params.rawCandleBuffer,
             symbol: params.symbol,
@@ -158,6 +159,7 @@ export async function exportV51SplitToFolderOrOpfs(params: {
             onProgress: params.onProgress,
             sourceTimestampBounds: params.sourceTimestampBounds,
             signal: params.signal,
+            runExport: typeof Worker === 'undefined' ? undefined : exportV51ToFolderOrOpfsInWorker,
             onBeforeCommit: requirePositiveWarmup
                 ? async () => {
                     if (warmupContract !== 'FEATURE_MTF_ONLY' ||

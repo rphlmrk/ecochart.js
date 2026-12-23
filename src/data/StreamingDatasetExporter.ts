@@ -321,7 +321,7 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
             }
         }
     }
-    const chunkLimit = Math.max(256, Math.floor(request.chunkSizeBytes ?? 512 * 1024));
+    const chunkLimit = Math.max(256, Math.floor(request.chunkSizeBytes ?? 2 * 1024 * 1024));
     const yieldEvery = Math.max(100, request.yieldIntervalCandles ?? 2000);
 
     const config = createV51PipelineConfig({
@@ -342,59 +342,59 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
     const encoder = new TextEncoder();
     const openFiles = new Set<string>();
     const createdFiles = new Set<string>();
+    const drainWriters: Array<() => Promise<void>> = [];
 
     const mkByteStreamWriter = async (fileName: string) => {
         await sink.openFile(fileName);
         openFiles.add(fileName);
         createdFiles.add(fileName);
         const sha = new IncrementalSha256();
-        let pendingChunks: Uint8Array[] = [];
-        let pendingBytes = 0;
+        let activeSlab = new Uint8Array(chunkLimit);
+        let activeBytes = 0;
+        const pendingWrites: Array<Promise<void>> = [];
+        let writeError: unknown;
         let wroteHeader = false;
         let closed = false;
 
-        const emitExactSlices = async (flushAll: boolean) => {
-            if (pendingBytes === 0) return;
-            const merged = new Uint8Array(pendingBytes);
-            let off = 0;
-            for (const c of pendingChunks) {
-                merged.set(c, off);
-                off += c.byteLength;
-            }
+        const awaitOldestWrite = async () => {
+            const oldest = pendingWrites.shift();
+            if (oldest) await oldest;
+            if (writeError !== undefined) throw writeError;
+        };
 
-            let cursor = 0;
-            while (pendingBytes - cursor >= chunkLimit) {
-                const slice = merged.subarray(cursor, cursor + chunkLimit);
-                sha.update(slice);
-                await sink.writeChunk(fileName, slice);
-                cursor += chunkLimit;
-            }
-            if (flushAll) {
-                if (cursor < pendingBytes) {
-                    const tail = merged.subarray(cursor);
-                    sha.update(tail);
-                    await sink.writeChunk(fileName, tail);
-                }
-                pendingChunks = [];
-                pendingBytes = 0;
-            } else {
-                const rem = merged.subarray(cursor);
-                pendingChunks = rem.byteLength > 0 ? [new Uint8Array(rem)] : [];
-                pendingBytes = rem.byteLength;
-            }
+        const drainWrites = async () => {
+            while (pendingWrites.length > 0) await awaitOldestWrite();
+            if (writeError !== undefined) throw writeError;
+        };
+
+        const emitSlab = async () => {
+            if (activeBytes === 0) return;
+            if (pendingWrites.length >= 2) await awaitOldestWrite();
+
+            const bytes = activeSlab.subarray(0, activeBytes);
+            sha.update(bytes);
+            const write = Promise.resolve().then(() => sink.writeChunk(fileName, bytes));
+            void write.catch(error => {
+                if (writeError === undefined) writeError = error;
+            });
+            pendingWrites.push(write);
+            activeSlab = new Uint8Array(chunkLimit);
+            activeBytes = 0;
         };
 
         const appendText = async (text: string) => {
-            const bytes = encoder.encode(text);
-            if (bytes.byteLength === 0) return;
-            pendingChunks.push(bytes);
-            pendingBytes += bytes.byteLength;
-            if (pendingBytes >= chunkLimit) {
-                await emitExactSlices(false);
+            const encoded = encoder.encode(text);
+            let offset = 0;
+            while (offset < encoded.byteLength) {
+                const take = Math.min(chunkLimit - activeBytes, encoded.byteLength - offset);
+                activeSlab.set(encoded.subarray(offset, offset + take), activeBytes);
+                activeBytes += take;
+                offset += take;
+                if (activeBytes === chunkLimit) await emitSlab();
             }
         };
 
-        return {
+        const writer = {
             writeHeader: async (headerLine: string) => {
                 wroteHeader = true;
                 await appendText(headerLine);
@@ -406,14 +406,18 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
             },
             close: async (): Promise<string> => {
                 if (!closed) {
-                    await emitExactSlices(true);
+                    await emitSlab();
+                    await drainWrites();
                     await sink.closeFile(fileName);
                     openFiles.delete(fileName);
                     closed = true;
                 }
                 return sha.digestHex();
-            }
+            },
+            drain: drainWrites
         };
+        drainWriters.push(writer.drain);
+        return writer;
     };
 
     try {
@@ -637,6 +641,7 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
             auditRemarks
         };
     } catch (err) {
+        await Promise.allSettled(drainWriters.map(drain => drain()));
         for (const f of Array.from(openFiles)) {
             try { await sink.closeFile(f); } catch { }
         }
@@ -779,7 +784,8 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
             }
         };
 
-        const result = await exportV51ToFolderOrOpfs({
+        const { exportV51ToFolderOrOpfsInWorker } = await import('../workers/V51StreamingExportWorkerClient');
+        const result = await exportV51ToFolderOrOpfsInWorker({
             rawCandleBuffer,
             symbol,
             interval,
@@ -977,6 +983,7 @@ export async function exportV51SplitToSinks(params: {
     readonly onProgress?: (pct: number, detail: string) => void;
     readonly sourceTimestampBounds?: RawSourceTimestampBounds;
     readonly signal?: AbortSignal;
+    readonly runExport?: (request: V5StreamingExportRequest) => Promise<V51StreamingExportResult>;
     readonly onBeforeCommit?: (res: {
         readonly discovery: V51StreamingExportResult;
         readonly holdout: V51StreamingExportResult;
@@ -1070,8 +1077,9 @@ export async function exportV51SplitToSinks(params: {
 
     const fileNames = getV51FileNames(params.symbol, params.interval);
     let discovery: V51StreamingExportResult | null = null;
+    let holdout: V51StreamingExportResult | null = null;
     try {
-        discovery = await exportV51ToFolderOrOpfs({
+        const discoveryRequest: V5StreamingExportRequest = {
             rawCandleBuffer: discBuf,
             symbol: params.symbol,
             interval: params.interval,
@@ -1089,9 +1097,8 @@ export async function exportV51SplitToSinks(params: {
                     `Discovery: ${processed.toLocaleString()} / ${totalProcessed.toLocaleString()} candles`
                 );
             }
-        });
-
-        const holdout = await exportV51ToFolderOrOpfs({
+        };
+        const holdoutRequest: V5StreamingExportRequest = {
             rawCandleBuffer: holdBuf,
             warmupCandleBuffer: warmupView,
             symbol: params.symbol,
@@ -1110,7 +1117,31 @@ export async function exportV51SplitToSinks(params: {
                     `Holdout: ${processed.toLocaleString()} / ${totalProcessed.toLocaleString()} candles`
                 );
             }
-        });
+        };
+
+        if (params.runExport) {
+            const parallelController = new AbortController();
+            const abortParallel = () => parallelController.abort();
+            params.signal?.addEventListener('abort', abortParallel, { once: true });
+            if (params.signal?.aborted) parallelController.abort();
+            const runParallel = (request: V5StreamingExportRequest) =>
+                params.runExport!({ ...request, signal: parallelController.signal }).catch(error => {
+                    parallelController.abort();
+                    throw error;
+                });
+            const [discoveryResult, holdoutResult] = await Promise.allSettled([
+                runParallel(discoveryRequest),
+                runParallel(holdoutRequest)
+            ]);
+            params.signal?.removeEventListener('abort', abortParallel);
+            if (discoveryResult.status === 'rejected') throw discoveryResult.reason;
+            if (holdoutResult.status === 'rejected') throw holdoutResult.reason;
+            discovery = discoveryResult.value;
+            holdout = holdoutResult.value;
+        } else {
+            discovery = await exportV51ToFolderOrOpfs(discoveryRequest);
+            holdout = await exportV51ToFolderOrOpfs(holdoutRequest);
+        }
 
         if (discovery.manifest.endTimestamp >= holdout.manifest.startTimestamp) {
             throw new Error('V5.1 Split Error: Discovery and Holdout date ranges overlap.');

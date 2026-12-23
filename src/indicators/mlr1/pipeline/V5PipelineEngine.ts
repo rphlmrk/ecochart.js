@@ -2,7 +2,7 @@ import { ML1_CONFIG_D, ML1_CONFIG_D_3M, ML1_CONFIG_D_5M } from '../ML1FeatureCon
 import { createInitialML1FeatureStateV6, stepML1FeaturesV6, validateML1ConfigV6 } from '../ML1FeatureEngine';
 import type { ML1Candle, ML1FeatureStateV6, ML1Observation, ValidatedML1FeatureConfigV6 } from '../ML1FeatureTypes';
 import { validateV4MTFConfig, type ValidatedV4MTFGlobalConfig } from '../mtf/MTFConfig';
-import { createInitialV4MTFState } from '../mtf/MTFState';
+import { createInitialV4MTFState, validateV4MTFState } from '../mtf/MTFState';
 import { stepV4MTFCombined } from '../mtf/MTFFeatureEngine';
 import { alignV4MTFContext } from '../mtf/MTFAligner';
 import type { V4HTFIncompleteDiagnostic, V4MTFState, V4MTFTimeframeContext } from '../mtf/MTFTypes';
@@ -75,6 +75,24 @@ import {
 } from './V5OutcomeContracts';
 
 export const V5_3M5M_MTF_VERSION = 'M5_3M5M_v1';
+
+const V5_DTFX_LIFECYCLE_PHASE_RANK: Readonly<Record<string, number>> = Object.freeze({
+    LEG_ENDED: 0,
+    BROKEN: 1,
+    GAP_RESET: 1,
+    CREATED: 2,
+    RETESTED: 3,
+    MITIGATED: 4,
+    EVICTED: 5
+});
+
+function compareV5DtfxLifecycleEvents(a: V5DTFXLifecycleEvent, b: V5DTFXLifecycleEvent): number {
+    return a.confirmationBaseBarIndex - b.confirmationBaseBarIndex ||
+        a.zoneTimeframe.localeCompare(b.zoneTimeframe) ||
+        (V5_DTFX_LIFECYCLE_PHASE_RANK[a.eventType] ?? 9) -
+        (V5_DTFX_LIFECYCLE_PHASE_RANK[b.eventType] ?? 9) ||
+        a.lifecycleId.localeCompare(b.lifecycleId);
+}
 
 // =========================================================================
 // 1. DTFX Zone Lifecycle Reducer (LEG_ENDED is censored, never BROKEN)
@@ -1360,6 +1378,9 @@ export class V5PipelineRunner {
         this.config = config;
         this.featureState = createInitialML1FeatureStateV6(config.featureConfig);
         this.mtfState = config.mtfConfig ? createInitialV4MTFState(config.mtfConfig) : null;
+        if (this.mtfState !== null && config.mtfConfig !== null) {
+            validateV4MTFState(this.mtfState, config.mtfConfig);
+        }
         this.gridAnchor = config.sourceTimestampBounds?.startTimestamp ?? null;
     }
 
@@ -1454,7 +1475,14 @@ export class V5PipelineRunner {
         const featStep = stepML1FeaturesV6(candle, this.featureBarOffset, this.featureState, this.config.featureConfig);
         this.featureState = featStep.nextState;
         if (this.mtfState !== null && this.config.mtfConfig !== null) {
-            this.mtfState = stepV4MTFCombined(candle, isBarClosed, this.mtfState, this.config.mtfConfig, this.featureBarOffset).nextState;
+            this.mtfState = stepV4MTFCombined(
+                candle,
+                isBarClosed,
+                this.mtfState,
+                this.config.mtfConfig,
+                this.featureBarOffset,
+                { skipDeepValidation: true }
+            ).nextState;
         }
         this.featureBarOffset++;
     }
@@ -1538,11 +1566,24 @@ export class V5PipelineRunner {
         let context5m: V4MTFTimeframeContext | null = null;
         let htf5mDiagnostic: V4HTFIncompleteDiagnostic | null = null;
         if (this.mtfState !== null && this.config.mtfConfig !== null) {
-            const combined = stepV4MTFCombined(candle, true, this.mtfState, this.config.mtfConfig, this.featureBarOffset + barIndex);
+            const combined = stepV4MTFCombined(
+                candle,
+                true,
+                this.mtfState,
+                this.config.mtfConfig,
+                this.featureBarOffset + barIndex,
+                { skipDeepValidation: true }
+            );
             this.mtfState = combined.nextState;
             htf3mDiagnostic = this.mtfState.state3m.aggregation.lastDiagnostic;
             htf5mDiagnostic = this.mtfState.state5m.aggregation.lastDiagnostic;
-            const aligned = alignV4MTFContext(backboneStep.observationTimestamp, symbol, this.mtfState, this.config.mtfConfig);
+            const aligned = alignV4MTFContext(
+                backboneStep.observationTimestamp,
+                symbol,
+                this.mtfState,
+                this.config.mtfConfig,
+                { skipDeepValidation: true }
+            );
             context3m = aligned.context3m;
             context5m = aligned.context5m;
         }
@@ -1594,21 +1635,7 @@ export class V5PipelineRunner {
         this.dtfxState = dtfxRes.nextState;
 
         // 6. Update DTFX lifecycle reducer in per-timeframe causal phase order (timeframes are independent: LEG_ENDED -> BROKEN/GAP_RESET -> CREATED -> RETESTED -> MITIGATED -> EVICTED)
-        const phaseRank: Record<string, number> = {
-            LEG_ENDED: 0,
-            BROKEN: 1,
-            GAP_RESET: 1,
-            CREATED: 2,
-            RETESTED: 3,
-            MITIGATED: 4,
-            EVICTED: 5
-        };
-        const causalDtfxEvents = [...dtfxRes.lifecycleEvents].sort((a, b) =>
-            a.confirmationBaseBarIndex - b.confirmationBaseBarIndex ||
-            a.zoneTimeframe.localeCompare(b.zoneTimeframe) ||
-            (phaseRank[a.eventType] ?? 9) - (phaseRank[b.eventType] ?? 9) ||
-            a.lifecycleId.localeCompare(b.lifecycleId)
-        );
+        const causalDtfxEvents = [...dtfxRes.lifecycleEvents].sort(compareV5DtfxLifecycleEvents);
         this.dtfxReducer.applyEvents(causalDtfxEvents, {
             '1m': phlRes.legContexts['1m'].currentPhlLegId,
             '3m': phlRes.legContexts['3m'].currentPhlLegId,
