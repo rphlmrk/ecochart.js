@@ -66,6 +66,7 @@ interface WaveNodeRef {
     readonly time: number;
     readonly price: number;
     readonly type: 'high' | 'low';
+    readonly label?: string;
 }
 
 export interface StrictCBCWaveLabelerState {
@@ -97,6 +98,9 @@ export interface StrictCBCWaveLabelerState {
     readonly prevPivot: WaveNodeRef | null;
     readonly lastPivot: WaveNodeRef | null;
     readonly prevLegFib50: number | null;
+    readonly fibPivCount: number;
+    readonly fib50StartBar: number | null;
+    readonly fib50RefLabel: string;
     readonly lastWaveLabel: string;
     readonly rangeOriginNode: WaveNodeRef | null;
     readonly preSweepBullIdx: number;
@@ -155,6 +159,8 @@ export interface StrictCBCWaveTestTelemetry {
     readonly rangeTop: number | null;
     readonly rangeBot: number | null;
     readonly prevLegFib50: number | null;
+    readonly fib50StartSnapshot: { readonly barIndex: number } | null;
+    readonly fib50RefLabel: string;
     readonly confirmedWaveEvent: string;
     readonly isSweepEvent: boolean;
     readonly confirmedPivotsOnBar: readonly StrictZigZagPivot[];
@@ -242,6 +248,9 @@ export function createInitialWaveLabelerState(): StrictCBCWaveLabelerState {
         prevPivot: null,
         lastPivot: null,
         prevLegFib50: null,
+        fibPivCount: 0,
+        fib50StartBar: null,
+        fib50RefLabel: '',
         lastWaveLabel: '',
         rangeOriginNode: null,
         preSweepBullIdx: 0,
@@ -274,9 +283,9 @@ export function stepStrictCBCWaveLabeler(
         type: piv.type
     };
 
-    const nextPrevLegFib50 = prev.lastPivot !== null
-        ? (prev.lastPivot.price + piv.price) * 0.5
-        : prev.prevLegFib50;
+    let nextPrevLegFib50 = prev.prevLegFib50;
+    let nextFib50StartBar = prev.fib50StartBar;
+    let nextFib50RefLabel = prev.fib50RefLabel;
 
     let mode = prev.mode;
     let bullLetterIdx = prev.bullLetterIdx;
@@ -801,6 +810,26 @@ export function stepStrictCBCWaveLabeler(
         }
     }
 
+    const finalNodeRef: WaveNodeRef = { ...nodeRef, label };
+    const nextFibPivCount = isFlipOrBreak ? 1 : prev.fibPivCount + 1;
+
+    // Lock 50% only on 3rd, 5th, 7th... pivot of a sequence (e.g. -C, -E, -G),
+    // anchoring to the preceding pivot pair (-A,-B; -C,-D; -E,-F) and holding on -D, -F, -H.
+    if (
+        nextFibPivCount >= 3 &&
+        nextFibPivCount % 2 === 1 &&
+        prev.prevPivot !== null &&
+        prev.lastPivot !== null
+    ) {
+        const pA = prev.prevPivot;
+        const pB = prev.lastPivot;
+        nextPrevLegFib50 = (pA.price + pB.price) * 0.5;
+        nextFib50StartBar = pA.barIndex;
+        const labelA = pA.label ?? '';
+        const labelB = pB.label ?? '';
+        nextFib50RefLabel = labelA && labelB ? `50% ${labelA},${labelB}` : '50%';
+    }
+
     const node: StrictCBCWaveNode = {
         id: piv.id,
         barIndex: piv.barIndex,
@@ -841,8 +870,11 @@ export function stepStrictCBCWaveLabeler(
         rangeHighFailed,
         rangeLowFailed,
         prevPivot: prev.lastPivot,
-        lastPivot: nodeRef,
+        lastPivot: finalNodeRef,
         prevLegFib50: nextPrevLegFib50,
+        fibPivCount: nextFibPivCount,
+        fib50StartBar: nextFib50StartBar,
+        fib50RefLabel: nextFib50RefLabel,
         lastWaveLabel: label,
         rangeOriginNode,
         preSweepBullIdx,
@@ -894,6 +926,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
     public cachedMacroRefAnnotations: StrictCBCMacroRefAnnotation[] = [];
     public cachedRanges: StrictCBCRangeSegment[] = [];
     public activePivot: { barIndex: number; price: number; type: 'high' | 'low' } | null = null;
+    private activeFib50: { price: number; startBar: number; label: string } | null = null;
 
     // Pooled BitmapText container so IndicatorManager hides all labels cleanly on toggle
     private labelContainer: Container | null = null;
@@ -994,6 +1027,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         this.cachedMacroRefAnnotations = [];
         this.cachedRanges = [];
         this.activePivot = null;
+        this.activeFib50 = null;
         this.lastSyncedLength = -1;
         this.lastSyncedRev = -1;
         const tf = this.getParam<string>('timeframe', 'Current');
@@ -1172,6 +1206,10 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                         rangeTop: nextWaveState.rangeTop,
                         rangeBot: nextWaveState.rangeBot,
                         prevLegFib50: nextWaveState.prevLegFib50,
+                        fib50StartSnapshot: nextWaveState.fib50StartBar !== null
+                            ? { barIndex: nextWaveState.fib50StartBar }
+                            : null,
+                        fib50RefLabel: nextWaveState.fib50RefLabel,
                         confirmedWaveEvent: waveNodesOnBar.length > 0
                             ? waveNodesOnBar[waveNodesOnBar.length - 1].label
                             : '',
@@ -1305,6 +1343,10 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                     rangeTop: waveState.rangeTop,
                     rangeBot: waveState.rangeBot,
                     prevLegFib50: waveState.prevLegFib50,
+                    fib50StartSnapshot: waveState.fib50StartBar !== null
+                        ? { barIndex: waveState.fib50StartBar }
+                        : null,
+                    fib50RefLabel: waveState.fib50RefLabel,
                     confirmedWaveEvent: waveNodesOnBar.length > 0
                         ? waveNodesOnBar[waveNodesOnBar.length - 1].label
                         : '',
@@ -1411,6 +1453,10 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                     rangeTop: waveState.rangeTop,
                     rangeBot: waveState.rangeBot,
                     prevLegFib50: waveState.prevLegFib50,
+                    fib50StartSnapshot: waveState.fib50StartBar !== null
+                        ? { barIndex: waveState.fib50StartBar }
+                        : null,
+                    fib50RefLabel: waveState.fib50RefLabel,
                     confirmedWaveEvent: '',
                     isSweepEvent: false,
                     confirmedPivotsOnBar: [],
@@ -1532,6 +1578,10 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 rangeTop: waveState.rangeTop,
                 rangeBot: waveState.rangeBot,
                 prevLegFib50: waveState.prevLegFib50,
+                fib50StartSnapshot: waveState.fib50StartBar !== null
+                    ? { barIndex: waveState.fib50StartBar }
+                    : null,
+                fib50RefLabel: waveState.fib50RefLabel,
                 confirmedWaveEvent: waveNodesOnBar.length > 0
                     ? waveNodesOnBar[waveNodesOnBar.length - 1].label
                     : '',
@@ -1695,6 +1745,13 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 barIndex: Math.min(len - 1, Math.max(0, lastRow.activePivotSnapshot.barIndex)),
                 price: lastRow.activePivotSnapshot.price,
                 type: lastRow.activePivotSnapshot.type
+            }
+            : null;
+        this.activeFib50 = lastRow && lastRow.prevLegFib50 !== null && lastRow.fib50StartSnapshot !== null && len > 0
+            ? {
+                price: lastRow.prevLegFib50,
+                startBar: Math.min(len - 1, Math.max(0, lastRow.fib50StartSnapshot.barIndex)),
+                label: lastRow.fib50RefLabel || '50%'
             }
             : null;
         this.lastSyncedLength = len;
@@ -1869,14 +1926,12 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
             }
         }
 
-        // 3) Active 50% midpoint line of the last confirmed pivot leg
-        let fibLabelAnchor: { x: number; y: number; price: number } | null = null;
-        if (showFib50 && pivots.length >= 2) {
-            const pA = pivots[pivots.length - 2];
-            const pB = pivots[pivots.length - 1];
-            const fib50 = (pA.price + pB.price) * 0.5;
-            const lastBarIdx = Math.max(pB.barIndex, r.dataStore.length - 1);
-            const x1 = Math.max(minX, r.getCandleCenterX(pA.barIndex));
+        // 3) Active locked 50% midpoint line (locks on -C to -A,-B; holds through -D; moves on -E to -C,-D)
+        let fibLabelAnchor: { x: number; y: number; price: number; text: string } | null = null;
+        if (showFib50 && this.activeFib50) {
+            const fib50 = this.activeFib50.price;
+            const lastBarIdx = Math.max(this.activeFib50.startBar, r.dataStore.length - 1);
+            const x1 = Math.max(minX, r.getCandleCenterX(this.activeFib50.startBar));
             const x2 = Math.min(maxX, r.getCandleCenterX(lastBarIdx) + 24);
             const y50 = r.priceToY(fib50);
             if (x2 > x1) {
@@ -1884,7 +1939,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 if (drawDashedHorizontalLine(g, x1, x2, y50, 4, 3)) {
                     g.stroke({ color: 0xff9800, width: 1.5, alpha: 0.9 });
                 }
-                fibLabelAnchor = { x: x2, y: y50, price: fib50 };
+                fibLabelAnchor = { x: x2, y: y50, price: fib50, text: this.activeFib50.label };
             }
         }
 
@@ -1995,7 +2050,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         if (fibLabelAnchor) {
             const lbl = this.allocLabel(lblIdx++, Math.max(10, Math.min(14, labelFontSize - 3)), 0, 0.5);
             const p = fibLabelAnchor.price;
-            lbl.text = `50% (${p >= 10 ? p.toFixed(2) : p.toPrecision(5)})`;
+            lbl.text = `${fibLabelAnchor.text} (${p >= 10 ? p.toFixed(2) : p.toPrecision(5)})`;
             lbl.tint = 0xff9800;
             lbl.x = fibLabelAnchor.x + 4;
             lbl.y = fibLabelAnchor.y;
@@ -2052,6 +2107,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         this.cachedMacroRefAnnotations = [];
         this.cachedRanges = [];
         this.activePivot = null;
+        this.activeFib50 = null;
         this.lastSyncedLength = -1;
         this.lastSyncedRev = -1;
         this.waveModeCodes.fill(WAVE_MODE_NONE);
@@ -2072,6 +2128,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         this.cachedMacroRefAnnotations = [];
         this.cachedRanges = [];
         this.activePivot = null;
+        this.activeFib50 = null;
         this.waveModeCodes = new Int8Array(0);
         this.inRangeFlags = new Int8Array(0);
         this.isSweepFlags = new Int8Array(0);
