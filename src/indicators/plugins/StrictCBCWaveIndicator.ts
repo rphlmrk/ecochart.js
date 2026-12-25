@@ -447,7 +447,10 @@ export function stepStrictCBCWaveLabeler(
             mode = 'TREND_BEAR';
             isFlipOrBreak = true;
 
-            const priorRange = Math.abs(rangeTop - rangeBot);
+            const refHigh = wasBullOriginSweep
+                ? rangeTop
+                : (lastRangeHighNode?.price ?? lastRangeHigh ?? rangeTop);
+            const priorRange = Math.abs(refHigh - rangeBot);
             const rawExt = priorRange > 0 ? (rangeBot - piv.price) / priorRange : 0;
             if (priorRange > 0 && Number.isFinite(rawExt) && rawExt > 0) {
                 nodeExtRatio = rawExt;
@@ -519,7 +522,10 @@ export function stepStrictCBCWaveLabeler(
             mode = 'TREND_BULL';
             isFlipOrBreak = true;
 
-            const priorRange = Math.abs(rangeTop - rangeBot);
+            const refLow = wasBearOriginSweep
+                ? rangeBot
+                : (lastRangeLowNode?.price ?? lastRangeLow ?? rangeBot);
+            const priorRange = Math.abs(rangeTop - refLow);
             const rawExt = priorRange > 0 ? (piv.price - rangeTop) / priorRange : 0;
             if (priorRange > 0 && Number.isFinite(rawExt) && rawExt > 0) {
                 nodeExtRatio = rawExt;
@@ -813,10 +819,10 @@ export function stepStrictCBCWaveLabeler(
             bullLetterIdx += 1;
             if (lastMacroHigh === null || piv.price > lastMacroHigh) {
                 if (lastMacroHigh !== null) {
-                    const refLow = prevMacroLow ?? lastMacroLow;
-                    if (refLow !== null) {
-                        const priorLegRange = Math.abs(lastMacroHigh - refLow);
-                        const rawExt = priorLegRange > 0 ? (piv.price - lastMacroHigh) / priorLegRange : 0;
+                    const refLow = lastMacroLow;
+                    if (refLow !== null && lastMacroHigh > refLow) {
+                        const priorLegRange = lastMacroHigh - refLow;
+                        const rawExt = (piv.price - lastMacroHigh) / priorLegRange;
                         if (priorLegRange > 0 && Number.isFinite(rawExt) && rawExt > 0) {
                             nodeExtRatio = rawExt;
                             nodeExtZone = classifyMacroExtZone(rawExt);
@@ -882,10 +888,10 @@ export function stepStrictCBCWaveLabeler(
             bearLetterIdx += 1;
             if (lastMacroLow === null || piv.price < lastMacroLow) {
                 if (lastMacroLow !== null) {
-                    const refHigh = prevMacroHigh ?? lastMacroHigh;
-                    if (refHigh !== null) {
-                        const priorLegRange = Math.abs(refHigh - lastMacroLow);
-                        const rawExt = priorLegRange > 0 ? (lastMacroLow - piv.price) / priorLegRange : 0;
+                    const refHigh = lastMacroHigh;
+                    if (refHigh !== null && refHigh > lastMacroLow) {
+                        const priorLegRange = refHigh - lastMacroLow;
+                        const rawExt = (lastMacroLow - piv.price) / priorLegRange;
                         if (priorLegRange > 0 && Number.isFinite(rawExt) && rawExt > 0) {
                             nodeExtRatio = rawExt;
                             nodeExtZone = classifyMacroExtZone(rawExt);
