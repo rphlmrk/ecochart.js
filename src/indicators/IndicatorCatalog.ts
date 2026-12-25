@@ -12,6 +12,7 @@ import {
     PeriodSeparatorIndicator,
     ProtectedHighsLowsIndicator,
     SMAIndicator,
+    StrictCBCWaveTestIndicator,
     StrictCBCZigZagIndicator,
     TemplateTeacherIndicator,
     VolumeCandleSizeIndicator,
@@ -176,6 +177,31 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
         isCausalTeacher: true,
         factory: () => new StrictCBCZigZagIndicator(),
         matches: indicator => indicator instanceof StrictCBCZigZagIndicator,
+        contractProfiles: [
+            {
+                name: 'Off',
+                params: { timeframe: 'Current', largeCandleSplit: 'Off' },
+                htfConfigs: [
+                    { label: '3m', tfMs: 180_000, params: { timeframe: '3m', largeCandleSplit: 'Off' } },
+                    { label: '5m', tfMs: 300_000, params: { timeframe: '5m', largeCandleSplit: 'Off' } }
+                ],
+                barCount: 140
+            },
+            {
+                name: '0.40% Synth3',
+                params: { timeframe: 'Current', largeCandleSplit: '0.40% (Synth3)' },
+                htfConfigs: [{ label: '5m', tfMs: 300_000, params: { timeframe: '5m', largeCandleSplit: '0.40% (Synth3)' } }],
+                barCount: 140
+            }
+        ]
+    },
+    {
+        type: 'STRICT_CBC_WAVE_TEST',
+        name: 'Strict CBC Wave Test (Temp)',
+        showInPicker: true,
+        isCausalTeacher: true,
+        factory: () => new StrictCBCWaveTestIndicator(),
+        matches: indicator => indicator instanceof StrictCBCWaveTestIndicator,
         contractProfiles: [
             {
                 name: 'Off',

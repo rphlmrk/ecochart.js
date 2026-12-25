@@ -29,3 +29,17 @@ export {
     type TemplateTeacherState,
     type TemplateTeacherTelemetry
 } from './TemplateTeacherIndicator';
+export {
+    StrictCBCWaveTestIndicator,
+    createInitialWaveLabelerState,
+    formatStrictCBCWaveLabel,
+    stepStrictCBCWaveLabeler,
+    type StrictCBCWaveMode,
+    type StrictCBCWaveNode,
+    type StrictCBCMacroRefAnnotation,
+    type StrictCBCRangeSegment,
+    type StrictCBCWaveLabelerState,
+    type StrictCBCWaveTestConfig,
+    type StrictCBCWaveTestTeacherState,
+    type StrictCBCWaveTestTelemetry
+} from './StrictCBCWaveTestIndicator';
