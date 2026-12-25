@@ -237,6 +237,18 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
     private lastSyncedRev = -1;
     private alertedFlipIds = new Set<string>();
 
+    // O(N) mutable closed-bar snapshot cache (keeps stepBar() 100% immutable for runTeacher / stepBarStrict)
+    private fastClosedConfigHash = '';
+    private fastClosedCount = 0;
+    private fastClosedContext: StepEngineContext | null = null;
+    private fastClosedPrevTime: number | null = null;
+    private fastClosedPrefixSnapshot: Float64Array | null = null;
+    private fastClosedTelemetry: ChronosV52BarTelemetry[] = [];
+    private fastClosedEvents: CausalTeacherEvent[] = [];
+    private fastLiveContext: StepEngineContext | null = null;
+    private fastCachedTelemetry: ChronosV52BarTelemetry[] = [];
+    private fastCachedEvents: CausalTeacherEvent[] = [];
+
     // GPU instanced buffers (all mesh IDs strictly prefixed with `${this.id}_`)
     private gpuPhlData = new Float32Array(0);
     private gpuPhlCount = 0;
@@ -328,12 +340,56 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
 
     protected override onParamsUpdated(): void {
         super.onParamsUpdated();
+        this.invalidateFastCache();
         this.lastSyncedLength = -1;
         this.lastSyncedRev = -1;
         this.gpuPhlKey = '';
         this.gpuDtfxKey = '';
         this.gpuPbKey = '';
         this.gpuTradeKey = '';
+    }
+
+    private invalidateFastCache(): void {
+        this.fastClosedConfigHash = '';
+        this.fastClosedCount = 0;
+        this.fastClosedContext = null;
+        this.fastClosedPrevTime = null;
+        this.fastClosedPrefixSnapshot = null;
+        this.fastClosedTelemetry = [];
+        this.fastClosedEvents = [];
+        this.fastLiveContext = null;
+        this.fastCachedTelemetry = [];
+        this.fastCachedEvents = [];
+        this.lastCalculatedIdx = -1;
+    }
+
+    private ensureFastValuesCapacity(requiredLen: number): void {
+        if (requiredLen <= this.values.length) return;
+        let cap = Math.max(this.values.length, 20000);
+        while (cap < requiredLen) cap *= 2;
+        const next = new Float64Array(cap);
+        next.set(this.values);
+        this.values = next;
+    }
+
+    private isFastPrefixSnapshotValid(ds: DataStore, checkBars: number): boolean {
+        if (checkBars === 0) return true;
+        if (!this.fastClosedPrefixSnapshot || this.fastClosedPrefixSnapshot.length < checkBars * 6) {
+            return false;
+        }
+        const totalFloats = checkBars * 6;
+        const data = ds.data;
+        const snap = this.fastClosedPrefixSnapshot;
+        for (let k = 0; k < totalFloats; k++) {
+            if (data[k] !== snap[k]) return false;
+        }
+        return true;
+    }
+
+    private computeFastCacheHash(ds: DataStore, baseIntervalMs: number): string {
+        const paramSig = this.params.map(p => `${p.id}=${String(p.value)}`).join('|');
+        const extra = this.onStateHashKey();
+        return `${this.id}::${this.currentSymbol}::${ds.interval}::${baseIntervalMs}::${paramSig}::${extra}`;
     }
 
     private clearOutputs(): void {
@@ -376,6 +432,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
     }
 
     protected override onResetTeacher(): void {
+        this.invalidateFastCache();
         this.isSupportedTimeframe = true;
         this.latestSessionTag = 'ASIA';
         this.lastSyncedLength = -1;
@@ -585,6 +642,16 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
         isDiscontinuity: boolean
     ): CausalTeacherStepResult<StepEngineContext, ChronosV52BarTelemetry> {
         const ctx = ChronosV52SystemIndicator.cloneContext(prevState);
+        return this.stepBarInPlace(candle, barIndex, ctx, config, isDiscontinuity);
+    }
+
+    private stepBarInPlace(
+        candle: CausalTeacherBar,
+        barIndex: number,
+        ctx: StepEngineContext,
+        config: ChronosV52Config,
+        isDiscontinuity: boolean
+    ): CausalTeacherStepResult<StepEngineContext, ChronosV52BarTelemetry> {
         const chartTfMs = config.baseIntervalMs;
         const t = candle.time;
         const o = candle.open;
@@ -1535,20 +1602,156 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
         this.lastSyncedRev = rev;
     }
 
-    public override calculate(ds: DataStore): void {
-        if (ds.length > 0) {
-            this.runtimeChartTfMs = this.detectDataStoreIntervalMs(ds);
+    public override getCachedTelemetry(): readonly ChronosV52BarTelemetry[] {
+        return this.fastCachedTelemetry;
+    }
+
+    public override getCachedEvents(): readonly CausalTeacherEvent[] {
+        return this.fastCachedEvents;
+    }
+
+    public override getCurrentTeacherState(): Readonly<StepEngineContext> | null {
+        return this.fastLiveContext;
+    }
+
+    public override getClosedBarCount(): number {
+        return this.fastClosedCount;
+    }
+
+    private syncFastWithDataStore(ds: DataStore, isClosedTick: boolean): void {
+        const len = ds.length;
+        if (len === 0) {
+            this.values.fill(0);
+            this.invalidateFastCache();
+            this.revision++;
+            this.syncOutputsFromTeacherState(ds);
+            return;
         }
-        super.calculate(ds);
+
+        this.ensureFastValuesCapacity(len);
+
+        const baseIntervalMs = this.detectDataStoreIntervalMs(ds);
+        this.runtimeChartTfMs = baseIntervalMs;
+        const config = this.createConfig();
+        const gapThresholdMs = this.getGapThresholdMs(baseIntervalMs, config);
+        const configHash = this.computeFastCacheHash(ds, baseIntervalMs);
+        const targetClosedCount = isClosedTick ? len : Math.max(0, len - 1);
+
+        const canReuseCache =
+            this.fastClosedConfigHash === configHash &&
+            this.fastClosedCount <= len &&
+            (isClosedTick ? this.fastClosedCount <= targetClosedCount : this.fastClosedCount <= Math.max(1, len)) &&
+            this.isFastPrefixSnapshotValid(ds, Math.min(this.fastClosedCount, targetClosedCount));
+
+        if (!canReuseCache) {
+            this.invalidateFastCache();
+            this.fastClosedConfigHash = configHash;
+            this.fastClosedContext = ChronosV52SystemIndicator.createInitialContext();
+            this.fastClosedPrevTime = null;
+            this.fastClosedCount = 0;
+            this.fastClosedTelemetry = [];
+            this.fastClosedEvents = [];
+            this.values.fill(0, 0, len);
+        } else if (!isClosedTick && this.fastClosedCount === len) {
+            const unchanged = this.isFastPrefixSnapshotValid(ds, len);
+            if (unchanged) {
+                return;
+            }
+            this.invalidateFastCache();
+            this.fastClosedConfigHash = configHash;
+            this.fastClosedContext = ChronosV52SystemIndicator.createInitialContext();
+            this.fastClosedPrevTime = null;
+            this.fastClosedCount = 0;
+            this.fastClosedTelemetry = [];
+            this.fastClosedEvents = [];
+            this.values.fill(0, 0, len);
+        }
+
+        const data = ds.data;
+        if (this.fastClosedContext === null) {
+            this.fastClosedContext = ChronosV52SystemIndicator.createInitialContext();
+        }
+
+        // O(N) closed-bar replay: mutate the working context directly with ZERO per-bar cloneContext() calls
+        if (this.fastClosedCount < targetClosedCount) {
+            const workingCtx = this.fastClosedContext;
+            let prevTime = this.fastClosedPrevTime;
+
+            for (let i = this.fastClosedCount; i < targetClosedCount; i++) {
+                const base = i * 6;
+                const candle: CausalTeacherBar = {
+                    time: data[base],
+                    open: data[base + 1],
+                    high: data[base + 2],
+                    low: data[base + 3],
+                    close: data[base + 4],
+                    volume: data[base + 5]
+                };
+                const delta = prevTime !== null ? (candle.time - prevTime) : baseIntervalMs;
+                const isDiscontinuity = prevTime !== null && (delta > baseIntervalMs || delta >= gapThresholdMs);
+
+                const res = this.stepBarInPlace(candle, i, workingCtx, config, isDiscontinuity);
+                this.fastClosedTelemetry[i] = res.telemetry;
+                this.values[i] = this.mapTelemetryToBarValue(res.telemetry);
+                if (res.events && res.events.length > 0) {
+                    for (let e = 0; e < res.events.length; e++) {
+                        this.fastClosedEvents.push(res.events[e]);
+                    }
+                }
+                prevTime = candle.time;
+            }
+
+            // Clone ONCE at the end of the closed-bar run to seal the immutable closed snapshot
+            this.fastClosedContext = ChronosV52SystemIndicator.cloneContext(workingCtx);
+            this.fastClosedPrevTime = prevTime;
+            this.fastClosedCount = targetClosedCount;
+            this.fastClosedPrefixSnapshot = data.slice(0, targetClosedCount * 6);
+        }
+
+        // Forming bar len - 1: clone closedContext ONCE and step forming bar in-place without mutating closed snapshot
+        if (!isClosedTick && len > targetClosedCount) {
+            const formingIdx = len - 1;
+            const base = formingIdx * 6;
+            const formingCandle: CausalTeacherBar = {
+                time: data[base],
+                open: data[base + 1],
+                high: data[base + 2],
+                low: data[base + 3],
+                close: data[base + 4],
+                volume: data[base + 5]
+            };
+            const prevTime = this.fastClosedPrevTime;
+            const delta = prevTime !== null ? (formingCandle.time - prevTime) : baseIntervalMs;
+            const isDiscontinuity = prevTime !== null && (delta > baseIntervalMs || delta >= gapThresholdMs);
+
+            const liveCtx = ChronosV52SystemIndicator.cloneContext(this.fastClosedContext);
+            const liveRes = this.stepBarInPlace(formingCandle, formingIdx, liveCtx, config, isDiscontinuity);
+
+            this.fastLiveContext = liveRes.nextState;
+            const liveTelemetry = this.fastClosedTelemetry.slice(0, targetClosedCount);
+            liveTelemetry.push(liveRes.telemetry);
+            this.fastCachedTelemetry = liveTelemetry;
+            this.fastCachedEvents = liveRes.events && liveRes.events.length > 0
+                ? [...this.fastClosedEvents, ...liveRes.events]
+                : this.fastClosedEvents.slice();
+            this.values[formingIdx] = this.mapTelemetryToBarValue(liveRes.telemetry);
+        } else {
+            this.fastLiveContext = ChronosV52SystemIndicator.cloneContext(this.fastClosedContext);
+            this.fastCachedTelemetry = this.fastClosedTelemetry.slice();
+            this.fastCachedEvents = this.fastClosedEvents.slice();
+        }
+
+        this.lastCalculatedIdx = len - 1;
+        this.revision++;
         this.syncOutputsFromTeacherState(ds);
     }
 
+    public override calculate(ds: DataStore): void {
+        this.syncFastWithDataStore(ds, false);
+    }
+
     public override update(ds: DataStore, isClosedTick: boolean): void {
-        if (ds.length > 0) {
-            this.runtimeChartTfMs = this.detectDataStoreIntervalMs(ds);
-        }
-        super.update(ds, isClosedTick);
-        this.syncOutputsFromTeacherState(ds);
+        this.syncFastWithDataStore(ds, isClosedTick);
 
         if (isClosedTick && this.isSupportedTimeframe && ds.length > 0 && this.getParam<boolean>('enableFlipAlerts', false)) {
             const closedBar = ds.length - 1;
@@ -2473,6 +2676,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
         this.gpuPbData = new Float32Array(0);
         this.gpuTradeData = new Float32Array(0);
         this.alertedFlipIds.clear();
+        this.invalidateFastCache();
         super.destroy();
     }
 }

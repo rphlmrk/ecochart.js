@@ -2243,9 +2243,14 @@ export class EcoChart {
         this.priceAxisRenderer.render();
 
         await this.network.connect(this.currentSymbol, this.currentInterval, (prependedCount = 0, isClosed = true) => {
-            if (prependedCount > 0 && !this.isLockedToEdge) {
-                const actualSpacing = this.renderer.candleSpacing * this.renderer.zoom;
-                this.renderer.cameraX += prependedCount * actualSpacing;
+            if (prependedCount > 0) {
+                if (!this.isLockedToEdge) {
+                    const actualSpacing = this.renderer.candleSpacing * this.renderer.zoom;
+                    this.renderer.cameraX += prependedCount * actualSpacing;
+                }
+                this.indicatorManager.resetAll();
+                this.renderer.isHistoricalDirty = true;
+                this.renderer.isSessionDirty = true;
             }
             this.indicatorManager.update(this.dataStore, isClosed); // Run Math Engine
             this.isDirty = true;

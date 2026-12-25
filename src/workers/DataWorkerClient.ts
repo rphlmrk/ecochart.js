@@ -18,12 +18,12 @@ export class DataWorkerClient {
         }
     }
 
-    public static async loadHistory(symbol: string, baseInterval: string, interval: string, cutoffTime: number): Promise<Float64Array> {
+    public static async loadHistory(symbol: string, baseInterval: string, interval: string, cutoffTime: number, limitMs?: number): Promise<Float64Array> {
         this.init();
         return new Promise(resolve => {
             const id = this.msgId++;
             this.callbacks.set(id, resolve);
-            this.worker.postMessage({ id, type: 'LOAD_HISTORY', payload: { symbol, baseInterval, interval, cutoffTime } });
+            this.worker.postMessage({ id, type: 'LOAD_HISTORY', payload: { symbol, baseInterval, interval, cutoffTime, limitMs } });
         });
     }
 

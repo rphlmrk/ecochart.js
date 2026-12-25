@@ -30,6 +30,10 @@ export class EcoChartDB extends Dexie {
             candles: 'id, symbol, [symbol+interval], time',
             drawings: 'id, symbol' // Index drawings by symbol so we can load them fast
         });
+        this.version(2).stores({
+            candles: 'id, symbol, [symbol+interval], [symbol+interval+time], time',
+            drawings: 'id, symbol'
+        });
     }
 }
 

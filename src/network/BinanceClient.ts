@@ -83,8 +83,8 @@ export class BinanceClient {
         return days === -1 ? Infinity : days * 24 * 60 * 60 * 1000;
     }
 
-    private async reloadFromDB(symbol: string, baseInterval: string, interval: string, cutoffTime: number, expectedKey: string): Promise<{ prepended: number, oldest: number }> {
-        const buffer = await DataWorkerClient.loadHistory(symbol, baseInterval, interval, cutoffTime);
+    private async reloadFromDB(symbol: string, baseInterval: string, interval: string, cutoffTime: number, expectedKey: string, limitMs?: number): Promise<{ prepended: number, oldest: number }> {
+        const buffer = await DataWorkerClient.loadHistory(symbol, baseInterval, interval, cutoffTime, limitMs);
         if (this.currentSyncKey !== expectedKey) return { prepended: 0, oldest: Date.now() }; // <-- ANTI-LEAK
 
         if (buffer && buffer.length > 0) {
@@ -98,17 +98,42 @@ export class BinanceClient {
         return await DataWorkerClient.fetchAndSaveChunk(symbol, baseInterval, startTime, endTime);
     }
 
-    private async startBackgroundSync(symbol: string, baseInterval: string, oldestLocal: number, cutoffTime: number, interval: string, expectedKey: string, onUpdate: (prependedCount?: number) => void) {
+    private async startBackgroundSync(
+        symbol: string,
+        baseInterval: string,
+        oldestLocal: number,
+        cutoffTime: number,
+        interval: string,
+        expectedKey: string,
+        onUpdate: (prependedCount?: number) => void,
+        limitMs?: number
+    ) {
         let currentEnd = oldestLocal - 1;
+        let fetchedAny = false;
+        let chunksSinceFlush = 0;
+        const FLUSH_CHUNK_INTERVAL = 5;
+
         while (currentEnd > cutoffTime && this.currentSyncKey === expectedKey) {
             const oldestFetched = await this.fetchAndSaveChunk(symbol, baseInterval, undefined, currentEnd);
             if (this.currentSyncKey !== expectedKey) break; // <-- ANTI-LEAK
             if (oldestFetched === 0) break;
             currentEnd = oldestFetched - 1;
+            fetchedAny = true;
+            chunksSinceFlush++;
 
-            const { prepended } = await this.reloadFromDB(symbol, baseInterval, interval, cutoffTime, expectedKey);
-            if (this.currentSyncKey !== expectedKey) break; // <-- ANTI-LEAK
-            onUpdate(prepended);
+            if (chunksSinceFlush >= FLUSH_CHUNK_INTERVAL) {
+                chunksSinceFlush = 0;
+                const { prepended } = await this.reloadFromDB(symbol, baseInterval, interval, cutoffTime, expectedKey, limitMs);
+                if (this.currentSyncKey !== expectedKey) break; // <-- ANTI-LEAK
+                if (prepended > 0) onUpdate(prepended);
+            }
+        }
+
+        if (fetchedAny && chunksSinceFlush > 0 && this.currentSyncKey === expectedKey) {
+            const { prepended } = await this.reloadFromDB(symbol, baseInterval, interval, cutoffTime, expectedKey, limitMs);
+            if (this.currentSyncKey === expectedKey && prepended > 0) {
+                onUpdate(prepended);
+            }
         }
     }
 
@@ -274,6 +299,7 @@ export class BinanceClient {
         const targetIntervalMs = TimeframeResampler.parseMs(interval);
 
         const limitMs = this.getLimitMs(interval);
+        const workerLimitMs = limitMs === Infinity ? -1 : limitMs;
         const rawCutoffTime = limitMs === Infinity ? 0 : Date.now() - limitMs;
 
         // Snap the cutoff time to the exact timeframe boundary to prevent partial/broken historical candles
@@ -283,30 +309,66 @@ export class BinanceClient {
         const shouldPersist = !favoritesManager.onlySaveFavorites || favoritesManager.isFavorite(symbol);
 
         const expectedKey = `${symbol}_${interval}`;
+        let oldestHydrated = Date.now();
+        let hydratedFromDB = false;
 
-        // --- 1. ONLINE-FIRST: FETCH LATEST 1,000 BARS DIRECT FROM BINANCE ---
+        // --- 1. COALESCED HYDRATION: LOAD DB + CATCH UP ONLINE BEFORE SINGLE INDICATOR REPLAY ---
         try {
             if (this.dataStore.length > 0) {
-                // FIX: If we are reconnecting, just patch the gap! Wiping the array causes the BLANK CHART.
+                // Reconnect path: patch gap only (syncMissingGap itself calls savedOnUpdate once if new bars arrived)
                 await this.syncMissingGap(symbol, interval, true);
-                if (this.currentSyncKey === expectedKey) onUpdate(0, true); // <-- ANTI-LEAK
             } else {
-                const liveBuffer = await DataWorkerClient.fetchGap(symbol, baseInterval, interval, 0, Date.now(), shouldPersist);
-                if (this.currentSyncKey === expectedKey && liveBuffer && liveBuffer.length > 0) { // <-- ANTI-LEAK
-                    this.dataStore.setFromBuffer(liveBuffer);
-                    onUpdate(0, true);
+                if (shouldPersist) {
+                    try {
+                        const resDB = await this.reloadFromDB(symbol, baseInterval, interval, cutoffTime, expectedKey, workerLimitMs);
+                        if (this.currentSyncKey !== expectedKey) return;
+                        if (this.dataStore.length > 0) {
+                            hydratedFromDB = true;
+                            oldestHydrated = resDB.oldest;
+                        }
+                    } catch { }
+                }
+
+                if (hydratedFromDB) {
+                    // DB already hydrated into dataStore: patch only missing tail gap without firing intermediate onUpdate
+                    const lastIdx = this.dataStore.length - 1;
+                    const lastCandleTime = this.dataStore.data[lastIdx * 6];
+                    if (Date.now() - lastCandleTime >= targetIntervalMs) {
+                        try {
+                            const fetchPromise = DataWorkerClient.fetchGap(symbol, baseInterval, interval, lastCandleTime, Date.now(), shouldPersist);
+                            const timeoutPromise = new Promise<Float64Array>((_, reject) =>
+                                setTimeout(() => reject(new Error('Startup gap sync timed out (4s)')), 4000)
+                            );
+                            const gapBuffer = await Promise.race([fetchPromise, timeoutPromise]);
+                            if (this.currentSyncKey === expectedKey && gapBuffer && gapBuffer.length > 0) {
+                                for (let i = 0; i < gapBuffer.length; i += 6) {
+                                    this.dataStore.appendOrUpdate(
+                                        gapBuffer[i], gapBuffer[i + 1], gapBuffer[i + 2],
+                                        gapBuffer[i + 3], gapBuffer[i + 4], gapBuffer[i + 5]
+                                    );
+                                }
+                            }
+                        } catch (err) {
+                            console.warn('[Binance] Startup gap catchup skipped or timed out:', err);
+                        }
+                    }
+                    if (this.currentSyncKey === expectedKey && this.dataStore.length > 0) {
+                        onUpdate(0, true);
+                    }
+                } else {
+                    const liveBuffer = await DataWorkerClient.fetchGap(symbol, baseInterval, interval, 0, Date.now(), shouldPersist);
+                    if (this.currentSyncKey === expectedKey && liveBuffer && liveBuffer.length > 0) { // <-- ANTI-LEAK
+                        this.dataStore.setFromBuffer(liveBuffer);
+                        oldestHydrated = liveBuffer[0];
+                        onUpdate(0, true);
+                    }
                 }
             }
         } catch (e) {
-            console.warn('[Binance] Online-first fetch failed, falling back to local DB', e);
-        }
-
-        // Offline fallback: Only query IndexedDB if this symbol is persisted
-        if (this.dataStore.length === 0 && shouldPersist) {
-            try {
-                const resDB = await this.reloadFromDB(symbol, baseInterval, interval, cutoffTime, expectedKey);
-                if (this.dataStore.length > 0 && this.currentSyncKey === expectedKey) onUpdate(resDB.prepended, true); // <-- ANTI-LEAK
-            } catch { }
+            console.warn('[Binance] Startup fetch failed:', e);
+            if (this.dataStore.length > 0 && this.currentSyncKey === expectedKey) {
+                onUpdate(0, true);
+            }
         }
 
         // --- 2. CONNECT WEBSOCKET IMMEDIATELY (LIVE CANDLES NEVER STALL) ---
@@ -316,24 +378,24 @@ export class BinanceClient {
 
         this.ws = new WebSocket(url);
 
-        // --- 3. BACKGROUND STITCH: ONLY FOR PERSISTED SYMBOLS ---
-        if (shouldPersist) {
-            (async () => {
-                try {
-                    if (this.currentSyncKey !== expectedKey) return;
-
-                    const resDB = await this.reloadFromDB(symbol, baseInterval, interval, cutoffTime, expectedKey);
-                    if (this.currentSyncKey === expectedKey && resDB.prepended > 0) { // <-- ANTI-LEAK
-                        onUpdate(resDB.prepended, true);
-                    }
-
-                    if (this.currentSyncKey === expectedKey) { // <-- ANTI-LEAK
-                        this.startBackgroundSync(symbol, baseInterval, resDB.oldest, cutoffTime, interval, expectedKey, (prep) => onUpdate(prep, true));
-                    }
-                } catch (err) {
+        // --- 3. BACKGROUND BACKFILL: ONLY IF OLDER HISTORY IS STILL MISSING ---
+        if (shouldPersist && this.currentSyncKey === expectedKey) {
+            const needOlderHistory = this.dataStore.length === 0 || (cutoffTime > 0 && oldestHydrated > cutoffTime + targetIntervalMs) || (cutoffTime === 0 && !hydratedFromDB);
+            if (needOlderHistory) {
+                const startOldest = this.dataStore.length > 0 ? this.dataStore.data[0] : oldestHydrated;
+                this.startBackgroundSync(
+                    symbol,
+                    baseInterval,
+                    startOldest,
+                    cutoffTime,
+                    interval,
+                    expectedKey,
+                    (prep) => onUpdate(prep, true),
+                    workerLimitMs
+                ).catch((err) => {
                     console.error('[Binance] Background history stitch error', err);
-                }
-            })();
+                });
+            }
         }
 
         this.ws.onopen = () => {

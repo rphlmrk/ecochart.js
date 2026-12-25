@@ -1490,6 +1490,104 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         p4Ind.destroy();
     });
 
+    runTest('13. O(N) calculate(ds)/update() parity vs immutable runTeacher(candles) & zero per-bar closed cloning', () => {
+        const candles = makeStrictCbcTradeWaveCandles(650, t0, 60_000);
+        const ds = new DataStore(candles.length);
+        ds.interval = '1m';
+        ds.setAll(candles.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+
+        const teacherInd = new ChronosV52SystemIndicator();
+        teacherInd.currentSymbol = 'SOLUSDT';
+        const runOut = teacherInd.runTeacher(candles, undefined, { baseIntervalMs: 60_000, strictMode: true });
+
+        const fastInd = new ChronosV52SystemIndicator();
+        fastInd.currentSymbol = 'SOLUSDT';
+        fastInd.calculate(ds);
+
+        assert(fastInd.getClosedBarCount() === candles.length - 1, `Expected closedBarCount=${candles.length - 1} after calculate(), got ${fastInd.getClosedBarCount()}`);
+        assert(
+            JSON.stringify(fastInd.getCachedTelemetry()) === JSON.stringify(runOut.telemetry),
+            'O(N) calculate(ds) telemetry diverged from immutable runTeacher(candles)'
+        );
+        assert(
+            JSON.stringify(fastInd.getCachedEvents()) === JSON.stringify(runOut.events),
+            'O(N) calculate(ds) events diverged from immutable runTeacher(candles)'
+        );
+        const fastState = fastInd.getCurrentTeacherState();
+        assert(fastState !== null, 'fastInd.getCurrentTeacherState() must be populated after calculate()');
+        assert(
+            fastState.phlZones.length === runOut.finalState.phlZones.length &&
+            fastState.dtfxZones.length === runOut.finalState.dtfxZones.length &&
+            fastState.pullbackZones.length === runOut.finalState.pullbackZones.length &&
+            fastState.allFlips.length === runOut.finalState.allFlips.length &&
+            fastState.historyTrades.length === runOut.finalState.historyTrades.length &&
+            fastState.activeTrades.length === runOut.finalState.activeTrades.length,
+            'O(N) final context counts diverged from runTeacher().finalState'
+        );
+
+        // Live forming tick -> settle close tick parity against fresh calculate(ds)
+        const baseCandles = candles.slice(0, candles.length - 1);
+        const lastBar = candles[candles.length - 1];
+        const closedRows = baseCandles.map((c): [number, number, number, number, number, number] => [c.time, c.open, c.high, c.low, c.close, c.volume]);
+
+        const dsLive = new DataStore(candles.length + 4);
+        dsLive.interval = '1m';
+        dsLive.setAll(closedRows);
+
+        const liveInd = new ChronosV52SystemIndicator();
+        liveInd.currentSymbol = 'SOLUSDT';
+        liveInd.update(dsLive, true);
+        assert(liveInd.getClosedBarCount() === baseCandles.length, 'closedBarCount must match settled bars');
+
+        // Push 2 noisy forming ticks on bar len-1 (must NOT advance closedBarCount or corrupt closed snapshot)
+        dsLive.setAll([...closedRows, [lastBar.time, lastBar.open, lastBar.high + 18, Math.max(1, lastBar.low - 18), lastBar.open + 9, lastBar.volume]]);
+        (dsLive as any).revision = 1;
+        liveInd.update(dsLive, false);
+        assert(liveInd.getClosedBarCount() === baseCandles.length, 'isClosedTick=false must not advance closedBarCount');
+
+        dsLive.setAll([...closedRows, [lastBar.time, lastBar.open, lastBar.high, lastBar.low, lastBar.close, lastBar.volume]]);
+        const settleBase = (candles.length - 1) * 6;
+        dsLive.data[settleBase] = lastBar.time;
+        dsLive.data[settleBase + 1] = lastBar.open;
+        dsLive.data[settleBase + 2] = lastBar.high;
+        dsLive.data[settleBase + 3] = lastBar.low;
+        dsLive.data[settleBase + 4] = lastBar.close;
+        dsLive.data[settleBase + 5] = lastBar.volume;
+        (dsLive as any).revision = 2;
+        liveInd.update(dsLive, true);
+        assert(liveInd.getClosedBarCount() === candles.length, 'isClosedTick=true must settle final bar');
+
+        assert(
+            JSON.stringify(liveInd.getCachedTelemetry()) === JSON.stringify(fastInd.getCachedTelemetry()),
+            'Live tick false->true telemetry diverged from fresh O(N) calculate(ds)'
+        );
+        assert(
+            JSON.stringify(liveInd.getCachedEvents()) === JSON.stringify(fastInd.getCachedEvents()),
+            'Live tick false->true events diverged from fresh O(N) calculate(ds)'
+        );
+
+        // Verify cloneContext() count on full O(N) replay is O(1) (at most 2 clones: 1 end-of-closed + 1 forming bar)
+        const origClone = (ChronosV52SystemIndicator as any).cloneContext;
+        let cloneCalls = 0;
+        (ChronosV52SystemIndicator as any).cloneContext = function (src: any) {
+            cloneCalls++;
+            return origClone.call(this, src);
+        };
+        try {
+            const benchInd = new ChronosV52SystemIndicator();
+            benchInd.currentSymbol = 'SOLUSDT';
+            benchInd.calculate(ds);
+            assert(cloneCalls <= 3, `Expected O(1) cloneContext calls on N=${candles.length} replay, got ${cloneCalls}`);
+            benchInd.destroy();
+        } finally {
+            (ChronosV52SystemIndicator as any).cloneContext = origClone;
+        }
+
+        teacherInd.destroy();
+        fastInd.destroy();
+        liveInd.destroy();
+    });
+
     console.log(`\nChronos V5.2 System Suite Results: ${passed} passed, ${failed} failed\n`);
     return failed === 0;
 }
