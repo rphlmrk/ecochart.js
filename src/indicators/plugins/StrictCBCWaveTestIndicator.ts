@@ -261,7 +261,7 @@ export function createInitialWaveLabelerState(): StrictCBCWaveLabelerState {
 export function stepStrictCBCWaveLabeler(
     prev: StrictCBCWaveLabelerState,
     piv: StrictZigZagPivot,
-    sweepLabelMode: StrictCBCSweepLabelMode = 'Sweep Reset (S-A / A)'
+    sweepLabelMode: StrictCBCSweepLabelMode = 'Continue + Prefix (U, S V, W)'
 ): {
     readonly nextState: StrictCBCWaveLabelerState;
     readonly node: StrictCBCWaveNode;
@@ -937,8 +937,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 id: 'sweepLabelMode',
                 name: 'Sweep Label Mode',
                 type: 'select',
-                value: 'Sweep Reset (S-A / A)',
-                options: ['Sweep Reset (S-A / A)', 'Continue + Prefix (U, S V, W)', 'Off']
+                value: 'Continue + Prefix (U, S V, W)',
+                options: ['Continue + Prefix (U, S V, W)', 'Sweep Reset (S-A / A)', 'Off']
             },
             { id: 'showWaveLabels', name: 'Show Wave Labels', type: 'boolean', value: true },
             { id: 'showMacroRefLabels', name: 'Show Macro Ref Labels (-B / B)', type: 'boolean', value: true },
@@ -1005,7 +1005,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         const baseMs = this.runtimeBaseIntervalMs ?? 60_000;
         const tfMs = this.getEffectiveTfMs(baseMs);
         const split = this.getParam<string>('largeCandleSplit', 'Off');
-        const sweepMode = this.getParam<string>('sweepLabelMode', 'Sweep Reset (S-A / A)');
+        const sweepMode = this.getParam<string>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
         return `base=${baseMs}|tf=${tfMs}|split=${split}|sweep=${sweepMode}`;
     }
 
@@ -1015,7 +1015,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         const zoneIntervalMs = this.getEffectiveTfMs(baseIntervalMs);
         const isHTF = zoneIntervalMs > baseIntervalMs;
         const largeCandleSplit = this.getParam<ChronosLargeCandleSplitMode>('largeCandleSplit', 'Off');
-        const sweepLabelMode = this.getParam<StrictCBCSweepLabelMode>('sweepLabelMode', 'Sweep Reset (S-A / A)');
+        const sweepLabelMode = this.getParam<StrictCBCSweepLabelMode>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
         return {
             symbol: this.currentSymbol || 'BTCUSDT',
             timeframe: tf,
@@ -1775,7 +1775,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         const showRangeLines = this.getParam<boolean>('showRangeLines', true);
         const showFib50 = this.getParam<boolean>('showFib50', true);
         const showConfirmDiamonds = this.getParam<boolean>('showConfirmDiamonds', true);
-        const sweepLabelMode = this.getParam<StrictCBCSweepLabelMode>('sweepLabelMode', 'Sweep Reset (S-A / A)');
+        const sweepLabelMode = this.getParam<StrictCBCSweepLabelMode>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
         const labelFontSize = Math.min(28, Math.max(10, Math.round(this.getParam<number>('labelFontSize', 16))));
 
         const bullTrend = parseColorAndAlpha(this.getParam<string>('bullTrendColor', '#B8860B'), 1.0);
@@ -1946,7 +1946,9 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 const isHigh = n.type === 'high';
                 const lbl = this.allocLabel(lblIdx++, labelFontSize, 0.5, isHigh ? 1 : 0);
                 lbl.text = n.label;
-                lbl.tint = modeColorMap[n.mode].color;
+                lbl.tint = n.isSweepEvent && sweepLabelMode !== 'Off'
+                    ? sweepClr.color
+                    : modeColorMap[n.mode].color;
                 lbl.x = px;
                 lbl.y = isHigh ? py - 8 : py + 8;
             }
