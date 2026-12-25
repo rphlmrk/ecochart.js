@@ -27,6 +27,8 @@ export type StrictCBCSweepLabelMode =
     | 'Continue + Prefix (U, S V, W)'
     | 'Off';
 
+export type StrictCBCMacroExtZone = 'NONE' | 'SUB' | 'DEEP' | 'SHALLOW';
+
 export interface StrictCBCWaveNode {
     readonly id: number;
     readonly barIndex: number;
@@ -38,6 +40,8 @@ export interface StrictCBCWaveNode {
     readonly label: string;
     readonly isFlipOrBreak: boolean;
     readonly isSweepEvent?: boolean;
+    readonly extRatio?: number | null;
+    readonly extZone?: StrictCBCMacroExtZone;
 }
 
 export interface StrictCBCMacroRefAnnotation {
@@ -50,6 +54,8 @@ export interface StrictCBCMacroRefAnnotation {
     readonly mode: StrictCBCWaveMode;
     readonly confirmedBarIndex: number;
     readonly isSweep?: boolean;
+    readonly extRatio?: number | null;
+    readonly extZone?: StrictCBCMacroExtZone;
 }
 
 export interface StrictCBCRangeSegment {
@@ -76,8 +82,12 @@ export interface StrictCBCWaveLabelerState {
     readonly bearLetterIdx: number;
     readonly rangeBullIdx: number;
     readonly rangeBearIdx: number;
+    readonly prevMacroHigh: number | null;
+    readonly prevMacroLow: number | null;
     readonly lastMacroHigh: number | null;
     readonly lastMacroLow: number | null;
+    readonly lastMacroExtRatio: number | null;
+    readonly lastMacroExtZone: StrictCBCMacroExtZone;
     readonly lastSwingHigh: number | null;
     readonly lastSwingLow: number | null;
     readonly lastSwingHighNode: WaveNodeRef | null;
@@ -161,6 +171,8 @@ export interface StrictCBCWaveTestTelemetry {
     readonly prevLegFib50: number | null;
     readonly fib50StartSnapshot: { readonly barIndex: number } | null;
     readonly fib50RefLabel: string;
+    readonly macroExtRatio: number | null;
+    readonly macroExtZone: StrictCBCMacroExtZone;
     readonly confirmedWaveEvent: string;
     readonly isSweepEvent: boolean;
     readonly confirmedPivotsOnBar: readonly StrictZigZagPivot[];
@@ -181,6 +193,60 @@ const WAVE_MODE_RANGE_BEAR = 4;
 
 const DEFAULT_HIGH_DIAMOND_COLOR = 0x2196f3; // blue
 const DEFAULT_LOW_DIAMOND_COLOR = 0x00bcd4;  // cyan fill w/ black outline
+
+const EXT_ZONE_NONE = 0;
+const EXT_ZONE_SUB = 1;
+const EXT_ZONE_DEEP = 2;
+const EXT_ZONE_SHALLOW = 3;
+
+function classifyMacroExtZone(extRatio: number | null): StrictCBCMacroExtZone {
+    if (extRatio === null || !Number.isFinite(extRatio) || extRatio <= 0) return 'NONE';
+    if (extRatio < 0.27) return 'SUB';
+    if (extRatio <= 0.618) return 'DEEP';
+    return 'SHALLOW';
+}
+
+function encodeExtZone(zone: StrictCBCMacroExtZone): number {
+    switch (zone) {
+        case 'SUB': return EXT_ZONE_SUB;
+        case 'DEEP': return EXT_ZONE_DEEP;
+        case 'SHALLOW': return EXT_ZONE_SHALLOW;
+        case 'NONE':
+        default:
+            return EXT_ZONE_NONE;
+    }
+}
+
+function decodeExtZone(code: number): StrictCBCMacroExtZone {
+    switch (code) {
+        case EXT_ZONE_SUB: return 'SUB';
+        case EXT_ZONE_DEEP: return 'DEEP';
+        case EXT_ZONE_SHALLOW: return 'SHALLOW';
+        default: return 'NONE';
+    }
+}
+
+function formatMacroExtSuffix(
+    extRatio: number | null | undefined,
+    extZone: StrictCBCMacroExtZone | undefined,
+    format: string
+): string {
+    if (extRatio === null || extRatio === undefined || !Number.isFinite(extRatio) || extRatio <= 0) {
+        return '';
+    }
+    const zone = extZone && extZone !== 'NONE' ? extZone : classifyMacroExtZone(extRatio);
+    const shortZone = zone === 'SHALLOW' ? 'SHAL' : zone;
+    const ratioStr = extRatio.toFixed(2);
+    switch (format) {
+        case 'Ratio Only':
+            return `(${ratioStr})`;
+        case 'Zone Only':
+            return `(${shortZone})`;
+        case 'Ratio + Zone':
+        default:
+            return `(${ratioStr} ${shortZone})`;
+    }
+}
 
 function encodeWaveMode(mode: StrictCBCWaveMode): number {
     switch (mode) {
@@ -226,8 +292,12 @@ export function createInitialWaveLabelerState(): StrictCBCWaveLabelerState {
         bearLetterIdx: 0,
         rangeBullIdx: 0,
         rangeBearIdx: 0,
+        prevMacroHigh: null,
+        prevMacroLow: null,
         lastMacroHigh: null,
         lastMacroLow: null,
+        lastMacroExtRatio: null,
+        lastMacroExtZone: 'NONE',
         lastSwingHigh: null,
         lastSwingLow: null,
         lastSwingHighNode: null,
@@ -293,8 +363,12 @@ export function stepStrictCBCWaveLabeler(
     let rangeBullIdx = prev.rangeBullIdx;
     let rangeBearIdx = prev.rangeBearIdx;
 
+    let prevMacroHigh = prev.prevMacroHigh;
+    let prevMacroLow = prev.prevMacroLow;
     let lastMacroHigh = prev.lastMacroHigh;
     let lastMacroLow = prev.lastMacroLow;
+    let lastMacroExtRatio = prev.lastMacroExtRatio;
+    let lastMacroExtZone: StrictCBCMacroExtZone = prev.lastMacroExtZone;
     let lastSwingHigh = prev.lastSwingHigh;
     let lastSwingLow = prev.lastSwingLow;
     let lastSwingHighNode = prev.lastSwingHighNode;
@@ -325,6 +399,8 @@ export function stepStrictCBCWaveLabeler(
     let label = '';
     let isFlipOrBreak = false;
     let isSweepEvent = false;
+    let nodeExtRatio: number | null = null;
+    let nodeExtZone: StrictCBCMacroExtZone = 'NONE';
     let macroRef: StrictCBCMacroRefAnnotation | null = null;
 
     const clearRangeState = () => {
@@ -371,6 +447,15 @@ export function stepStrictCBCWaveLabeler(
             mode = 'TREND_BEAR';
             isFlipOrBreak = true;
 
+            const priorRange = Math.abs(rangeTop - rangeBot);
+            const rawExt = priorRange > 0 ? (rangeBot - piv.price) / priorRange : 0;
+            if (priorRange > 0 && Number.isFinite(rawExt) && rawExt > 0) {
+                nodeExtRatio = rawExt;
+                nodeExtZone = classifyMacroExtZone(rawExt);
+                lastMacroExtRatio = rawExt;
+                lastMacroExtZone = nodeExtZone;
+            }
+
             if (wasBullOriginSweep) {
                 isSweepEvent = true;
                 if (sweepLabelMode !== 'Off') {
@@ -409,7 +494,9 @@ export function stepStrictCBCWaveLabeler(
                         label: macroBLabel,
                         mode: 'TREND_BEAR',
                         confirmedBarIndex: piv.confirmedBarIndex,
-                        isSweep: false
+                        isSweep: false,
+                        extRatio: nodeExtRatio,
+                        extZone: nodeExtZone
                     };
                     bearLetterIdx += 1;
                 }
@@ -417,7 +504,9 @@ export function stepStrictCBCWaveLabeler(
                 bearLetterIdx += 1;
             }
 
+            prevMacroLow = lastMacroLow;
             lastMacroLow = piv.price;
+            prevMacroHigh = lastMacroHigh;
             lastMacroHigh = rangeMacroRefHigh ?? rangeTop;
             lastSwingLow = piv.price;
             lastSwingLowNode = nodeRef;
@@ -429,6 +518,15 @@ export function stepStrictCBCWaveLabeler(
             rangeOriginBreakDir = null;
             mode = 'TREND_BULL';
             isFlipOrBreak = true;
+
+            const priorRange = Math.abs(rangeTop - rangeBot);
+            const rawExt = priorRange > 0 ? (piv.price - rangeTop) / priorRange : 0;
+            if (priorRange > 0 && Number.isFinite(rawExt) && rawExt > 0) {
+                nodeExtRatio = rawExt;
+                nodeExtZone = classifyMacroExtZone(rawExt);
+                lastMacroExtRatio = rawExt;
+                lastMacroExtZone = nodeExtZone;
+            }
 
             if (wasBearOriginSweep) {
                 isSweepEvent = true;
@@ -468,7 +566,9 @@ export function stepStrictCBCWaveLabeler(
                         label: macroBLabel,
                         mode: 'TREND_BULL',
                         confirmedBarIndex: piv.confirmedBarIndex,
-                        isSweep: false
+                        isSweep: false,
+                        extRatio: nodeExtRatio,
+                        extZone: nodeExtZone
                     };
                     bullLetterIdx += 1;
                 }
@@ -476,7 +576,9 @@ export function stepStrictCBCWaveLabeler(
                 bullLetterIdx += 1;
             }
 
+            prevMacroHigh = lastMacroHigh;
             lastMacroHigh = piv.price;
+            prevMacroLow = lastMacroLow;
             lastMacroLow = rangeMacroRefLow ?? rangeBot;
             lastSwingHigh = piv.price;
             lastSwingHighNode = nodeRef;
@@ -710,6 +812,20 @@ export function stepStrictCBCWaveLabeler(
             label = formatStrictCBCWaveLabel('TREND_BULL', bullLetterIdx);
             bullLetterIdx += 1;
             if (lastMacroHigh === null || piv.price > lastMacroHigh) {
+                if (lastMacroHigh !== null) {
+                    const refLow = prevMacroLow ?? lastMacroLow;
+                    if (refLow !== null) {
+                        const priorLegRange = Math.abs(lastMacroHigh - refLow);
+                        const rawExt = priorLegRange > 0 ? (piv.price - lastMacroHigh) / priorLegRange : 0;
+                        if (priorLegRange > 0 && Number.isFinite(rawExt) && rawExt > 0) {
+                            nodeExtRatio = rawExt;
+                            nodeExtZone = classifyMacroExtZone(rawExt);
+                            lastMacroExtRatio = rawExt;
+                            lastMacroExtZone = nodeExtZone;
+                        }
+                    }
+                }
+                prevMacroHigh = lastMacroHigh;
                 lastMacroHigh = piv.price;
             }
             lastSwingHigh = piv.price;
@@ -743,7 +859,9 @@ export function stepStrictCBCWaveLabeler(
                 preRangeSweepBearIdx = 0;
                 rangeFlipBrokenPrice = null;
 
+                prevMacroLow = lastMacroLow;
                 lastMacroLow = piv.price;
+                prevMacroHigh = lastMacroHigh;
                 lastMacroHigh = lastSwingHigh ?? lastMacroHigh;
                 lastSwingLow = piv.price;
                 lastSwingLowNode = nodeRef;
@@ -751,6 +869,7 @@ export function stepStrictCBCWaveLabeler(
             } else {
                 label = formatStrictCBCWaveLabel('TREND_BULL', bullLetterIdx);
                 bullLetterIdx += 1;
+                prevMacroLow = lastMacroLow;
                 lastMacroLow = piv.price;
                 lastSwingLow = piv.price;
                 lastSwingLowNode = nodeRef;
@@ -762,6 +881,20 @@ export function stepStrictCBCWaveLabeler(
             label = formatStrictCBCWaveLabel('TREND_BEAR', bearLetterIdx);
             bearLetterIdx += 1;
             if (lastMacroLow === null || piv.price < lastMacroLow) {
+                if (lastMacroLow !== null) {
+                    const refHigh = prevMacroHigh ?? lastMacroHigh;
+                    if (refHigh !== null) {
+                        const priorLegRange = Math.abs(refHigh - lastMacroLow);
+                        const rawExt = priorLegRange > 0 ? (lastMacroLow - piv.price) / priorLegRange : 0;
+                        if (priorLegRange > 0 && Number.isFinite(rawExt) && rawExt > 0) {
+                            nodeExtRatio = rawExt;
+                            nodeExtZone = classifyMacroExtZone(rawExt);
+                            lastMacroExtRatio = rawExt;
+                            lastMacroExtZone = nodeExtZone;
+                        }
+                    }
+                }
+                prevMacroLow = lastMacroLow;
                 lastMacroLow = piv.price;
             }
             lastSwingLow = piv.price;
@@ -795,7 +928,9 @@ export function stepStrictCBCWaveLabeler(
                 preRangeSweepBearIdx = 0;
                 rangeFlipBrokenPrice = null;
 
+                prevMacroHigh = lastMacroHigh;
                 lastMacroHigh = piv.price;
+                prevMacroLow = lastMacroLow;
                 lastMacroLow = lastSwingLow ?? lastMacroLow;
                 lastSwingHigh = piv.price;
                 lastSwingHighNode = nodeRef;
@@ -803,6 +938,7 @@ export function stepStrictCBCWaveLabeler(
             } else {
                 label = formatStrictCBCWaveLabel('TREND_BEAR', bearLetterIdx);
                 bearLetterIdx += 1;
+                prevMacroHigh = lastMacroHigh;
                 lastMacroHigh = piv.price;
                 lastSwingHigh = piv.price;
                 lastSwingHighNode = nodeRef;
@@ -840,7 +976,9 @@ export function stepStrictCBCWaveLabeler(
         mode,
         label,
         isFlipOrBreak,
-        isSweepEvent
+        isSweepEvent,
+        extRatio: nodeExtRatio,
+        extZone: nodeExtZone
     };
 
     const nextState: StrictCBCWaveLabelerState = {
@@ -850,8 +988,12 @@ export function stepStrictCBCWaveLabeler(
         bearLetterIdx,
         rangeBullIdx,
         rangeBearIdx,
+        prevMacroHigh,
+        prevMacroLow,
         lastMacroHigh,
         lastMacroLow,
+        lastMacroExtRatio,
+        lastMacroExtZone,
         lastSwingHigh,
         lastSwingLow,
         lastSwingHighNode,
@@ -943,6 +1085,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
     private rangeTops: Float64Array = new Float64Array(0);
     private rangeBots: Float64Array = new Float64Array(0);
     private prevLegFib50s: Float64Array = new Float64Array(0);
+    private macroExtRatios: Float64Array = new Float64Array(0);
+    private macroExtZoneCodes: Int8Array = new Int8Array(0);
     private waveLabelsByBar: string[] = [];
 
     constructor() {
@@ -979,6 +1123,14 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
             { id: 'showRangeLines', name: 'Show Range Lines', type: 'boolean', value: true },
             { id: 'showFib50', name: 'Show 50% Prev Pivot Level', type: 'boolean', value: true },
             { id: 'showConfirmDiamonds', name: 'Show Confirm Diamonds', type: 'boolean', value: true },
+            { id: 'showMacroExtensions', name: 'Show Macro Extensions', type: 'boolean', value: true },
+            {
+                id: 'macroExtFormat',
+                name: 'Macro Extension Format',
+                type: 'select',
+                value: 'Ratio + Zone',
+                options: ['Ratio + Zone', 'Ratio Only', 'Zone Only']
+            },
             { id: 'bullTrendColor', name: 'Bull Trend Color (A,B,C)', type: 'color', value: '#B8860B' },
             { id: 'bearTrendColor', name: 'Bear Trend Color (-A,-B,-C)', type: 'color', value: '#9C27B0' },
             { id: 'rangeBullColor', name: 'Range Bull Color (a,b,c)', type: 'color', value: '#2E7D32' },
@@ -1002,8 +1154,12 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 { name: 'range_top', type: 'number', nullable: true, extract: t => t.rangeTop },
                 { name: 'range_bot', type: 'number', nullable: true, extract: t => t.rangeBot },
                 { name: 'prev_leg_fib50', type: 'number', nullable: true, extract: t => t.prevLegFib50 },
-                { name: 'confirmed_wave_event', type: 'string', extract: t => t.confirmedWaveEvent },
-                { name: 'is_sweep_event', type: 'boolean', extract: t => t.isSweepEvent }
+                { name: 'fib50_start_bar', type: 'number', nullable: true, extract: t => t.fib50StartSnapshot?.barIndex ?? null },
+                { name: 'fib50_ref_label', type: 'string', extract: t => t.fib50RefLabel },
+                { name: 'macro_ext_ratio', type: 'number', nullable: true, extract: t => t.macroExtRatio },
+                { name: 'macro_ext_zone', type: 'string', extract: t => t.macroExtZone },
+                { name: 'is_sweep_event', type: 'boolean', extract: t => t.isSweepEvent },
+                { name: 'confirmed_wave_event', type: 'string', extract: t => t.confirmedWaveEvent }
             ]
         };
     }
@@ -1210,6 +1366,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                             ? { barIndex: nextWaveState.fib50StartBar }
                             : null,
                         fib50RefLabel: nextWaveState.fib50RefLabel,
+                        macroExtRatio: nextWaveState.lastMacroExtRatio,
+                        macroExtZone: nextWaveState.lastMacroExtZone,
                         confirmedWaveEvent: waveNodesOnBar.length > 0
                             ? waveNodesOnBar[waveNodesOnBar.length - 1].label
                             : '',
@@ -1347,6 +1505,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                         ? { barIndex: waveState.fib50StartBar }
                         : null,
                     fib50RefLabel: waveState.fib50RefLabel,
+                    macroExtRatio: waveState.lastMacroExtRatio,
+                    macroExtZone: waveState.lastMacroExtZone,
                     confirmedWaveEvent: waveNodesOnBar.length > 0
                         ? waveNodesOnBar[waveNodesOnBar.length - 1].label
                         : '',
@@ -1457,6 +1617,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                         ? { barIndex: waveState.fib50StartBar }
                         : null,
                     fib50RefLabel: waveState.fib50RefLabel,
+                    macroExtRatio: waveState.lastMacroExtRatio,
+                    macroExtZone: waveState.lastMacroExtZone,
                     confirmedWaveEvent: '',
                     isSweepEvent: false,
                     confirmedPivotsOnBar: [],
@@ -1582,6 +1744,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                     ? { barIndex: waveState.fib50StartBar }
                     : null,
                 fib50RefLabel: waveState.fib50RefLabel,
+                macroExtRatio: waveState.lastMacroExtRatio,
+                macroExtZone: waveState.lastMacroExtZone,
                 confirmedWaveEvent: waveNodesOnBar.length > 0
                     ? waveNodesOnBar[waveNodesOnBar.length - 1].label
                     : '',
@@ -1626,6 +1790,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         this.rangeTops = resize(this.rangeTops, Float64Array);
         this.rangeBots = resize(this.rangeBots, Float64Array);
         this.prevLegFib50s = resize(this.prevLegFib50s, Float64Array);
+        this.macroExtRatios = resize(this.macroExtRatios, Float64Array);
+        this.macroExtZoneCodes = resize(this.macroExtZoneCodes, Int8Array);
     }
 
     private syncChartArraysFromTelemetry(ds: DataStore): void {
@@ -1639,6 +1805,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         this.rangeTops.fill(NaN);
         this.rangeBots.fill(NaN);
         this.prevLegFib50s.fill(NaN);
+        this.macroExtRatios.fill(NaN);
+        this.macroExtZoneCodes.fill(EXT_ZONE_NONE);
         this.waveLabelsByBar = new Array(len).fill('');
 
         const pivots: StrictZigZagPivot[] = [];
@@ -1658,6 +1826,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
             this.rangeTops[i] = r.rangeTop !== null ? r.rangeTop : NaN;
             this.rangeBots[i] = r.rangeBot !== null ? r.rangeBot : NaN;
             this.prevLegFib50s[i] = r.prevLegFib50 !== null ? r.prevLegFib50 : NaN;
+            this.macroExtRatios[i] = r.macroExtRatio !== null ? r.macroExtRatio : NaN;
+            this.macroExtZoneCodes[i] = encodeExtZone(r.macroExtZone);
             this.waveLabelsByBar[i] = r.waveLabel;
 
             for (let p = 0; p < r.confirmedPivotsOnBar.length; p++) {
@@ -1836,6 +2006,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         const showRangeLines = this.getParam<boolean>('showRangeLines', true);
         const showFib50 = this.getParam<boolean>('showFib50', true);
         const showConfirmDiamonds = this.getParam<boolean>('showConfirmDiamonds', true);
+        const showMacroExtensions = this.getParam<boolean>('showMacroExtensions', true);
+        const macroExtFormat = this.getParam<string>('macroExtFormat', 'Ratio + Zone');
         const rawRenderSweep = this.getParam<string>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
         const sweepLabelMode: StrictCBCSweepLabelMode = rawRenderSweep === 'Off'
             ? 'Off'
@@ -2016,7 +2188,14 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 const isHigh = n.type === 'high';
                 const sweepRep = replacedBySweepId.get(n.id);
                 const lbl = this.allocLabel(lblIdx++, labelFontSize, 0.5, isHigh ? 1 : 0);
-                lbl.text = sweepRep ? sweepRep.label : n.label;
+                if (sweepRep) {
+                    lbl.text = sweepRep.label;
+                } else if (showMacroExtensions && (n.mode === 'TREND_BULL' || n.mode === 'TREND_BEAR')) {
+                    const extSuffix = formatMacroExtSuffix(n.extRatio, n.extZone, macroExtFormat);
+                    lbl.text = extSuffix ? `${n.label} ${extSuffix}` : n.label;
+                } else {
+                    lbl.text = n.label;
+                }
                 lbl.tint = sweepRep ? sweepClr.color : modeColorMap[n.mode].color;
                 lbl.x = px;
                 lbl.y = isHigh ? py - 8 : py + 8;
@@ -2078,6 +2257,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         const rTop = this.rangeTops[idx];
         const rBot = this.rangeBots[idx];
         const fib50 = this.prevLegFib50s[idx];
+        const extRatio = this.macroExtRatios[idx];
+        const extZone = decodeExtZone(this.macroExtZoneCodes[idx]);
 
         const modeText = mode ?? 'INIT';
         const parts: string[] = [`${waveLabel} (${modeText})`];
@@ -2089,6 +2270,9 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         }
         if (Number.isFinite(fib50)) {
             parts.push(`50%: ${fmt(fib50)}`);
+        }
+        if (Number.isFinite(extRatio) && extRatio > 0 && extZone !== 'NONE') {
+            parts.push(`Ext: ${extRatio.toFixed(2)} ${extZone}`);
         }
 
         return {
@@ -2116,6 +2300,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         this.rangeTops.fill(NaN);
         this.rangeBots.fill(NaN);
         this.prevLegFib50s.fill(NaN);
+        this.macroExtRatios.fill(NaN);
+        this.macroExtZoneCodes.fill(EXT_ZONE_NONE);
         this.waveLabelsByBar = [];
         this.hideLabels();
         super.reset();
@@ -2135,6 +2321,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         this.rangeTops = new Float64Array(0);
         this.rangeBots = new Float64Array(0);
         this.prevLegFib50s = new Float64Array(0);
+        this.macroExtRatios = new Float64Array(0);
+        this.macroExtZoneCodes = new Int8Array(0);
         this.waveLabelsByBar = [];
         if (this.labelContainer) {
             if (this.labelContainer.parent) {
