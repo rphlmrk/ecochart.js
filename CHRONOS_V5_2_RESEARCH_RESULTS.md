@@ -79,3 +79,43 @@ Cross-asset validation extended the `StrictCBC-PHL (PB=True, 0.40% Synth3)` engi
 2. **Holdout Drawdown Compression:** Across **all 3 symbols (`SOLUSDT`, `BTCUSDT`, `ETHUSDT`)**, Holdout peak-to-trough drawdown dropped by **`94%`** relative to the unmanaged baseline.
 3. **Phase 4 Promotion Gate:** Promoted into `ChronosV52SystemIndicator` (`largeCandleSplit` options `Off / 0.25% / 0.40% / 0.60% / 1.00%`, `tpRMult = 3.0`, `beTriggerR = 1.25`, `partialTpTriggerR = 0`, `partialTpFraction = 0.5`, `feeCostR = 0.05`, deduplicated `enableFlipAlerts = false`, and `exportTradeJournalMarkdown()`). All 7 files in `V51_FROZEN_FILES.sha256` remain untouched.
 
+## 5. Phase 4 Part B: Replay, IndexedDB & Relaunch Optimization
+
+### O(N) Chronos Chart Replay
+- `stepBar()` remains immutable; the chart path uses a separate mutable closed-bar replay and only seals a closed snapshot after processing the closed-bar run.
+- A forming bar is evaluated on its own context copy. The presentation path operates on that disposable live context rather than cloning the full context a third time.
+- Acceptance asserts exact telemetry and event parity with `runTeacher(candles)`, verifies a live `isClosedTick=false -> true` transition, and asserts exactly two `cloneContext()` calls for a full replay with a forming bar (one closed snapshot and one live copy).
+
+### IndexedDB & Relaunch Coalescing
+- Dexie schema version 2 adds `[symbol+interval+time]` while retaining the existing candle indexes.
+- History loads use the compound index. Native-interval records are copied directly into a `Float64Array`, without intermediate candle-tuple arrays.
+- Expired-record deletion is awaited in batches; loads enforce a 45-day and 65,000-bar per-series cap unless `limitMs < 0`. Pruning errors are returned through the data-worker client instead of being silently ignored.
+- Startup hydrates IndexedDB, catches up the online tail, then fires the initial indicator update once. Reconnect and older-history backfill remain separate update paths.
+
+### Verification
+
+| Check | Result |
+| --- | --- |
+| `bun run lint` | PASS (`tsc --noEmit`) |
+| `bun run build` | PASS (`vite build`, 841 modules) |
+| `git diff --check` | PASS |
+| `sha256sum -c V51_FROZEN_FILES.sha256` | PASS (7/7) |
+| `await window.runTeacherContractVerificationTests()` | `true` |
+| `await window.runChronosV52SystemAcceptanceTests()` | `true` |
+| `await window.runPhaseCV5ChartAcceptanceTests()` | `true` |
+| `await window.runFastVerificationSuites()` | `true` |
+
+Browser timings for the individual acceptance calls were 13,989.9 ms (teacher contract), 5,176.4 ms (Chronos V5.2), and 5,508.0 ms (Phase C chart); the fast suite took 73,029.6 ms. A subsequent Chronos + fast-suite run, after tightening the replay assertion to exactly two clones, also passed (4,882.7 ms and 72,450.1 ms).
+
+### Relaunch Benchmark (Isolated Temporary Origin)
+
+To keep existing browser data safe, the benchmark ran at `http://127.0.0.1:3002/` using a fresh origin, a temporary setup page, and deterministic synthetic OHLCV data. IndexedDB was seeded with 20,160 `SOLUSDT/1m` bars (14d) and 10,080 `BTCUSDT/1m` bars (7d); the saved workspace contained the four requested IDs: `CHRONOS_V52_SYSTEM`, `PHL_BOS_MSS`, `DTFX_STRICTCBC_ZONES`, and `STRICT_CBC_ZIGZAG`. The 14d run was performed first; the 7d run started from a fresh reseed, allowing 7d retention pruning to be exercised without losing the 14d input before its run.
+
+The worker's online tail catch-up appended one new SOL candle to each launch, so the first indicator update saw one more bar than the seed count. Each run had exactly one closed, full-history startup update for the four target indicators; subsequent manager callbacks in the observation window were live updates, not additional full-history replays.
+
+| Dataset | Seeded SOL bars | Bars at first update | First manager update after navigation | Manager callbacks observed | Full-history startup replays | Peak `usedJSHeapSize` | Settled `usedJSHeapSize` | Aggregate Chrome RSS after run |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 14d SOL + 7d BTC | 20,160 | 20,161 | 5,545 ms | 2 in 11,905 ms | 1 | 157,952,926 B | 125,591,651 B | 2,255,822,848 B (19 processes) |
+| 7d SOL + 7d BTC | 10,080 | 10,081 | 13,523 ms | 5 in 8,826 ms after initial update | 1 | 74,136,065 B | 71,542,244 B | 2,166,853,632 B (21 processes) |
+
+The 7d post-load database contained 10,081 SOL candles (the 10,080 seeded bars plus one online tail candle) and all 10,080 BTC candles. The 7d series therefore exercised expiration pruning while retaining the other symbol's data. Chrome RSS is the point-in-time sum of `WorkingSet64` across all Chrome processes in the shared browser, not a per-tab figure; unrelated browser tabs/extensions contribute to it. JavaScript heap was sampled in the benchmark page every 100 ms. All seeded rows and benchmark workspace state were removed after measurement, and the original browser data/workspace was restored from backup.

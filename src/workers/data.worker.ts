@@ -101,10 +101,10 @@ self.onmessage = async (e) => {
 
             // Auto-Prune: Await batched deletion of expired candles and enforce per-series bar cap
             if (effectiveCutoff > 0) {
-                await pruneExpiredCandles(normSymbol, baseInterval, effectiveCutoff).catch(() => { });
+                await pruneExpiredCandles(normSymbol, baseInterval, effectiveCutoff);
             }
             if (!disableCap) {
-                await pruneExcessBarCount(normSymbol, baseInterval, MAX_BARS_PER_SERIES).catch(() => { });
+                await pruneExcessBarCount(normSymbol, baseInterval, MAX_BARS_PER_SERIES);
             }
 
             const queryStart = effectiveCutoff > 0 ? effectiveCutoff : -Infinity;

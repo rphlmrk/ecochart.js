@@ -1566,7 +1566,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
             'Live tick false->true events diverged from fresh O(N) calculate(ds)'
         );
 
-        // Verify cloneContext() count on full O(N) replay is O(1) (at most 2 clones: 1 end-of-closed + 1 forming bar)
+        // Verify cloneContext() count on full O(N) replay is O(1) (1 closed snapshot + 1 forming/presentation copy)
         const origClone = (ChronosV52SystemIndicator as any).cloneContext;
         let cloneCalls = 0;
         (ChronosV52SystemIndicator as any).cloneContext = function (src: any) {
@@ -1577,7 +1577,7 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
             const benchInd = new ChronosV52SystemIndicator();
             benchInd.currentSymbol = 'SOLUSDT';
             benchInd.calculate(ds);
-            assert(cloneCalls <= 3, `Expected O(1) cloneContext calls on N=${candles.length} replay, got ${cloneCalls}`);
+            assert(cloneCalls === 2, `Expected exactly 2 cloneContext calls on N=${candles.length} replay, got ${cloneCalls}`);
             benchInd.destroy();
         } finally {
             (ChronosV52SystemIndicator as any).cloneContext = origClone;

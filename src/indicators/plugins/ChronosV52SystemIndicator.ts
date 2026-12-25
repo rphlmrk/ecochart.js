@@ -1459,7 +1459,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
             this.barAntiPatternCounts[i] = r.antiPatternCount;
         }
 
-        const rawLive = this.getCurrentTeacherState();
+        const rawLive = this.fastLiveContext;
         if (!rawLive) {
             this.clearOutputs();
             this.lastSyncedLength = len;
@@ -1467,8 +1467,8 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
             return;
         }
 
-        // Clone live state so PENDING_ENTRY preview & display endBar clamping never mutate cached teacher state
-        const liveCtx = ChronosV52SystemIndicator.cloneContext(rawLive);
+        // fastLiveContext is a disposable presentation copy; the closed snapshot remains isolated.
+        const liveCtx = rawLive;
         const cfg = this.createConfig();
         const lastBase = (len - 1) * 6;
         const lastH = ds.data[lastBase + 2];
