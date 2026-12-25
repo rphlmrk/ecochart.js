@@ -34,12 +34,11 @@ import {
 import {
     cloneStrictCbcPhlState,
     createInitialStrictCbcPhlState,
-    splitLarge5mCandleInto3Synth,
     stepStrictCbcSingleSubBar,
-    type ChronosLargeCandleSplitMode,
     type StrictCbcPhlEngineState
 } from '../mlr1/teachers/StrictCBCCore';
 import {
+    CHRONOS_V52_LARGE_CANDLE_SPLIT_OPTIONS,
     clonePbTracker,
     cloneSwingState,
     closeActiveTradesAsGapReset,
@@ -53,6 +52,7 @@ import {
     formatSwingTag,
     getUtcSessionTag,
     openTradeFromPendingSignal,
+    splitLarge5mCandleForChronosV52,
     stepActiveTradesBar,
     stepPullbackBar,
     stepSwingState,
@@ -72,6 +72,7 @@ import {
     type ChronosSessionTag,
     type ChronosSwingState,
     type ChronosTradeSummary,
+    type ChronosV52LargeCandleSplitMode,
     type ChronosZoneStatus,
     type PullbackTrackerState
 } from './chronosV52Helpers';
@@ -126,7 +127,7 @@ export interface ChronosV52Config {
     readonly baseIntervalMs: number;
     readonly baseTfLabel: string;
     readonly phlPivotEngine: ChronosPhlPivotEngine;
-    readonly largeCandleSplit: ChronosLargeCandleSplitMode;
+    readonly largeCandleSplit: ChronosV52LargeCandleSplitMode;
     readonly pbOvershootTrigger: string;
     readonly accountBalance: number;
     readonly riskPct: number;
@@ -267,7 +268,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
 
         this.params = [
             { id: 'phlPivotEngine', name: '5m PHL Pivot Engine', type: 'select', value: 'StrictCBC (PB)', options: ['StrictCBC (PB)'] },
-            { id: 'largeCandleSplit', name: 'Large 5m Candle Split (Synth3)', type: 'select', value: '0.40% (Synth3)', options: ['Off', '0.40% (Synth3)', '1.00% (Synth3)'] },
+            { id: 'largeCandleSplit', name: 'Large 5m Candle Split (Synth3)', type: 'select', value: '0.40% (Synth3)', options: [...CHRONOS_V52_LARGE_CANDLE_SPLIT_OPTIONS] },
             { id: 'onlyFirstFlipPerZone', name: 'Only First Flip per PHL Zone', type: 'boolean', value: false },
             { id: 'onlyMssS1', name: 'Only Trade S1 (MSS)', type: 'boolean', value: false },
             { id: 'weekdayOnly', name: 'Weekday Trades Only (Mon-Fri UTC)', type: 'boolean', value: false },
@@ -410,7 +411,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
             baseIntervalMs,
             baseTfLabel,
             phlPivotEngine: this.getParam<ChronosPhlPivotEngine>('phlPivotEngine', 'StrictCBC (PB)'),
-            largeCandleSplit: this.getParam<ChronosLargeCandleSplitMode>('largeCandleSplit', '0.40% (Synth3)'),
+            largeCandleSplit: this.getParam<ChronosV52LargeCandleSplitMode>('largeCandleSplit', '0.40% (Synth3)'),
             pbOvershootTrigger: this.getParam<string>('pbOvershootTrigger', 'Close Only'),
             accountBalance: this.getParam<number>('accountBalance', 10000),
             riskPct: this.getParam<number>('riskPct', 1.0),
@@ -977,7 +978,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
             }
 
             if (completedBar !== null) {
-                const subCandles = splitLarge5mCandleInto3Synth({
+                const subCandles = splitLarge5mCandleForChronosV52({
                     ...completedBar,
                     splitMode: config.largeCandleSplit
                 });

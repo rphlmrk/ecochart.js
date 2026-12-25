@@ -1,4 +1,8 @@
 import type { V5PHLLifecycleEvent } from '../mlr1/teachers/ProtectedHighsLowsTeacher';
+import {
+    splitLarge5mCandleInto3Synth as coreSplitLarge5mCandleInto3Synth,
+    type StrictCbcSubCandle
+} from '../mlr1/teachers/StrictCBCCore';
 export {
     cloneStrictCbcPhlState,
     createInitialStrictCbcPhlState,
@@ -10,6 +14,21 @@ export {
     type StrictCbcPhlLegActive,
     type StrictCbcSubCandle
 } from '../mlr1/teachers/StrictCBCCore';
+
+export type ChronosV52LargeCandleSplitMode =
+    | 'Off'
+    | '0.25% (Synth3)'
+    | '0.40% (Synth3)'
+    | '0.60% (Synth3)'
+    | '1.00% (Synth3)';
+
+export const CHRONOS_V52_LARGE_CANDLE_SPLIT_OPTIONS: readonly ChronosV52LargeCandleSplitMode[] = [
+    'Off',
+    '0.25% (Synth3)',
+    '0.40% (Synth3)',
+    '0.60% (Synth3)',
+    '1.00% (Synth3)'
+];
 
 export type ChronosPbMode = 'PENDING' | 'DEEP' | 'SHALLOW';
 export type ChronosZoneStatus = 'ACTIVE' | 'BROKEN' | 'SUPERSEDED' | 'GAP_RESET';
@@ -1052,6 +1071,91 @@ export function computeChronosTradeSummary(
         activeCount: activeTrades.length,
         maxDrawdownR
     };
+}
+
+export function splitLarge5mCandleForChronosV52(params: {
+    readonly time: number;
+    readonly open: number;
+    readonly high: number;
+    readonly low: number;
+    readonly close: number;
+    readonly peakChartBar: number;
+    readonly troughChartBar: number;
+    readonly peakChartTime?: number;
+    readonly troughChartTime?: number;
+    readonly splitMode: ChronosV52LargeCandleSplitMode;
+}): readonly StrictCbcSubCandle[] {
+    const {
+        time,
+        open,
+        high,
+        low,
+        close,
+        peakChartBar,
+        troughChartBar,
+        peakChartTime = time,
+        troughChartTime = time,
+        splitMode
+    } = params;
+
+    if (splitMode === 'Off' || splitMode === '0.40% (Synth3)' || splitMode === '1.00% (Synth3)') {
+        return coreSplitLarge5mCandleInto3Synth({
+            time,
+            open,
+            high,
+            low,
+            close,
+            peakChartBar,
+            troughChartBar,
+            peakChartTime,
+            troughChartTime,
+            splitMode
+        });
+    }
+
+    const minPct = splitMode === '0.25% (Synth3)' ? 0.0025 : splitMode === '0.60% (Synth3)' ? 0.0060 : Infinity;
+    const rngPct = open > 0 ? (high - low) / open : 0;
+
+    if (rngPct < minPct) {
+        return [{ time, open, high, low, close, peakChartBar, troughChartBar, peakChartTime, troughChartTime }];
+    }
+
+    // Reuse frozen StrictCBCCore 3-sub-candle split whenever range also clears 0.40%
+    if (rngPct >= 0.0040) {
+        return coreSplitLarge5mCandleInto3Synth({
+            time,
+            open,
+            high,
+            low,
+            close,
+            peakChartBar,
+            troughChartBar,
+            peakChartTime,
+            troughChartTime,
+            splitMode: '0.40% (Synth3)'
+        });
+    }
+
+    // Exact causal 3-sub-candle split matching StrictCBCCore for 0.25% <= range < 0.40%
+    if (close >= open) {
+        const step = (close - open) / 3;
+        const m1 = open + step;
+        const m2 = open + 2 * step;
+        return [
+            { time, open, high: Math.max(open, m1), low, close: m1, peakChartBar, troughChartBar, peakChartTime, troughChartTime },
+            { time, open: m1, high: Math.max(m1, m2), low: Math.min(m1, m2), close: m2, peakChartBar, troughChartBar, peakChartTime, troughChartTime },
+            { time, open: m2, high, low: Math.min(m2, close), close, peakChartBar, troughChartBar, peakChartTime, troughChartTime }
+        ];
+    }
+
+    const step = (open - close) / 3;
+    const m1 = open - step;
+    const m2 = open - 2 * step;
+    return [
+        { time, open, high, low: Math.min(open, m1), close: m1, peakChartBar, troughChartBar, peakChartTime, troughChartTime },
+        { time, open: m1, high: Math.max(m1, m2), low: Math.min(m1, m2), close: m2, peakChartBar, troughChartBar, peakChartTime, troughChartTime },
+        { time, open: m2, high: Math.max(m2, close), low, close, peakChartBar, troughChartBar, peakChartTime, troughChartTime }
+    ];
 }
 
 export type ChronosPhlPivotEngine = 'StrictCBC (PB)';

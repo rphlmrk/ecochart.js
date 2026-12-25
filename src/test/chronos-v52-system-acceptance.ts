@@ -16,9 +16,11 @@ import {
     finalizeActivePbZone,
     getUtcSessionTag,
     openTradeFromPendingSignal,
+    splitLarge5mCandleForChronosV52,
     stepActiveTradesBar,
     stepPullbackBar,
     stepSwingState,
+    CHRONOS_V52_LARGE_CANDLE_SPLIT_OPTIONS,
     type ChronosPendingTradeSignal,
     type ChronosPullbackZone
 } from '../indicators/plugins/chronosV52Helpers';
@@ -1430,6 +1432,61 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         assert(alertManager.getHistory().filter(e => e.chronosDetails?.flipId === testFlipId).length === 1, 'History must contain exactly 1 entry for deduplicated flipId');
         assert(alertManager.getHistory().length >= histBefore + 1, 'Alert history must record the fired Chronos V5.2 flip alert');
 
+        // G. '0.25% (Synth3)' & '0.60% (Synth3)' split options, exact threshold boundaries & Registry round-trip
+        const splitParam = p4Ind.params.find(p => p.id === 'largeCandleSplit');
+        assert(
+            Array.isArray(splitParam?.options) &&
+            splitParam.options.length === CHRONOS_V52_LARGE_CANDLE_SPLIT_OPTIONS.length &&
+            splitParam.options.join('|') === 'Off|0.25% (Synth3)|0.40% (Synth3)|0.60% (Synth3)|1.00% (Synth3)',
+            `Unexpected largeCandleSplit options: ${JSON.stringify(splitParam?.options)}`
+        );
+        assert(splitParam?.value === '0.40% (Synth3)', 'largeCandleSplit default must remain 0.40% (Synth3)');
+
+        const mkBar = (rngPct: number, bull = true) => ({
+            time: t0,
+            open: 100,
+            high: bull ? 100 + 100 * rngPct : 100 + 50 * rngPct,
+            low: bull ? 100 : 100 - 50 * rngPct,
+            close: bull ? 100 + 80 * rngPct : 100 - 40 * rngPct,
+            peakChartBar: 5,
+            troughChartBar: 2
+        });
+
+        // 0.24% bar stays 1 candle in all modes
+        assert(splitLarge5mCandleForChronosV52({ ...mkBar(0.0024), splitMode: '0.25% (Synth3)' }).length === 1, '0.24% bar must not split at 0.25%');
+        // 0.30% bar splits into 3 ONLY in 0.25% mode (stays 1 in 0.40%, 0.60%, 1.00%, Off)
+        const s030_025 = splitLarge5mCandleForChronosV52({ ...mkBar(0.0030, true), splitMode: '0.25% (Synth3)' });
+        assert(s030_025.length === 3 && approxEq(s030_025[0].open, 100) && approxEq(s030_025[2].close, 100.24), '0.30% bull bar must split into 3 sub-candles at 0.25%');
+        const s030_025Bear = splitLarge5mCandleForChronosV52({ ...mkBar(0.0030, false), splitMode: '0.25% (Synth3)' });
+        assert(s030_025Bear.length === 3 && approxEq(s030_025Bear[0].open, 100) && approxEq(s030_025Bear[2].close, 99.88), '0.30% bear bar must split into 3 sub-candles at 0.25%');
+        assert(splitLarge5mCandleForChronosV52({ ...mkBar(0.0030), splitMode: '0.40% (Synth3)' }).length === 1, '0.30% bar must not split at 0.40%');
+        assert(splitLarge5mCandleForChronosV52({ ...mkBar(0.0030), splitMode: '0.60% (Synth3)' }).length === 1, '0.30% bar must not split at 0.60%');
+
+        // 0.50% bar splits in 0.25% and 0.40%, stays 1 in 0.60% and 1.00%
+        assert(splitLarge5mCandleForChronosV52({ ...mkBar(0.0050), splitMode: '0.40% (Synth3)' }).length === 3, '0.50% bar must split at 0.40%');
+        assert(splitLarge5mCandleForChronosV52({ ...mkBar(0.0050), splitMode: '0.60% (Synth3)' }).length === 1, '0.50% bar must not split at 0.60%');
+        // 0.70% bar splits in 0.60% mode, stays 1 in 1.00% mode
+        assert(splitLarge5mCandleForChronosV52({ ...mkBar(0.0070), splitMode: '0.60% (Synth3)' }).length === 3, '0.70% bar must split at 0.60%');
+        assert(splitLarge5mCandleForChronosV52({ ...mkBar(0.0070), splitMode: '1.00% (Synth3)' }).length === 1, '0.70% bar must not split at 1.00%');
+        assert(splitLarge5mCandleForChronosV52({ ...mkBar(0.0120), splitMode: '1.00% (Synth3)' }).length === 3, '1.20% bar must split at 1.00%');
+        assert(splitLarge5mCandleForChronosV52({ ...mkBar(0.0120), splitMode: 'Off' }).length === 1, 'Off mode must never split');
+
+        // Registry serialization round-trip & indicator run for '0.60% (Synth3)' and '0.25% (Synth3)'
+        const ind060 = new ChronosV52SystemIndicator();
+        ind060.updateParams({ largeCandleSplit: '0.60% (Synth3)' });
+        const ind060Restored = IndicatorRegistry.deserialize(IndicatorRegistry.serialize(ind060)) as ChronosV52SystemIndicator;
+        assert(ind060Restored.getParam('largeCandleSplit') === '0.60% (Synth3)', '0.60% (Synth3) round-trip mismatch');
+        ind060Restored.calculate(dsWave);
+        assert(ind060Restored.phlZones.length > 0, '0.60% (Synth3) mode must calculate PHL zones cleanly');
+
+        const ind025 = new ChronosV52SystemIndicator();
+        ind025.updateParams({ largeCandleSplit: '0.25% (Synth3)' });
+        ind025.calculate(dsWave);
+        assert(ind025.phlZones.length >= ind060Restored.phlZones.length, '0.25% (Synth3) mode must preserve or refine PHL zones vs 0.60%');
+
+        ind060.destroy();
+        ind060Restored.destroy();
+        ind025.destroy();
         p4Ind.destroy();
     });
 

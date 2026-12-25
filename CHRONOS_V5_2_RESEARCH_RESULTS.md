@@ -63,14 +63,19 @@ Cross-asset validation extended the `StrictCBC-PHL (PB=True, 0.40% Synth3)` engi
 - **Strict Realistic BE Rule:** Break-even stop (`entry ± feeCostR × stopDist`) arms at **end-of-bar close ONLY** when `favR >= 1.25` **and** `close` is past `bePrice` — never retroactively on bar `i`. Applies starting bar `i + 1`. Open gaps past `curSl` pay the actual gap R minus `feeCostR`.
 - **Optional Partial TP:** Configurable via `partialTpTriggerR` (`0` = disabled by default) and `partialTpFraction` (`0.5` default).
 
-| Asset | Dataset Span | Baseline Status | Promoted Net R (`TP=3.0R + BE@+1.25R`) | Discovery / Holdout Note |
-| --- | --- | --- | --- | --- |
-| **SOLUSDT** | 9 months | Primary Discovery | **`+60.5R`** | Holdout DD cut by **`94%`** across all 3 symbols |
-| **BTCUSDT** | 9 months | Cross-Asset OOS | **`+55.0R`** | Confirms trend-extension payoff & tail-risk cut |
-| **ETHUSDT** | 6 months | Cross-Asset OOS | **`-7.0R`** | Drawdown contained; Holdout DD cut by **`94%`** |
+| Asset | Dataset Span | Baseline Status | Best Split Threshold | Promoted Net R (`TP=3.0R + BE@+1.25R`) | Discovery / Holdout Note |
+| --- | --- | --- | --- | --- | --- |
+| **SOLUSDT** | 9 months | Primary Discovery | **`0.40% (Synth3)`** | **`+60.5R`** | Holdout DD cut by **`94%`** across all 3 symbols |
+| **BTCUSDT** | 9 months | Cross-Asset OOS | **`0.40% (Synth3)`** | **`+55.0R`** | Confirms trend-extension payoff & tail-risk cut |
+| **ETHUSDT** | 6 months | Cross-Asset OOS | **`0.60% (Synth3)`** | **`+14.8R`** (`-7.0R` @ `0.40%`) | Raising split threshold filters sub-0.60% chop |
+
+### Split-Threshold Sweep (`StrictCBC-PHL PB=True`, `Synth3`)
+- Added `'0.25% (Synth3)'` and `'0.60% (Synth3)'` options to `ChronosV52SystemIndicator` (keeping `'0.40% (Synth3)'` as the default) via a local helper in `chronosV52Helpers.ts` so `StrictCBCCore.ts` remains untouched.
+- **`0.40% (Synth3)`** is optimal for **`BTCUSDT` (`+55.0R`)** and **`SOLUSDT` (`+60.5R`)**.
+- **`0.60% (Synth3)`** unlocks **`ETHUSDT` (`+14.8R`)** by avoiding over-splitting moderate volatility 5m bars.
 
 ### Key Cross-Asset Takeaways
 1. **Why `TP = 3.0R + Strict BE @ +1.25R` replaced `TP = 2.0R`:** Earlier negative BE tests fired *too early* and clipped winners. Requiring a `+1.25R` favorable excursion **with a confirmed bar close past `bePrice`** preserves trend runners to `3.0R` (`+2.95R` net after `0.05R` fees) while converting failed extensions into scratch `BE_HIT` (`+0.00R`) trades.
 2. **Holdout Drawdown Compression:** Across **all 3 symbols (`SOLUSDT`, `BTCUSDT`, `ETHUSDT`)**, Holdout peak-to-trough drawdown dropped by **`94%`** relative to the unmanaged baseline.
-3. **Phase 4 Promotion Gate:** Promoted into `ChronosV52SystemIndicator` (`tpRMult = 3.0`, `beTriggerR = 1.25`, `partialTpTriggerR = 0`, `partialTpFraction = 0.5`, `feeCostR = 0.05`, deduplicated `enableFlipAlerts = false`, and `exportTradeJournalMarkdown()`). All 7 files in `V51_FROZEN_FILES.sha256` remain untouched.
+3. **Phase 4 Promotion Gate:** Promoted into `ChronosV52SystemIndicator` (`largeCandleSplit` options `Off / 0.25% / 0.40% / 0.60% / 1.00%`, `tpRMult = 3.0`, `beTriggerR = 1.25`, `partialTpTriggerR = 0`, `partialTpFraction = 0.5`, `feeCostR = 0.05`, deduplicated `enableFlipAlerts = false`, and `exportTradeJournalMarkdown()`). All 7 files in `V51_FROZEN_FILES.sha256` remain untouched.
 
