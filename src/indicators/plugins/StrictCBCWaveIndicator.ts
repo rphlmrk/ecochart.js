@@ -121,7 +121,7 @@ export interface StrictCBCWaveLabelerState {
     readonly rangeFlipBrokenPrice: number | null;
 }
 
-export interface StrictCBCWaveTestConfig {
+export interface StrictCBCWaveConfig {
     readonly symbol: string;
     readonly timeframe: string;
     readonly baseIntervalMs: number;
@@ -145,7 +145,7 @@ interface StrictCBCWaveFormingBucket {
     readonly barCount: number;
 }
 
-export interface StrictCBCWaveTestTeacherState {
+export interface StrictCBCWaveTeacherState {
     readonly cbcState: StrictCBCState | null;
     readonly prevPivot: StrictZigZagPivot | null;
     readonly subIdx: number;
@@ -160,7 +160,7 @@ export interface StrictCBCWaveTestTeacherState {
     readonly waveState: StrictCBCWaveLabelerState;
 }
 
-export interface StrictCBCWaveTestTelemetry {
+export interface StrictCBCWaveTelemetry {
     readonly barIndex: number;
     readonly timestamp: number;
     readonly waveMode: StrictCBCWaveMode;
@@ -1054,13 +1054,13 @@ function drawDashedHorizontalLine(
 }
 
 /**
- * Temporary standalone causal visualizer for the 4-state StrictCBC Wave Labeling engine.
+ * Production standalone causal visualizer for the 4-state StrictCBC Wave Labeling engine.
  * Reuses StrictCBCCore directly with zero mutation to core or frozen teacher files.
  */
-export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
-    StrictCBCWaveTestConfig,
-    StrictCBCWaveTestTeacherState,
-    StrictCBCWaveTestTelemetry
+export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
+    StrictCBCWaveConfig,
+    StrictCBCWaveTeacherState,
+    StrictCBCWaveTelemetry
 > {
     public cachedPivots: StrictZigZagPivot[] = [];
     public cachedLegs: StrictZigZagLeg[] = [];
@@ -1090,7 +1090,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
     private waveLabelsByBar: string[] = [];
 
     constructor() {
-        super('STRICT_CBC_WAVE_TEST', 'Strict CBC Wave Test (Temp)');
+        super('STRICT_CBC_WAVE', 'Strict CBC Wave');
         this.currentSymbol = 'BTCUSDT';
         this.isOscillator = false;
         this.layerType = 'main';
@@ -1140,9 +1140,9 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         ];
     }
 
-    public override getExportSpec(): CausalTeacherExportSpec<StrictCBCWaveTestTelemetry> {
+    public override getExportSpec(): CausalTeacherExportSpec<StrictCBCWaveTelemetry> {
         return {
-            exportId: 'STRICT_CBC_WAVE_TEST',
+            exportId: 'STRICT_CBC_WAVE',
             schemaVersion: '1.0.0',
             role: 'SECONDARY_CONTEXT',
             columns: [
@@ -1159,7 +1159,10 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 { name: 'macro_ext_ratio', type: 'number', nullable: true, extract: t => t.macroExtRatio },
                 { name: 'macro_ext_zone', type: 'string', extract: t => t.macroExtZone },
                 { name: 'is_sweep_event', type: 'boolean', extract: t => t.isSweepEvent },
-                { name: 'confirmed_wave_event', type: 'string', extract: t => t.confirmedWaveEvent }
+                { name: 'confirmed_wave_event', type: 'string', extract: t => t.confirmedWaveEvent },
+                { name: 'pivot_bar_index', type: 'number', nullable: true, extract: t => t.confirmedPivotsOnBar.length > 0 ? t.confirmedPivotsOnBar[t.confirmedPivotsOnBar.length - 1].barIndex : null },
+                { name: 'pivot_price', type: 'number', nullable: true, extract: t => t.confirmedPivotsOnBar.length > 0 ? t.confirmedPivotsOnBar[t.confirmedPivotsOnBar.length - 1].price : null },
+                { name: 'pivot_type', type: 'string', nullable: true, extract: t => t.confirmedPivotsOnBar.length > 0 ? t.confirmedPivotsOnBar[t.confirmedPivotsOnBar.length - 1].type : null }
             ]
         };
     }
@@ -1188,8 +1191,8 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         this.lastSyncedRev = -1;
         const tf = this.getParam<string>('timeframe', 'Current');
         this.name = tf === 'Current'
-            ? 'Strict CBC Wave Test (Temp)'
-            : `Strict CBC Wave Test (Temp) [${tf}]`;
+            ? 'Strict CBC Wave'
+            : `Strict CBC Wave [${tf}]`;
     }
 
     protected override onStateHashKey(): string {
@@ -1200,7 +1203,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         return `base=${baseMs}|tf=${tfMs}|split=${split}|sweep=${sweepMode}`;
     }
 
-    public override createConfig(): StrictCBCWaveTestConfig {
+    public override createConfig(): StrictCBCWaveConfig {
         const tf = this.getParam<string>('timeframe', 'Current');
         const baseIntervalMs = this.runtimeBaseIntervalMs ?? 60_000;
         const zoneIntervalMs = this.getEffectiveTfMs(baseIntervalMs);
@@ -1222,7 +1225,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         };
     }
 
-    public override createInitialTeacherState(_config: StrictCBCWaveTestConfig): StrictCBCWaveTestTeacherState {
+    public override createInitialTeacherState(_config: StrictCBCWaveConfig): StrictCBCWaveTeacherState {
         return {
             cbcState: null,
             prevPivot: null,
@@ -1239,15 +1242,16 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         };
     }
 
-    protected override mapTelemetryToBarValue(telemetry: StrictCBCWaveTestTelemetry): number {
+    protected override mapTelemetryToBarValue(telemetry: StrictCBCWaveTelemetry): number {
         return telemetry.prevLegFib50 ?? 0;
     }
 
     private buildWaveEvent(
         node: StrictCBCWaveNode,
+        waveState: StrictCBCWaveLabelerState,
         confirmationBarIndex: number,
         confirmationTimestamp: number,
-        config: StrictCBCWaveTestConfig,
+        config: StrictCBCWaveConfig,
         seq: number
     ): CausalTeacherEvent {
         return {
@@ -1265,6 +1269,13 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 waveMode: node.mode,
                 waveLabel: node.label,
                 isSweepEvent: Boolean(node.isSweepEvent),
+                extRatio: node.extRatio ?? null,
+                extZone: node.extZone ?? 'NONE',
+                prevLegFib50: waveState.prevLegFib50,
+                fib50RefLabel: waveState.fib50RefLabel,
+                inRange: waveState.inRange,
+                rangeTop: waveState.rangeTop,
+                rangeBot: waveState.rangeBot,
                 timeframe: config.timeframe,
                 largeCandleSplit: config.largeCandleSplit,
                 sweepLabelMode: config.sweepLabelMode
@@ -1275,10 +1286,10 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
     public override stepBar(
         candle: CausalTeacherBar,
         barIndex: number,
-        prevState: StrictCBCWaveTestTeacherState,
-        config: StrictCBCWaveTestConfig,
+        prevState: StrictCBCWaveTeacherState,
+        config: StrictCBCWaveConfig,
         isDiscontinuity: boolean
-    ): CausalTeacherStepResult<StrictCBCWaveTestTeacherState, StrictCBCWaveTestTelemetry> {
+    ): CausalTeacherStepResult<StrictCBCWaveTeacherState, StrictCBCWaveTelemetry> {
         const hasMissingBaseBar =
             prevState.prevTimestamp !== null &&
             candle.time !== prevState.prevTimestamp + config.baseIntervalMs;
@@ -1331,7 +1342,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                     waveNodesOnBar.push(waveRes.node);
                     if (waveRes.macroRef) macroRefAnnotationsOnBar.push(waveRes.macroRef);
                     nextEventSeq += 1;
-                    events.push(this.buildWaveEvent(waveRes.node, barIndex, candle.time, config, nextEventSeq));
+                    events.push(this.buildWaveEvent(waveRes.node, nextWaveState, barIndex, candle.time, config, nextEventSeq));
                 }
 
                 const activeSnap = nextCbcState.isBullish
@@ -1463,7 +1474,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                     if (waveRes.macroRef) macroRefAnnotationsOnBar.push(waveRes.macroRef);
 
                     nextEventSeq += 1;
-                    events.push(this.buildWaveEvent(waveRes.node, barIndex, candle.time, config, nextEventSeq));
+                    events.push(this.buildWaveEvent(waveRes.node, waveState, barIndex, candle.time, config, nextEventSeq));
                 } else if (subDisc) {
                     pPivot = null;
                 }
@@ -1704,7 +1715,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 if (waveRes.macroRef) macroRefAnnotationsOnBar.push(waveRes.macroRef);
 
                 nextEventSeq += 1;
-                events.push(this.buildWaveEvent(waveRes.node, barIndex, candle.time, config, nextEventSeq));
+                events.push(this.buildWaveEvent(waveRes.node, waveState, barIndex, candle.time, config, nextEventSeq));
             }
 
             subIdx += 1;

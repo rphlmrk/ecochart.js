@@ -12,7 +12,7 @@ import {
     PeriodSeparatorIndicator,
     ProtectedHighsLowsIndicator,
     SMAIndicator,
-    StrictCBCWaveTestIndicator,
+    StrictCBCWaveIndicator,
     StrictCBCZigZagIndicator,
     TemplateTeacherIndicator,
     VolumeCandleSizeIndicator,
@@ -196,12 +196,13 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
         ]
     },
     {
-        type: 'STRICT_CBC_WAVE_TEST',
-        name: 'Strict CBC Wave Test (Temp)',
+        type: 'STRICT_CBC_WAVE',
+        name: 'Strict CBC Wave',
         showInPicker: true,
         isCausalTeacher: true,
-        factory: () => new StrictCBCWaveTestIndicator(),
-        matches: indicator => indicator instanceof StrictCBCWaveTestIndicator,
+        factory: () => new StrictCBCWaveIndicator(),
+        matches: indicator => indicator instanceof StrictCBCWaveIndicator,
+        legacyAliases: ['STRICT_CBC_WAVE_TEST'],
         contractProfiles: [
             {
                 name: 'Off',
