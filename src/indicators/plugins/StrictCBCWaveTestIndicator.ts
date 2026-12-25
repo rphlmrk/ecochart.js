@@ -24,7 +24,6 @@ import {
 export type StrictCBCWaveMode = 'TREND_BULL' | 'TREND_BEAR' | 'RANGE_BULL' | 'RANGE_BEAR';
 
 export type StrictCBCSweepLabelMode =
-    | 'Sweep Reset (S-A / A)'
     | 'Continue + Prefix (U, S V, W)'
     | 'Off';
 
@@ -364,24 +363,25 @@ export function stepStrictCBCWaveLabeler(
             isFlipOrBreak = true;
 
             if (wasBullOriginSweep) {
-                // Rule A (Mirror): -U -> A -> breaks below -U (A was a sweep!)
                 isSweepEvent = true;
-                if (sweepLabelMode !== 'Off' && rangeOriginNode !== null) {
-                    macroRef = {
-                        id: rangeOriginNode.id,
-                        barIndex: rangeOriginNode.barIndex,
-                        time: rangeOriginNode.time,
-                        price: rangeOriginNode.price,
-                        type: rangeOriginNode.type,
-                        label: 'S A',
-                        mode: 'TREND_BULL',
-                        confirmedBarIndex: piv.confirmedBarIndex,
-                        isSweep: true
-                    };
-                }
-                if (sweepLabelMode === 'Continue + Prefix (U, S V, W)') {
+                if (sweepLabelMode !== 'Off') {
                     bearLetterIdx = preSweepBearIdx;
-                    label = `S ${formatStrictCBCWaveLabel('TREND_BEAR', bearLetterIdx)}`;
+                    const sweptLabel = `S ${formatStrictCBCWaveLabel('TREND_BEAR', bearLetterIdx)}`;
+                    bearLetterIdx += 1;
+                    if (rangeOriginNode !== null) {
+                        macroRef = {
+                            id: rangeOriginNode.id,
+                            barIndex: rangeOriginNode.barIndex,
+                            time: rangeOriginNode.time,
+                            price: rangeOriginNode.price,
+                            type: rangeOriginNode.type,
+                            label: sweptLabel,
+                            mode: 'TREND_BEAR',
+                            confirmedBarIndex: piv.confirmedBarIndex,
+                            isSweep: true
+                        };
+                    }
+                    label = formatStrictCBCWaveLabel('TREND_BEAR', bearLetterIdx);
                     bearLetterIdx += 1;
                 } else {
                     bearLetterIdx = 0;
@@ -422,24 +422,25 @@ export function stepStrictCBCWaveLabeler(
             isFlipOrBreak = true;
 
             if (wasBearOriginSweep) {
-                // Rule A: U -> -A -> breaks above U (-A was a sweep!)
                 isSweepEvent = true;
-                if (sweepLabelMode !== 'Off' && rangeOriginNode !== null) {
-                    macroRef = {
-                        id: rangeOriginNode.id,
-                        barIndex: rangeOriginNode.barIndex,
-                        time: rangeOriginNode.time,
-                        price: rangeOriginNode.price,
-                        type: rangeOriginNode.type,
-                        label: 'S-A',
-                        mode: 'TREND_BEAR',
-                        confirmedBarIndex: piv.confirmedBarIndex,
-                        isSweep: true
-                    };
-                }
-                if (sweepLabelMode === 'Continue + Prefix (U, S V, W)') {
+                if (sweepLabelMode !== 'Off') {
                     bullLetterIdx = preSweepBullIdx;
-                    label = `S ${formatStrictCBCWaveLabel('TREND_BULL', bullLetterIdx)}`;
+                    const sweptLabel = `S ${formatStrictCBCWaveLabel('TREND_BULL', bullLetterIdx)}`;
+                    bullLetterIdx += 1;
+                    if (rangeOriginNode !== null) {
+                        macroRef = {
+                            id: rangeOriginNode.id,
+                            barIndex: rangeOriginNode.barIndex,
+                            time: rangeOriginNode.time,
+                            price: rangeOriginNode.price,
+                            type: rangeOriginNode.type,
+                            label: sweptLabel,
+                            mode: 'TREND_BULL',
+                            confirmedBarIndex: piv.confirmedBarIndex,
+                            isSweep: true
+                        };
+                    }
+                    label = formatStrictCBCWaveLabel('TREND_BULL', bullLetterIdx);
                     bullLetterIdx += 1;
                 } else {
                     bullLetterIdx = 0;
@@ -552,21 +553,21 @@ export function stepStrictCBCWaveLabeler(
                     if (rangeSweepOriginNode !== null) {
                         isSweepEvent = true;
                         if (sweepLabelMode !== 'Off') {
+                            rangeBearIdx = preRangeSweepBearIdx;
+                            const sweptLabel = `s ${formatStrictCBCWaveLabel('RANGE_BEAR', rangeBearIdx)}`;
+                            rangeBearIdx += 1;
                             macroRef = {
                                 id: rangeSweepOriginNode.id,
                                 barIndex: rangeSweepOriginNode.barIndex,
                                 time: rangeSweepOriginNode.time,
                                 price: rangeSweepOriginNode.price,
                                 type: rangeSweepOriginNode.type,
-                                label: 's a',
-                                mode: 'RANGE_BULL',
+                                label: sweptLabel,
+                                mode: 'RANGE_BEAR',
                                 confirmedBarIndex: piv.confirmedBarIndex,
                                 isSweep: true
                             };
-                        }
-                        if (sweepLabelMode === 'Continue + Prefix (U, S V, W)') {
-                            rangeBearIdx = preRangeSweepBearIdx;
-                            label = `s ${formatStrictCBCWaveLabel('RANGE_BEAR', rangeBearIdx)}`;
+                            label = formatStrictCBCWaveLabel('RANGE_BEAR', rangeBearIdx);
                             rangeBearIdx += 1;
                         } else {
                             rangeBearIdx = 0;
@@ -641,21 +642,21 @@ export function stepStrictCBCWaveLabeler(
                     if (rangeSweepOriginNode !== null) {
                         isSweepEvent = true;
                         if (sweepLabelMode !== 'Off') {
+                            rangeBullIdx = preRangeSweepBullIdx;
+                            const sweptLabel = `s ${formatStrictCBCWaveLabel('RANGE_BULL', rangeBullIdx)}`;
+                            rangeBullIdx += 1;
                             macroRef = {
                                 id: rangeSweepOriginNode.id,
                                 barIndex: rangeSweepOriginNode.barIndex,
                                 time: rangeSweepOriginNode.time,
                                 price: rangeSweepOriginNode.price,
                                 type: rangeSweepOriginNode.type,
-                                label: 's-a',
-                                mode: 'RANGE_BEAR',
+                                label: sweptLabel,
+                                mode: 'RANGE_BULL',
                                 confirmedBarIndex: piv.confirmedBarIndex,
                                 isSweep: true
                             };
-                        }
-                        if (sweepLabelMode === 'Continue + Prefix (U, S V, W)') {
-                            rangeBullIdx = preRangeSweepBullIdx;
-                            label = `s ${formatStrictCBCWaveLabel('RANGE_BULL', rangeBullIdx)}`;
+                            label = formatStrictCBCWaveLabel('RANGE_BULL', rangeBullIdx);
                             rangeBullIdx += 1;
                         } else {
                             rangeBullIdx = 0;
@@ -938,7 +939,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 name: 'Sweep Label Mode',
                 type: 'select',
                 value: 'Continue + Prefix (U, S V, W)',
-                options: ['Continue + Prefix (U, S V, W)', 'Sweep Reset (S-A / A)', 'Off']
+                options: ['Continue + Prefix (U, S V, W)', 'Off']
             },
             { id: 'showWaveLabels', name: 'Show Wave Labels', type: 'boolean', value: true },
             { id: 'showMacroRefLabels', name: 'Show Macro Ref Labels (-B / B)', type: 'boolean', value: true },
@@ -1015,7 +1016,10 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         const zoneIntervalMs = this.getEffectiveTfMs(baseIntervalMs);
         const isHTF = zoneIntervalMs > baseIntervalMs;
         const largeCandleSplit = this.getParam<ChronosLargeCandleSplitMode>('largeCandleSplit', 'Off');
-        const sweepLabelMode = this.getParam<StrictCBCSweepLabelMode>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
+        const rawSweepMode = this.getParam<string>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
+        const sweepLabelMode: StrictCBCSweepLabelMode = rawSweepMode === 'Off'
+            ? 'Off'
+            : 'Continue + Prefix (U, S V, W)';
         return {
             symbol: this.currentSymbol || 'BTCUSDT',
             timeframe: tf,
@@ -1775,7 +1779,10 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         const showRangeLines = this.getParam<boolean>('showRangeLines', true);
         const showFib50 = this.getParam<boolean>('showFib50', true);
         const showConfirmDiamonds = this.getParam<boolean>('showConfirmDiamonds', true);
-        const sweepLabelMode = this.getParam<StrictCBCSweepLabelMode>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
+        const rawRenderSweep = this.getParam<string>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
+        const sweepLabelMode: StrictCBCSweepLabelMode = rawRenderSweep === 'Off'
+            ? 'Off'
+            : 'Continue + Prefix (U, S V, W)';
         const labelFontSize = Math.min(28, Math.max(10, Math.round(this.getParam<number>('labelFontSize', 16))));
 
         const bullTrend = parseColorAndAlpha(this.getParam<string>('bullTrendColor', '#B8860B'), 1.0);
@@ -1937,6 +1944,14 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
 
         let lblIdx = 0;
 
+        const replacedBySweepId = new Map<number, StrictCBCMacroRefAnnotation>();
+        if (sweepLabelMode !== 'Off') {
+            for (let i = 0; i < this.cachedMacroRefAnnotations.length; i++) {
+                const ref = this.cachedMacroRefAnnotations[i];
+                if (ref.isSweep) replacedBySweepId.set(ref.id, ref);
+            }
+        }
+
         if (showWaveLabels) {
             for (let i = 0; i < waveNodes.length; i++) {
                 const n = waveNodes[i];
@@ -1944,11 +1959,10 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 if (px < minX || px > maxX) continue;
                 const py = r.priceToY(n.price);
                 const isHigh = n.type === 'high';
+                const sweepRep = replacedBySweepId.get(n.id);
                 const lbl = this.allocLabel(lblIdx++, labelFontSize, 0.5, isHigh ? 1 : 0);
-                lbl.text = n.label;
-                lbl.tint = n.isSweepEvent && sweepLabelMode !== 'Off'
-                    ? sweepClr.color
-                    : modeColorMap[n.mode].color;
+                lbl.text = sweepRep ? sweepRep.label : n.label;
+                lbl.tint = sweepRep ? sweepClr.color : modeColorMap[n.mode].color;
                 lbl.x = px;
                 lbl.y = isHigh ? py - 8 : py + 8;
             }
@@ -1961,6 +1975,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
             for (let i = 0; i < this.cachedMacroRefAnnotations.length; i++) {
                 const ref = this.cachedMacroRefAnnotations[i];
                 const isSweep = Boolean(ref.isSweep);
+                if (isSweep && sweepLabelMode !== 'Off' && showWaveLabels) continue;
                 if (isSweep ? sweepLabelMode === 'Off' : !showMacroRefLabels) continue;
                 const px = r.getCandleCenterX(ref.barIndex);
                 if (px < minX || px > maxX) continue;
