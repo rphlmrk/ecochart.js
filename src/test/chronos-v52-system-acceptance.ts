@@ -1159,7 +1159,8 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
 
     runTest('11. StrictCBCZigZagIndicator largeCandleSplit Off parity & 0.40% (Synth3) Native/HTF behavior', () => {
         const zzDef = new StrictCBCZigZagIndicator();
-        assert(zzDef.getParam('largeCandleSplit') === 'Off', 'StrictCBCZigZagIndicator largeCandleSplit must default to Off');
+        assert(zzDef.getParam('largeCandleSplit') === '0.40% (Synth3)', 'StrictCBCZigZagIndicator largeCandleSplit must default to 0.40% (Synth3)');
+        zzDef.updateParams({ largeCandleSplit: 'Off' });
 
         // Build wave data with periodic large (>= 1.2%) candles that trigger Synth3 splitting
         const raw = makeWaveCandles(600, t0, 60_000).map((c, idx) => {

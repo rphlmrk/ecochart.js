@@ -931,7 +931,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
                 id: 'largeCandleSplit',
                 name: 'Large Candle Split (Synth3)',
                 type: 'select',
-                value: 'Off',
+                value: '0.40% (Synth3)',
                 options: ['Off', '0.40% (Synth3)', '1.00% (Synth3)']
             },
             {
@@ -1005,7 +1005,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
     protected override onStateHashKey(): string {
         const baseMs = this.runtimeBaseIntervalMs ?? 60_000;
         const tfMs = this.getEffectiveTfMs(baseMs);
-        const split = this.getParam<string>('largeCandleSplit', 'Off');
+        const split = this.getParam<string>('largeCandleSplit', '0.40% (Synth3)');
         const sweepMode = this.getParam<string>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
         return `base=${baseMs}|tf=${tfMs}|split=${split}|sweep=${sweepMode}`;
     }
@@ -1015,7 +1015,7 @@ export class StrictCBCWaveTestIndicator extends CausalTeacherIndicator<
         const baseIntervalMs = this.runtimeBaseIntervalMs ?? 60_000;
         const zoneIntervalMs = this.getEffectiveTfMs(baseIntervalMs);
         const isHTF = zoneIntervalMs > baseIntervalMs;
-        const largeCandleSplit = this.getParam<ChronosLargeCandleSplitMode>('largeCandleSplit', 'Off');
+        const largeCandleSplit = this.getParam<ChronosLargeCandleSplitMode>('largeCandleSplit', '0.40% (Synth3)');
         const rawSweepMode = this.getParam<string>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
         const sweepLabelMode: StrictCBCSweepLabelMode = rawSweepMode === 'Off'
             ? 'Off'

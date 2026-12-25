@@ -166,7 +166,7 @@ export class StrictCBCZigZagIndicator extends CausalTeacherIndicator<
                 options: ['Current', '1m', '3m', '5m', '15m', '30m', '45m', '1h', '2h', '3h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', 'Custom HTF']
             },
             { id: 'customTfMins', name: 'Custom HTF Minutes', type: 'number', value: 60, min: 1, max: 43200, step: 1 },
-            { id: 'largeCandleSplit', name: 'Large Candle Split (Synth3)', type: 'select', value: 'Off', options: ['Off', '0.40% (Synth3)', '1.00% (Synth3)'] },
+            { id: 'largeCandleSplit', name: 'Large Candle Split (Synth3)', type: 'select', value: '0.40% (Synth3)', options: ['Off', '0.40% (Synth3)', '1.00% (Synth3)'] },
 
             // ZigZag Leg Styling
             { id: 'upLegColor', name: 'Up Leg Color', type: 'color', value: '#26A69A' },
@@ -243,7 +243,7 @@ export class StrictCBCZigZagIndicator extends CausalTeacherIndicator<
     protected override onStateHashKey(): string {
         const baseMs = this.runtimeBaseIntervalMs ?? 60_000;
         const tfMs = this.getEffectiveTfMs(baseMs);
-        return `base=${baseMs}|tf=${tfMs}|split=${this.getParam<string>('largeCandleSplit', 'Off')}`;
+        return `base=${baseMs}|tf=${tfMs}|split=${this.getParam<string>('largeCandleSplit', '0.40% (Synth3)')}`;
     }
 
     public override createConfig(): StrictCBCZigZagConfig {
@@ -251,7 +251,7 @@ export class StrictCBCZigZagIndicator extends CausalTeacherIndicator<
         const baseIntervalMs = this.runtimeBaseIntervalMs ?? 60_000;
         const zoneIntervalMs = this.getEffectiveTfMs(baseIntervalMs);
         const isHTF = zoneIntervalMs > baseIntervalMs;
-        const largeCandleSplit = this.getParam<ChronosLargeCandleSplitMode>('largeCandleSplit', 'Off');
+        const largeCandleSplit = this.getParam<ChronosLargeCandleSplitMode>('largeCandleSplit', '0.40% (Synth3)');
         return {
             symbol: this.currentSymbol || 'BTCUSDT',
             timeframe: tf,
