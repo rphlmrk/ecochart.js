@@ -5,6 +5,7 @@ import { ProtectedHighsLowsIndicator } from '../indicators/plugins/ProtectedHigh
 import { DTFXStrictCBCIndicator } from '../indicators/plugins/DTFXStrictCBCIndicator';
 import { StrictCBCZigZagIndicator } from '../indicators/plugins/StrictCBCZigZagIndicator';
 import { ChronosV52SystemIndicator } from '../indicators/plugins/ChronosV52SystemIndicator';
+import { alertManager } from '../alerts/AlertManager';
 import {
     closeActiveTradesAsGapReset,
     computeChronosRiskSizing,
@@ -243,7 +244,12 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         assert(ind.getParam('accountBalance') === 10000, 'Unexpected accountBalance default');
         assert(ind.getParam('riskPct') === 1.0, 'Unexpected riskPct default');
         assert(ind.getParam('slAtrMult') === 1.5, 'Unexpected slAtrMult default');
-        assert(ind.getParam('tpRMult') === 2.0, 'Unexpected tpRMult default');
+        assert(ind.getParam('tpRMult') === 3.0, 'Unexpected tpRMult default (expected 3.0)');
+        assert(ind.getParam('beTriggerR') === 1.25, 'Unexpected beTriggerR default (expected 1.25)');
+        assert(ind.getParam('partialTpTriggerR') === 0, 'Unexpected partialTpTriggerR default (expected 0)');
+        assert(ind.getParam('partialTpFraction') === 0.5, 'Unexpected partialTpFraction default (expected 0.5)');
+        assert(ind.getParam('feeCostR') === 0.05, 'Unexpected feeCostR default (expected 0.05)');
+        assert(ind.getParam('enableFlipAlerts') === false, 'Unexpected enableFlipAlerts default (expected false)');
 
         ind.updateParams({
             onlyFirstFlipPerZone: true,
@@ -251,7 +257,12 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
             accountBalance: 25000,
             riskPct: 1.5,
             slAtrMult: 2.0,
-            tpRMult: 3.0,
+            tpRMult: 3.5,
+            beTriggerR: 1.5,
+            partialTpTriggerR: 1.25,
+            partialTpFraction: 0.4,
+            feeCostR: 0.06,
+            enableFlipAlerts: true,
             showAntiPatternWarnings: false
         });
 
@@ -264,7 +275,12 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         assert(restored.getParam('accountBalance') === 25000, 'accountBalance round-trip mismatch');
         assert(restored.getParam('riskPct') === 1.5, 'riskPct round-trip mismatch');
         assert(restored.getParam('slAtrMult') === 2.0, 'slAtrMult round-trip mismatch');
-        assert(restored.getParam('tpRMult') === 3.0, 'tpRMult round-trip mismatch');
+        assert(restored.getParam('tpRMult') === 3.5, 'tpRMult round-trip mismatch');
+        assert(restored.getParam('beTriggerR') === 1.5, 'beTriggerR round-trip mismatch');
+        assert(restored.getParam('partialTpTriggerR') === 1.25, 'partialTpTriggerR round-trip mismatch');
+        assert(restored.getParam('partialTpFraction') === 0.4, 'partialTpFraction round-trip mismatch');
+        assert(restored.getParam('feeCostR') === 0.06, 'feeCostR round-trip mismatch');
+        assert(restored.getParam('enableFlipAlerts') === true, 'enableFlipAlerts round-trip mismatch');
         assert(restored.getParam('showAntiPatternWarnings') === false, 'showAntiPatternWarnings round-trip mismatch');
 
         // Verify coexistence inside IndicatorManager alongside standalone PHL & DTFX indicators
@@ -697,9 +713,9 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
             riskPct: 1.0
         });
 
-        // A. Exact Bull TP_HIT + MFE/MAE/durationBars
+        // A. Exact Bull TP_HIT + MFE/MAE/durationBars (explicit feeCostR=0 baseline for pure R geometry check)
         const bullTp = openTradeFromPendingSignal({
-            signal: makeSig(1, 9),
+            signal: { ...makeSig(1, 9), feeCostR: 0 },
             tradeSeq: 1,
             entryBar: 10,
             entryTimestamp: t0 + 10 * 60_000,
@@ -708,44 +724,47 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
             low: 99
         });
         assert(approxEq(bullTp.slPrice, 97.0) && approxEq(bullTp.tpPrice, 106.0), 'Bull SL/TP levels mismatch');
-        let step1 = stepActiveTradesBar({ activeTrades: [bullTp], barIndex: 10, timestamp: t0 + 10 * 60_000, open: 100, high: 103.0, low: 98.5, close: 102.0 });
+        let step1 = stepActiveTradesBar({ activeTrades: [bullTp], barIndex: 10, timestamp: t0 + 10 * 60_000, open: 100, high: 103.0, low: 98.5, close: 102.0, feeCostR: 0, beTriggerR: 0 });
         assert(step1.remainingActive.length === 1 && step1.resolvedTrades.length === 0, 'Trade should stay active on bar 10');
         assert(approxEq(step1.remainingActive[0].mfeR, 1.0), `Expected mfeR=1.0, got ${step1.remainingActive[0].mfeR}`);
         assert(approxEq(step1.remainingActive[0].maeR, 0.5), `Expected maeR=0.5, got ${step1.remainingActive[0].maeR}`);
-        step1 = stepActiveTradesBar({ activeTrades: step1.remainingActive, barIndex: 11, timestamp: t0 + 11 * 60_000, open: 102, high: 107.0, low: 101.0, close: 106.5 });
+        step1 = stepActiveTradesBar({ activeTrades: step1.remainingActive, barIndex: 11, timestamp: t0 + 11 * 60_000, open: 102, high: 107.0, low: 101.0, close: 106.5, feeCostR: 0, beTriggerR: 0 });
         assert(step1.remainingActive.length === 0 && step1.resolvedTrades.length === 1, 'Bull trade must resolve TP_HIT on bar 11');
         const hBullTp = step1.resolvedTrades[0];
         assert(hBullTp.status === 'TP_HIT' && approxEq(hBullTp.exitPrice, 106.0) && approxEq(hBullTp.realizedR, 2.0), 'Bull TP_HIT values mismatch');
         assert(approxEq(hBullTp.mfeR, 2.0) && approxEq(hBullTp.maeR, 0.5) && hBullTp.durationBars === 2, 'Bull TP_HIT metrics mismatch');
 
         // B. Conservative SL-before-TP precedence when single candle spans both SL and TP (Bull & Bear)
-        const bullBoth = openTradeFromPendingSignal({ signal: makeSig(1, 19), tradeSeq: 2, entryBar: 20, entryTimestamp: t0 + 20 * 60_000, entryPrice: 100, high: 100.5, low: 99.5 });
-        const stepBothBull = stepActiveTradesBar({ activeTrades: [bullBoth], barIndex: 20, timestamp: t0 + 20 * 60_000, open: 100, high: 108.0, low: 96.0, close: 107.0 });
+        const bullBoth = openTradeFromPendingSignal({ signal: { ...makeSig(1, 19), feeCostR: 0 }, tradeSeq: 2, entryBar: 20, entryTimestamp: t0 + 20 * 60_000, entryPrice: 100, high: 100.5, low: 99.5 });
+        const stepBothBull = stepActiveTradesBar({ activeTrades: [bullBoth], barIndex: 20, timestamp: t0 + 20 * 60_000, open: 100, high: 108.0, low: 96.0, close: 107.0, feeCostR: 0, beTriggerR: 0 });
         assert(stepBothBull.resolvedTrades.length === 1 && stepBothBull.resolvedTrades[0].status === 'SL_HIT', 'Bull dual-touch bar must resolve conservatively as SL_HIT');
         assert(approxEq(stepBothBull.resolvedTrades[0].realizedR, -1.0) && approxEq(stepBothBull.resolvedTrades[0].exitPrice, 97.0), 'Bull conservative SL price/R mismatch');
 
-        const bearBoth = openTradeFromPendingSignal({ signal: makeSig(-1, 29), tradeSeq: 3, entryBar: 30, entryTimestamp: t0 + 30 * 60_000, entryPrice: 100, high: 100.5, low: 99.5 });
-        const stepBothBear = stepActiveTradesBar({ activeTrades: [bearBoth], barIndex: 30, timestamp: t0 + 30 * 60_000, open: 100, high: 104.0, low: 92.0, close: 93.0 });
+        const bearBoth = openTradeFromPendingSignal({ signal: { ...makeSig(-1, 29), feeCostR: 0 }, tradeSeq: 3, entryBar: 30, entryTimestamp: t0 + 30 * 60_000, entryPrice: 100, high: 100.5, low: 99.5 });
+        const stepBothBear = stepActiveTradesBar({ activeTrades: [bearBoth], barIndex: 30, timestamp: t0 + 30 * 60_000, open: 100, high: 104.0, low: 92.0, close: 93.0, feeCostR: 0, beTriggerR: 0 });
         assert(stepBothBear.resolvedTrades.length === 1 && stepBothBear.resolvedTrades[0].status === 'SL_HIT', 'Bear dual-touch bar must resolve conservatively as SL_HIT');
         assert(approxEq(stepBothBear.resolvedTrades[0].realizedR, -1.0) && approxEq(stepBothBear.resolvedTrades[0].exitPrice, 103.0), 'Bear conservative SL price/R mismatch');
 
         // C. Open-gap exit (open[i] beyond SL and open[i] beyond TP) + summary drawdown check
-        const bullGapSl = openTradeFromPendingSignal({ signal: makeSig(1, 39), tradeSeq: 4, entryBar: 40, entryTimestamp: t0 + 40 * 60_000, entryPrice: 100, high: 101, low: 99 });
-        const gapSlStep = stepActiveTradesBar({ activeTrades: [bullGapSl], barIndex: 41, timestamp: t0 + 41 * 60_000, open: 94.0, high: 108.0, low: 93.5, close: 107.0 });
+        const bullGapSl = openTradeFromPendingSignal({ signal: { ...makeSig(1, 39), feeCostR: 0 }, tradeSeq: 4, entryBar: 40, entryTimestamp: t0 + 40 * 60_000, entryPrice: 100, high: 101, low: 99 });
+        const gapSlStep = stepActiveTradesBar({ activeTrades: [bullGapSl], barIndex: 41, timestamp: t0 + 41 * 60_000, open: 94.0, high: 108.0, low: 93.5, close: 107.0, feeCostR: 0, beTriggerR: 0 });
         assert(gapSlStep.resolvedTrades[0].status === 'SL_HIT' && approxEq(gapSlStep.resolvedTrades[0].exitPrice, 94.0), 'Open gap below SL must exit at open[i]');
         assert(approxEq(gapSlStep.resolvedTrades[0].realizedR, -2.0), `Expected gap SL realizedR=-2.0, got ${gapSlStep.resolvedTrades[0].realizedR}`);
 
-        const bearGapTp = openTradeFromPendingSignal({ signal: makeSig(-1, 49), tradeSeq: 5, entryBar: 50, entryTimestamp: t0 + 50 * 60_000, entryPrice: 100, high: 101, low: 99 });
-        const gapTpStep = stepActiveTradesBar({ activeTrades: [bearGapTp], barIndex: 51, timestamp: t0 + 51 * 60_000, open: 91.0, high: 104.0, low: 90.0, close: 103.5 });
+        const bearGapTp = openTradeFromPendingSignal({ signal: { ...makeSig(-1, 49), feeCostR: 0 }, tradeSeq: 5, entryBar: 50, entryTimestamp: t0 + 50 * 60_000, entryPrice: 100, high: 101, low: 99 });
+        const gapTpStep = stepActiveTradesBar({ activeTrades: [bearGapTp], barIndex: 51, timestamp: t0 + 51 * 60_000, open: 91.0, high: 104.0, low: 90.0, close: 103.5, feeCostR: 0, beTriggerR: 0 });
         assert(gapTpStep.resolvedTrades[0].status === 'TP_HIT' && approxEq(gapTpStep.resolvedTrades[0].exitPrice, 91.0), 'Open gap past TP must exit at open[i] before high hits SL');
         assert(approxEq(gapTpStep.resolvedTrades[0].realizedR, 3.0), `Expected gap TP realizedR=3.0, got ${gapTpStep.resolvedTrades[0].realizedR}`);
 
-        const gapClosed = closeActiveTradesAsGapReset({ activeTrades: [bullTp], exitBarIndex: 12, exitTimestamp: t0 + 12 * 60_000, exitPrice: 101.5 });
+        const gapClosed = closeActiveTradesAsGapReset({ activeTrades: [bullTp], exitBarIndex: 12, exitTimestamp: t0 + 12 * 60_000, exitPrice: 101.5, feeCostR: 0 });
         assert(gapClosed[0].status === 'GAP_RESET' && approxEq(gapClosed[0].realizedR, 0.5), 'GAP_RESET helper mismatch');
+        const gapClosedFee = closeActiveTradesAsGapReset({ activeTrades: [bullTp], exitBarIndex: 12, exitTimestamp: t0 + 12 * 60_000, exitPrice: 101.5 });
+        assert(gapClosedFee[0].status === 'GAP_RESET' && approxEq(gapClosedFee[0].realizedR, 0.45), 'GAP_RESET default feeCostR=0.05 mismatch');
 
         const summary = computeChronosTradeSummary([], [hBullTp, stepBothBull.resolvedTrades[0], gapSlStep.resolvedTrades[0], gapTpStep.resolvedTrades[0]]);
-        assert(summary.totalTrades === 4 && summary.wins === 2 && summary.losses === 2, 'Summary win/loss count mismatch');
+        assert(summary.totalTrades === 4 && summary.wins === 2 && summary.breakevens === 0 && summary.losses === 2, 'Summary win/be/loss count mismatch');
         assert(approxEq(summary.winRate, 0.5) && approxEq(summary.totalNetR, 2.0), 'Summary winRate/netR mismatch');
+        assert(approxEq(summary.profitFactor, 5.0 / 3.0), `Expected profitFactor=1.6667, got ${summary.profitFactor}`);
         assert(approxEq(summary.maxDrawdownR, 3.0), `Expected maxDrawdownR=3.0 (from +2.0 down to -1.0), got ${summary.maxDrawdownR}`);
 
         // D. Full-indicator multi-wave trades: zero-lookahead entry, allowOverlappingTrades, onlyFirstFlipPerZone, censorOnPhlLegEnd, GPU layer, reset/destroy
@@ -1205,6 +1224,213 @@ export function runChronosV52SystemAcceptanceTests(): boolean {
         const ser = IndicatorRegistry.serialize(zzHtfSplit);
         const de = IndicatorRegistry.deserialize(ser) as StrictCBCZigZagIndicator;
         assert(de.getParam('largeCandleSplit') === '0.40% (Synth3)', 'StrictCBCZigZag largeCandleSplit round-trip mismatch');
+    });
+
+    runTest('12. Phase 4 Trade Management: Strict BE @ +1.25R, open-gap BE, TP=3.0R + 0.05R fees, 50% Partial TP, journal export & alert dedup', () => {
+        const makeP4Sig = (dir: 1 | -1, signalBarIndex: number): ChronosPendingTradeSignal => ({
+            flipId: `P4_FLIP_${signalBarIndex}`,
+            phlZoneId: `P4_PHL_${signalBarIndex}`,
+            dir,
+            signalBarIndex,
+            signalTimestamp: t0 + signalBarIndex * 60_000,
+            signalPrice: 100,
+            isFirstFlipForZone: true,
+            swingCount: 1,
+            isExhaustion: false,
+            sessionTag: 'LONDON',
+            pbMode: 'DEEP',
+            antiPatternFlags: [],
+            atrAtSignal: 2.0,
+            slAtrMult: 1.5, // stopDist = 3.0
+            tpRMult: 3.0,   // tpDist = 9.0
+            beTriggerR: 1.25,
+            partialTpTriggerR: 0,
+            partialTpFraction: 0.5,
+            feeCostR: 0.05,
+            accountBalance: 10000,
+            riskPct: 1.0
+        });
+
+        // A. Strict bar-close-confirmed BE @ +1.25R (Bull)
+        const trBull = openTradeFromPendingSignal({
+            signal: makeP4Sig(1, 9),
+            tradeSeq: 101,
+            entryBar: 10,
+            entryTimestamp: t0 + 10 * 60_000,
+            entryPrice: 100,
+            high: 101,
+            low: 99
+        });
+        assert(approxEq(trBull.slPrice, 97.0) && approxEq(trBull.tpPrice, 109.0), 'Phase 4 Bull SL/TP (3.0R) mismatch');
+        assert(approxEq(trBull.bePrice, 100.15), `Expected Bull bePrice=100.15 (entry + 0.05*3.0), got ${trBull.bePrice}`);
+        assert(trBull.beArmed === false && trBull.partialTaken === false && approxEq(trBull.remainingWeight, 1.0), 'Initial BE/partial fields mismatch');
+
+        // Bar 10: wick spike to +1.5R (104.5) BUT closes BELOW bePrice (100.10 < 100.15) -> MUST NOT arm BE
+        let s = stepActiveTradesBar({
+            activeTrades: [trBull], barIndex: 10, timestamp: t0 + 10 * 60_000,
+            open: 100, high: 104.5, low: 99.5, close: 100.10,
+            beTriggerR: 1.25, partialTpTriggerR: 0, partialTpFraction: 0.5, feeCostR: 0.05
+        });
+        assert(s.resolvedTrades.length === 0 && s.remainingActive[0].beArmed === false, 'Wick-only spike closing below bePrice must NOT arm BE');
+
+        // Bar 11: hits +1.30R (103.9) AND closes past bePrice (100.5 > 100.15), even with low=99.8 <= bePrice -> MUST NOT stop retroactively on bar 11; arms BE for bar 12!
+        s = stepActiveTradesBar({
+            activeTrades: s.remainingActive, barIndex: 11, timestamp: t0 + 11 * 60_000,
+            open: 100.1, high: 103.9, low: 99.8, close: 100.5,
+            beTriggerR: 1.25, partialTpTriggerR: 0, partialTpFraction: 0.5, feeCostR: 0.05
+        });
+        assert(s.resolvedTrades.length === 0 && s.remainingActive[0].beArmed === true, 'Close past bePrice after >=1.25R must arm BE for bar i+1 only (not retroactive)');
+
+        // Bar 12: pulls back to touch bePrice (low=100.0 <= 100.15) -> exits BE_HIT with realizedR=0.00R
+        s = stepActiveTradesBar({
+            activeTrades: s.remainingActive, barIndex: 12, timestamp: t0 + 12 * 60_000,
+            open: 100.5, high: 101.0, low: 100.0, close: 100.8,
+            beTriggerR: 1.25, partialTpTriggerR: 0, partialTpFraction: 0.5, feeCostR: 0.05
+        });
+        assert(s.resolvedTrades.length === 1 && s.resolvedTrades[0].status === 'BE_HIT', 'Bar 12 touching armed bePrice must exit BE_HIT');
+        assert(approxEq(s.resolvedTrades[0].exitPrice, 100.15) && approxEq(s.resolvedTrades[0].realizedR, 0.0), 'BE_HIT must realize +0.00R net');
+        const hBe = s.resolvedTrades[0];
+
+        // B. Bearish BE symmetry + TP=3.0R (+2.95R net) + SL (-1.05R net)
+        const trBear = openTradeFromPendingSignal({
+            signal: makeP4Sig(-1, 19),
+            tradeSeq: 102,
+            entryBar: 20,
+            entryTimestamp: t0 + 20 * 60_000,
+            entryPrice: 100,
+            high: 101,
+            low: 99
+        });
+        assert(approxEq(trBear.bePrice, 99.85), `Expected Bear bePrice=99.85, got ${trBear.bePrice}`);
+        const bearTp = stepActiveTradesBar({
+            activeTrades: [trBear], barIndex: 20, timestamp: t0 + 20 * 60_000,
+            open: 100, high: 101.0, low: 90.5, close: 91.0,
+            beTriggerR: 1.25, feeCostR: 0.05
+        });
+        assert(bearTp.resolvedTrades[0].status === 'TP_HIT' && approxEq(bearTp.resolvedTrades[0].realizedR, 2.95), `Expected TP +2.95R net, got ${bearTp.resolvedTrades[0].realizedR}`);
+
+        const bearSl = stepActiveTradesBar({
+            activeTrades: [trBear], barIndex: 20, timestamp: t0 + 20 * 60_000,
+            open: 100, high: 103.5, low: 99.0, close: 103.2,
+            beTriggerR: 1.25, feeCostR: 0.05
+        });
+        assert(bearSl.resolvedTrades[0].status === 'SL_HIT' && approxEq(bearSl.resolvedTrades[0].realizedR, -1.05), `Expected SL -1.05R net, got ${bearSl.resolvedTrades[0].realizedR}`);
+
+        // C. Open-gap past armed bePrice pays actual gap R
+        const armedBull = { ...trBull, beArmed: true };
+        const smallGapBe = stepActiveTradesBar({
+            activeTrades: [armedBull], barIndex: 13, timestamp: t0 + 13 * 60_000,
+            open: 100.0, high: 102.0, low: 99.8, close: 101.5,
+            beTriggerR: 1.25, feeCostR: 0.05
+        });
+        assert(smallGapBe.resolvedTrades[0].status === 'BE_HIT' && approxEq(smallGapBe.resolvedTrades[0].exitPrice, 100.0), 'Small open gap past bePrice must classify BE_HIT at open[i]');
+        assert(approxEq(smallGapBe.resolvedTrades[0].realizedR, -0.05), `Expected small gap BE realizedR=-0.05, got ${smallGapBe.resolvedTrades[0].realizedR}`);
+
+        const bigGapBe = stepActiveTradesBar({
+            activeTrades: [armedBull], barIndex: 13, timestamp: t0 + 13 * 60_000,
+            open: 94.0, high: 102.0, low: 93.5, close: 101.5,
+            beTriggerR: 1.25, feeCostR: 0.05
+        });
+        assert(bigGapBe.resolvedTrades[0].status === 'SL_HIT' && approxEq(bigGapBe.resolvedTrades[0].exitPrice, 94.0), 'Large open gap past bePrice must classify SL_HIT at actual gap open');
+        assert(approxEq(bigGapBe.resolvedTrades[0].realizedR, -2.05), `Expected big gap BE realizedR=-2.05, got ${bigGapBe.resolvedTrades[0].realizedR}`);
+
+        // D. 50% Partial TP @ +1.25R + BE arming (both BE_HIT remainder & TP_HIT remainder)
+        const trPartial = openTradeFromPendingSignal({
+            signal: { ...makeP4Sig(1, 29), partialTpTriggerR: 1.25, partialTpFraction: 0.5 },
+            tradeSeq: 103,
+            entryBar: 30,
+            entryTimestamp: t0 + 30 * 60_000,
+            entryPrice: 100,
+            high: 101,
+            low: 99
+        });
+        let pStep = stepActiveTradesBar({
+            activeTrades: [trPartial], barIndex: 30, timestamp: t0 + 30 * 60_000,
+            open: 100, high: 104.0, low: 99.5, close: 101.0,
+            beTriggerR: 1.25, partialTpTriggerR: 1.25, partialTpFraction: 0.5, feeCostR: 0.05
+        });
+        assert(pStep.resolvedTrades.length === 0 && pStep.remainingActive[0].partialTaken === true && pStep.remainingActive[0].beArmed === true, 'Partial TP must lock partial + arm BE on bar close');
+        assert(approxEq(pStep.remainingActive[0].partialNetR, 0.60) && approxEq(pStep.remainingActive[0].remainingWeight, 0.5), 'Partial TP net R (0.5*(1.25-0.05)=0.60) mismatch');
+
+        const pBeExit = stepActiveTradesBar({
+            activeTrades: pStep.remainingActive, barIndex: 31, timestamp: t0 + 31 * 60_000,
+            open: 101.0, high: 101.5, low: 100.0, close: 100.8,
+            beTriggerR: 1.25, partialTpTriggerR: 1.25, partialTpFraction: 0.5, feeCostR: 0.05
+        });
+        assert(pBeExit.resolvedTrades[0].status === 'BE_HIT' && approxEq(pBeExit.resolvedTrades[0].realizedR, 0.60), 'Partial + BE_HIT must keep +0.60R locked');
+
+        const pTpExit = stepActiveTradesBar({
+            activeTrades: pStep.remainingActive, barIndex: 31, timestamp: t0 + 31 * 60_000,
+            open: 101.0, high: 109.5, low: 100.5, close: 109.2,
+            beTriggerR: 1.25, partialTpTriggerR: 1.25, partialTpFraction: 0.5, feeCostR: 0.05
+        });
+        assert(pTpExit.resolvedTrades[0].status === 'TP_HIT' && approxEq(pTpExit.resolvedTrades[0].realizedR, 2.075), `Expected partial + TP realizedR=2.075, got ${pTpExit.resolvedTrades[0].realizedR}`);
+
+        // Summary metrics check with BE included
+        const p4Summary = computeChronosTradeSummary([], [hBe, bearTp.resolvedTrades[0], bearSl.resolvedTrades[0]]);
+        assert(p4Summary.totalTrades === 3 && p4Summary.wins === 1 && p4Summary.breakevens === 1 && p4Summary.losses === 1, 'Phase 4 summary counts mismatch');
+        assert(approxEq(p4Summary.totalNetR, 1.90), `Expected netR=1.90, got ${p4Summary.totalNetR}`);
+        assert(approxEq(p4Summary.profitFactor, 2.95 / 1.05), `Expected profitFactor=2.95/1.05, got ${p4Summary.profitFactor}`);
+
+        // E. Cyan BE line render check + exportTradeJournalMarkdown()
+        const wave = makeStrictCbcTradeWaveCandles(1600, t0, 60_000);
+        const dsWave = new DataStore(wave.length);
+        dsWave.interval = '1m';
+        dsWave.setAll(wave.map(c => [c.time, c.open, c.high, c.low, c.close, c.volume]));
+        const p4Ind = new ChronosV52SystemIndicator();
+        p4Ind.currentSymbol = 'SOLUSDT';
+        p4Ind.calculate(dsWave);
+
+        const md = p4Ind.exportTradeJournalMarkdown('SOLUSDT');
+        const mdLines = md.split('\n');
+        assert(mdLines.length >= 3, `Expected markdown header + separator + trade rows, got ${mdLines.length} lines`);
+        for (const col of ['timestamp UTC', 'symbol', 'dir', 'swingCount', 'pbMode', 'sessionTag', 'entry', 'SL', 'TP', 'beArmed', 'realizedR', 'mfeR', 'maeR']) {
+            assert(mdLines[0].includes(col), `Journal markdown missing column '${col}'`);
+        }
+        assert(mdLines.slice(2).every(l => l.includes('| SOLUSDT |')), 'Journal rows must include symbol SOLUSDT');
+
+        // Verify cyan BE fill/stroke when active trade has beArmed = true
+        p4Ind.activeTrades = [armedBull];
+        const spyBe = new GraphicsSpy();
+        const layoutBe = { mainChartHeight: 1200, oscY: 0, oscHeight: 0, chartWidth: 20000 };
+        p4Ind.render(makeMockRenderer(dsWave), layoutBe, spyBe as any);
+        assert(spyBe.fills.some(f => f.color === 0x00BCD4), 'Armed BE active trade must render cyan #00BCD4 stop box/line');
+
+        // F. AlertManager deduplication for triggerChronosV52FlipAlert (silent mode keeps headless runs quiet)
+        const testFlipId = `P4_DEDUP_TEST_${Date.now()}`;
+        const histBefore = alertManager.getHistory().length;
+        const firstFire = alertManager.triggerChronosV52FlipAlert({
+            flipId: testFlipId,
+            symbol: 'SOLUSDT',
+            dir: 1,
+            entryPrice: 150.25,
+            slPrice: 147.25,
+            tpPrice: 159.25,
+            swingCount: 1,
+            isFirstFlipForZone: true,
+            sessionTag: 'LONDON',
+            antiPatternFlags: [],
+            silent: true
+        });
+        const secondFire = alertManager.triggerChronosV52FlipAlert({
+            flipId: testFlipId,
+            symbol: 'SOLUSDT',
+            dir: 1,
+            entryPrice: 150.25,
+            slPrice: 147.25,
+            tpPrice: 159.25,
+            swingCount: 1,
+            isFirstFlipForZone: true,
+            sessionTag: 'LONDON',
+            antiPatternFlags: [],
+            silent: true
+        });
+        assert(firstFire === true, 'First triggerChronosV52FlipAlert call must return true');
+        assert(secondFire === false, 'Duplicate triggerChronosV52FlipAlert call must be deduplicated and return false');
+        assert(alertManager.getHistory().filter(e => e.chronosDetails?.flipId === testFlipId).length === 1, 'History must contain exactly 1 entry for deduplicated flipId');
+        assert(alertManager.getHistory().length >= histBefore + 1, 'Alert history must record the fired Chronos V5.2 flip alert');
+
+        p4Ind.destroy();
     });
 
     console.log(`\nChronos V5.2 System Suite Results: ${passed} passed, ${failed} failed\n`);

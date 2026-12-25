@@ -4,6 +4,7 @@ import type { DataStore } from '../../data/DataStore';
 import type { ChartRenderer } from '../../renderer/ChartRenderer';
 import { StrokeEngine } from '../../renderer/StrokeEngine';
 import { TimeframeResampler } from '../../data/TimeframeResampler';
+import { alertManager } from '../../alerts/AlertManager';
 import {
     CausalTeacherIndicator,
     type CausalTeacherBar,
@@ -131,6 +132,11 @@ export interface ChronosV52Config {
     readonly riskPct: number;
     readonly slAtrMult: number;
     readonly tpRMult: number;
+    readonly beTriggerR: number;
+    readonly partialTpTriggerR: number;
+    readonly partialTpFraction: number;
+    readonly feeCostR: number;
+    readonly enableFlipAlerts: boolean;
     readonly onlyFirstFlipPerZone: boolean;
     readonly onlyMssS1: boolean;
     readonly weekdayOnly: boolean;
@@ -228,6 +234,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
     private runtimeChartTfMs: number | null = null;
     private lastSyncedLength = -1;
     private lastSyncedRev = -1;
+    private alertedFlipIds = new Set<string>();
 
     // GPU instanced buffers (all mesh IDs strictly prefixed with `${this.id}_`)
     private gpuPhlData = new Float32Array(0);
@@ -283,7 +290,12 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
             { id: 'accountBalance', name: 'Account Balance ($)', type: 'number', value: 10000, min: 100, max: 10000000, step: 100 },
             { id: 'riskPct', name: 'Risk % per Trade', type: 'number', value: 1.0, min: 0.1, max: 10, step: 0.1 },
             { id: 'slAtrMult', name: 'SL ATR Multiplier', type: 'number', value: 1.5, min: 0.5, max: 5, step: 0.1 },
-            { id: 'tpRMult', name: 'TP R-Multiple', type: 'number', value: 2.0, min: 0.5, max: 10, step: 0.1 },
+            { id: 'tpRMult', name: 'TP R-Multiple', type: 'number', value: 3.0, min: 0.5, max: 10, step: 0.1 },
+            { id: 'beTriggerR', name: 'Strict BE Trigger (R, 0=Off)', type: 'number', value: 1.25, min: 0, max: 3.0, step: 0.05 },
+            { id: 'partialTpTriggerR', name: 'Partial TP Trigger (R, 0=Off)', type: 'number', value: 0, min: 0, max: 5.0, step: 0.05 },
+            { id: 'partialTpFraction', name: 'Partial TP Fraction', type: 'number', value: 0.5, min: 0.1, max: 0.9, step: 0.05 },
+            { id: 'feeCostR', name: 'Round-Trip Fee Cost (R)', type: 'number', value: 0.05, min: 0, max: 0.5, step: 0.01 },
+            { id: 'enableFlipAlerts', name: 'Enable Live Flip Alerts', type: 'boolean', value: false },
             { id: 'deepPbColor', name: 'Deep Pullback Color (0.5-0.786)', type: 'color', value: '#2962FF' },
             { id: 'shallowPbColor', name: 'Shallow Pullback Color (0.382-0.5)', type: 'color', value: '#FF9800' },
             { id: 'pbZoneAlpha', name: 'Pullback Zone Opacity', type: 'number', value: 0.14, min: 0.02, max: 0.6, step: 0.02 },
@@ -371,6 +383,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
         this.barDirections.fill(0);
         this.barSwingCounts.fill(0);
         this.barAntiPatternCounts.fill(0);
+        this.alertedFlipIds.clear();
         this.hideLabels();
     }
 
@@ -402,7 +415,12 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
             accountBalance: this.getParam<number>('accountBalance', 10000),
             riskPct: this.getParam<number>('riskPct', 1.0),
             slAtrMult: this.getParam<number>('slAtrMult', 1.5),
-            tpRMult: this.getParam<number>('tpRMult', 2.0),
+            tpRMult: this.getParam<number>('tpRMult', 3.0),
+            beTriggerR: this.getParam<number>('beTriggerR', 1.25),
+            partialTpTriggerR: this.getParam<number>('partialTpTriggerR', 0),
+            partialTpFraction: this.getParam<number>('partialTpFraction', 0.5),
+            feeCostR: this.getParam<number>('feeCostR', 0.05),
+            enableFlipAlerts: this.getParam<boolean>('enableFlipAlerts', false),
             onlyFirstFlipPerZone: this.getParam<boolean>('onlyFirstFlipPerZone', false),
             onlyMssS1: this.getParam<boolean>('onlyMssS1', false),
             weekdayOnly: this.getParam<boolean>('weekdayOnly', false),
@@ -614,7 +632,8 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                     activeTrades: ctx.activeTrades,
                     exitBarIndex: endIdx,
                     exitTimestamp: ctx.prevTime > 0 ? ctx.prevTime : t,
-                    exitPrice: ctx.prevClose
+                    exitPrice: ctx.prevClose,
+                    feeCostR: config.feeCostR
                 });
                 ctx.historyTrades.push(...closedOnGap);
                 ctx.activeTrades = [];
@@ -695,7 +714,8 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                     activeTrades: ctx.activeTrades,
                     exitBarIndex: Math.max(0, i - 1),
                     exitTimestamp: prevTimeBeforeBar > 0 ? prevTimeBeforeBar : t,
-                    exitPrice: prevCloseBeforeBar
+                    exitPrice: prevCloseBeforeBar,
+                    feeCostR: config.feeCostR
                 });
                 ctx.historyTrades.push(...closedOnGap);
                 ctx.activeTrades = [];
@@ -728,7 +748,11 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                     open: o,
                     high: h,
                     low: l,
-                    close: c
+                    close: c,
+                    beTriggerR: config.beTriggerR,
+                    partialTpTriggerR: config.partialTpTriggerR,
+                    partialTpFraction: config.partialTpFraction,
+                    feeCostR: config.feeCostR
                 });
                 ctx.activeTrades = stepTrades.remainingActive;
                 if (stepTrades.resolvedTrades.length > 0) {
@@ -830,7 +854,8 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                         activeTrades: ctx.activeTrades,
                         exitBarIndex: gapEnd,
                         exitTimestamp: prevTimeBeforeBar > 0 ? prevTimeBeforeBar : t,
-                        exitPrice: prevCloseBeforeBar
+                        exitPrice: prevCloseBeforeBar,
+                        feeCostR: config.feeCostR
                     }));
                     ctx.activeTrades = [];
                 }
@@ -1003,7 +1028,8 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                                     activeTrades: toCensor,
                                     exitBarIndex: i,
                                     exitTimestamp: t,
-                                    exitPrice: c
+                                    exitPrice: c,
+                                    feeCostR: config.feeCostR
                                 }));
                                 ctx.activeTrades = keep;
                             }
@@ -1217,10 +1243,15 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                                 swingCount: fl.swingCount,
                                 isExhaustion,
                                 sessionTag: ctx.latestSessionTag,
+                                pbMode: ctx.pbState.active ? ctx.pbState.active.mode : 'NONE',
                                 antiPatternFlags: antiFlags,
                                 atrAtSignal: risk.atr14,
                                 slAtrMult: config.slAtrMult,
                                 tpRMult: config.tpRMult,
+                                beTriggerR: config.beTriggerR,
+                                partialTpTriggerR: config.partialTpTriggerR,
+                                partialTpFraction: config.partialTpFraction,
+                                feeCostR: config.feeCostR,
                                 accountBalance: config.accountBalance,
                                 riskPct: config.riskPct
                             });
@@ -1517,6 +1548,70 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
         }
         super.update(ds, isClosedTick);
         this.syncOutputsFromTeacherState(ds);
+
+        if (isClosedTick && this.isSupportedTimeframe && ds.length > 0 && this.getParam<boolean>('enableFlipAlerts', false)) {
+            const closedBar = ds.length - 1;
+            const sym = (typeof this.currentSymbol === 'string' && this.currentSymbol.trim().length > 0)
+                ? this.currentSymbol.trim().toUpperCase()
+                : 'SOLUSDT';
+            for (const fl of this.flips) {
+                if (fl.barIndex !== closedBar || fl.blockedReason !== null) continue;
+                if (this.alertedFlipIds.has(fl.flipId)) continue;
+                this.alertedFlipIds.add(fl.flipId);
+                if (this.alertedFlipIds.size > 500) {
+                    const oldest = this.alertedFlipIds.values().next().value;
+                    if (oldest !== undefined) this.alertedFlipIds.delete(oldest);
+                }
+                alertManager.triggerChronosV52FlipAlert({
+                    flipId: fl.flipId,
+                    symbol: sym,
+                    dir: fl.dir,
+                    entryPrice: fl.entryPrice,
+                    slPrice: fl.risk.slPrice,
+                    tpPrice: fl.risk.tpPrice,
+                    swingCount: fl.swingCount,
+                    isFirstFlipForZone: fl.isFirstFlipForZone,
+                    sessionTag: fl.sessionTag,
+                    antiPatternFlags: fl.antiPatternFlags,
+                    soundEnabled: true
+                });
+            }
+        }
+    }
+
+    /**
+     * Exports historyTrades + activeTrades into Trade_Journal_Template.md rows
+     * ready to copy/save for the 150-rep live practice log.
+     */
+    public exportTradeJournalMarkdown(symbol?: string): string {
+        const sym = ((symbol && symbol.trim().length > 0) ? symbol : this.currentSymbol || 'SOLUSDT').trim().toUpperCase();
+        const header = [
+            '| timestamp UTC | symbol | dir | swingCount | pbMode | sessionTag | entry | SL | TP | beArmed | realizedR | mfeR | maeR |',
+            '| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |'
+        ];
+        const rows: string[] = [];
+
+        const fmtTs = (ms: number) => (Number.isFinite(ms) && ms > 0
+            ? new Date(ms).toISOString().replace('T', ' ').replace(/\.\d{3}Z$/, ' UTC')
+            : 'N/A');
+        const fmtR = (r: number) => `${r >= 0 ? '+' : ''}${r.toFixed(2)}R`;
+
+        for (const tr of this.historyTrades) {
+            const dirTxt = tr.dir === 1 ? 'LONG' : 'SHORT';
+            rows.push(
+                `| ${fmtTs(tr.entryTimestamp)} | ${sym} | ${dirTxt} | S${tr.swingCount} | ${tr.pbMode} | ${tr.sessionTag} | ${tr.entryPrice.toFixed(4)} | ${tr.slPrice.toFixed(4)} | ${tr.tpPrice.toFixed(4)} | ${tr.beArmed ? 'true' : 'false'} | ${fmtR(tr.realizedR)} | ${tr.mfeR.toFixed(2)}R | ${tr.maeR.toFixed(2)}R |`
+            );
+        }
+
+        for (const tr of this.activeTrades) {
+            const dirTxt = tr.dir === 1 ? 'LONG' : 'SHORT';
+            const rLabel = tr.isPendingEntry ? `PENDING ${fmtR(tr.liveR)}` : `OPEN ${fmtR(tr.liveR)}`;
+            rows.push(
+                `| ${fmtTs(tr.entryTimestamp)} | ${sym} | ${dirTxt} | S${tr.swingCount} | ${tr.pbMode} | ${tr.sessionTag} | ${tr.entryPrice.toFixed(4)} | ${tr.slPrice.toFixed(4)} | ${tr.tpPrice.toFixed(4)} | ${tr.beArmed ? 'true' : 'false'} | ${rLabel} | ${tr.mfeR.toFixed(2)}R | ${tr.maeR.toFixed(2)}R |`
+            );
+        }
+
+        return [...header, ...rows].join('\n');
     }
 
     private allocLabel(pool: BitmapText[], parent: Container, idx: number, anchorX = 1, anchorY = 1): BitmapText {
@@ -2036,6 +2131,11 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
         }
 
         // 5. History Trades & Active Trades (GPU instanced box layer `${this.id}_TRADE_BOXES` + Canvas fallback)
+        const beCyanClr = 0x00BCD4;
+        const cR = ((beCyanClr >> 16) & 0xff) / 255;
+        const cG = ((beCyanClr >> 8) & 0xff) / 255;
+        const cB = (beCyanClr & 0xff) / 255;
+
         const activeRightBar = r.dataStore.length - 1 + 4;
         const histCount = showHistoryTrades ? this.historyTrades.length : 0;
         const actCount = showActiveTrades ? this.activeTrades.length : 0;
@@ -2043,7 +2143,8 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
 
         if (useGpu) {
             if (totalBoxCount > 0 || this.gpuTradeCount > 0) {
-                const tradeGpuKey = `${renderStateKey}:${bullClr.color}:${bearClr.color}:${showHistoryTrades}:${showActiveTrades}:${histCount}:${actCount}`;
+                const beArmedKey = this.activeTrades.map(t => (t.beArmed ? '1' : '0')).join('');
+                const tradeGpuKey = `${renderStateKey}:${bullClr.color}:${bearClr.color}:${showHistoryTrades}:${showActiveTrades}:${histCount}:${actCount}:${beArmedKey}`;
                 if (this.gpuTradeKey !== tradeGpuKey) {
                     if (this.gpuTradeData.length < totalBoxCount * 12) {
                         this.gpuTradeData = new Float32Array(Math.max(128, totalBoxCount * 2) * 12);
@@ -2069,16 +2170,18 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                             this.gpuTradeData[offTp + 11] = 0;
                             idx++;
 
-                            const slAlpha = ht.status === 'SL_HIT' ? 0.14 : 0.06;
-                            const slBorder = ht.status === 'SL_HIT' ? 0.55 : 0.25;
+                            const isBeHist = ht.status === 'BE_HIT';
+                            const slAlpha = ht.status === 'SL_HIT' ? 0.14 : isBeHist ? 0.09 : 0.06;
+                            const slBorder = ht.status === 'SL_HIT' ? 0.55 : isBeHist ? 0.45 : 0.25;
+                            const stopTarget = ht.beArmed ? ht.bePrice : ht.slPrice;
                             const offSl = idx * 12;
                             this.gpuTradeData[offSl] = ht.entryBar;
                             this.gpuTradeData[offSl + 1] = ht.exitBarIndex;
-                            this.gpuTradeData[offSl + 2] = Math.max(ht.entryPrice, ht.slPrice);
-                            this.gpuTradeData[offSl + 3] = Math.min(ht.entryPrice, ht.slPrice);
-                            this.gpuTradeData[offSl + 4] = rR;
-                            this.gpuTradeData[offSl + 5] = rG;
-                            this.gpuTradeData[offSl + 6] = rB;
+                            this.gpuTradeData[offSl + 2] = Math.max(ht.entryPrice, stopTarget);
+                            this.gpuTradeData[offSl + 3] = Math.min(ht.entryPrice, stopTarget);
+                            this.gpuTradeData[offSl + 4] = isBeHist ? cR : rR;
+                            this.gpuTradeData[offSl + 5] = isBeHist ? cG : rG;
+                            this.gpuTradeData[offSl + 6] = isBeHist ? cB : rB;
                             this.gpuTradeData[offSl + 7] = slAlpha;
                             this.gpuTradeData[offSl + 8] = slBorder;
                             this.gpuTradeData[offSl + 9] = 1.0;
@@ -2107,14 +2210,15 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                             this.gpuTradeData[offTp + 11] = 0;
                             idx++;
 
+                            const stopPx = at.beArmed ? at.bePrice : at.slPrice;
                             const offSl = idx * 12;
                             this.gpuTradeData[offSl] = at.entryBar;
                             this.gpuTradeData[offSl + 1] = activeRightBar;
-                            this.gpuTradeData[offSl + 2] = Math.max(at.entryPrice, at.slPrice);
-                            this.gpuTradeData[offSl + 3] = Math.min(at.entryPrice, at.slPrice);
-                            this.gpuTradeData[offSl + 4] = rR;
-                            this.gpuTradeData[offSl + 5] = rG;
-                            this.gpuTradeData[offSl + 6] = rB;
+                            this.gpuTradeData[offSl + 2] = Math.max(at.entryPrice, stopPx);
+                            this.gpuTradeData[offSl + 3] = Math.min(at.entryPrice, stopPx);
+                            this.gpuTradeData[offSl + 4] = at.beArmed ? cR : rR;
+                            this.gpuTradeData[offSl + 5] = at.beArmed ? cG : rG;
+                            this.gpuTradeData[offSl + 6] = at.beArmed ? cB : rB;
                             this.gpuTradeData[offSl + 7] = fillA;
                             this.gpuTradeData[offSl + 8] = 0.85;
                             this.gpuTradeData[offSl + 9] = 1.2;
@@ -2141,7 +2245,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
 
                 const yEntry = r.priceToY(ht.entryPrice);
                 const yTp = r.priceToY(ht.tpPrice);
-                const ySl = r.priceToY(ht.slPrice);
+                const ySl = r.priceToY(ht.beArmed ? ht.bePrice : ht.slPrice);
                 const yExit = r.priceToY(ht.exitPrice);
 
                 if (!useGpu) {
@@ -2153,17 +2257,20 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                     g.fill({ color: bullClr.color, alpha: ht.status === 'TP_HIT' ? 0.14 : 0.06 });
                     StrokeEngine.drawLine(g, xEntry, yTp, xExit, yTp, { color: bullClr.color, width: 1, alpha: ht.status === 'TP_HIT' ? 0.6 : 0.28, style: 'dashed', dashLength: 3, gapLength: 3 });
 
+                    const slBoxClr = ht.status === 'BE_HIT' ? beCyanClr : bearClr.color;
                     g.beginPath();
                     g.rect(boxX, Math.min(yEntry, ySl), boxW, Math.max(1, Math.abs(ySl - yEntry)));
-                    g.fill({ color: bearClr.color, alpha: ht.status === 'SL_HIT' ? 0.14 : 0.06 });
-                    StrokeEngine.drawLine(g, xEntry, ySl, xExit, ySl, { color: bearClr.color, width: 1, alpha: ht.status === 'SL_HIT' ? 0.6 : 0.28, style: 'dashed', dashLength: 3, gapLength: 3 });
+                    g.fill({ color: slBoxClr, alpha: ht.status === 'SL_HIT' ? 0.14 : ht.status === 'BE_HIT' ? 0.09 : 0.06 });
+                    StrokeEngine.drawLine(g, xEntry, ySl, xExit, ySl, { color: slBoxClr, width: 1, alpha: ht.status === 'SL_HIT' ? 0.6 : ht.status === 'BE_HIT' ? 0.5 : 0.28, style: 'dashed', dashLength: 3, gapLength: 3 });
                 }
 
                 const connClr = ht.status === 'TP_HIT'
                     ? bullClr.color
                     : ht.status === 'SL_HIT'
                         ? bearClr.color
-                        : 0x9E9E9E;
+                        : ht.status === 'BE_HIT'
+                            ? beCyanClr
+                            : 0x9E9E9E;
                 StrokeEngine.drawLine(g, xEntry, yEntry, xExit, yExit, {
                     color: connClr,
                     width: 1.2,
@@ -2176,10 +2283,12 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                 if (canDrawLabels && this.labelContainer) {
                     const sign = ht.realizedR >= 0 ? '+' : '';
                     const outcomeText = ht.status === 'TP_HIT'
-                        ? `✓ TP ${sign}${ht.realizedR.toFixed(1)}R`
-                        : ht.status === 'SL_HIT'
-                            ? `✕ SL ${sign}${ht.realizedR.toFixed(1)}R`
-                            : `GAP ${sign}${ht.realizedR.toFixed(1)}R`;
+                        ? `✓ TP ${sign}${ht.realizedR.toFixed(2)}R`
+                        : ht.status === 'BE_HIT'
+                            ? `≡ BE ${sign}${ht.realizedR.toFixed(2)}R`
+                            : ht.status === 'SL_HIT'
+                                ? `✕ SL ${sign}${ht.realizedR.toFixed(2)}R`
+                                : `GAP ${sign}${ht.realizedR.toFixed(2)}R`;
                     const lbl = this.allocLabel(this.labelPool, this.labelContainer, mainLblIdx, 0.5, ht.realizedR >= 0 ? 1 : 0);
                     lbl.text = outcomeText;
                     lbl.tint = connClr;
@@ -2194,7 +2303,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
             }
         }
 
-        // Active Trades overlays (Canvas box fallback + entry line + pooled LIVE/PENDING label)
+        // Active Trades overlays (Canvas box fallback + entry line + BE cyan stop line + pooled LIVE/PENDING label)
         if (showActiveTrades && this.activeTrades.length > 0) {
             for (const at of this.activeTrades) {
                 if (activeRightBar < visStart || at.entryBar > visEnd) continue;
@@ -2204,7 +2313,8 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
 
                 const yEntry = r.priceToY(at.entryPrice);
                 const yTp = r.priceToY(at.tpPrice);
-                const ySl = r.priceToY(at.slPrice);
+                const yStop = r.priceToY(at.beArmed ? at.bePrice : at.slPrice);
+                const stopLineClr = at.beArmed ? beCyanClr : bearClr.color;
 
                 if (!useGpu) {
                     const boxX = Math.min(xEntry, xEnd);
@@ -2218,9 +2328,16 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                     StrokeEngine.drawLine(g, xEntry, yTp, xEnd, yTp, { color: bullClr.color, width: 1.2, alpha: 0.85, style: borderStyle, dashLength: 3, gapLength: 3 });
 
                     g.beginPath();
-                    g.rect(boxX, Math.min(yEntry, ySl), boxW, Math.max(1, Math.abs(ySl - yEntry)));
-                    g.fill({ color: bearClr.color, alpha: fillA });
-                    StrokeEngine.drawLine(g, xEntry, ySl, xEnd, ySl, { color: bearClr.color, width: 1.2, alpha: 0.85, style: borderStyle, dashLength: 3, gapLength: 3 });
+                    g.rect(boxX, Math.min(yEntry, yStop), boxW, Math.max(1, Math.abs(yStop - yEntry)));
+                    g.fill({ color: stopLineClr, alpha: fillA });
+                    StrokeEngine.drawLine(g, xEntry, yStop, xEnd, yStop, { color: stopLineClr, width: at.beArmed ? 1.5 : 1.2, alpha: 0.9, style: borderStyle, dashLength: 3, gapLength: 3 });
+                } else if (at.beArmed && yStop >= 0 && yStop <= layout.mainChartHeight) {
+                    StrokeEngine.drawLine(g, xEntry, yStop, xEnd, yStop, {
+                        color: beCyanClr,
+                        width: 1.6,
+                        alpha: 0.95,
+                        style: 'solid'
+                    });
                 }
 
                 if (yEntry >= 0 && yEntry <= layout.mainChartHeight) {
@@ -2237,10 +2354,13 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                 if (canDrawLabels && this.labelContainer) {
                     const sideTxt = at.dir === 1 ? 'LONG' : 'SHORT';
                     const prefix = at.isPendingEntry ? 'PENDING' : 'ACTIVE';
+                    const beTag = at.beArmed ? ' | BE ARMED' : '';
                     const rSign = at.liveR >= 0 ? '+' : '';
                     const lbl = this.allocLabel(this.labelPool, this.labelContainer, mainLblIdx, 1, 1);
-                    lbl.text = `${prefix} ${sideTxt} | Qty:${at.risk.positionSize.toFixed(2)} | ${rSign}${at.liveR.toFixed(2)}R`;
-                    lbl.tint = at.liveR >= 0 ? bullClr.color : bearClr.color;
+                    lbl.text = `${prefix} ${sideTxt}${beTag} | Qty:${at.risk.positionSize.toFixed(2)} | ${rSign}${at.liveR.toFixed(2)}R`;
+                    lbl.tint = at.beArmed && at.liveR <= 0
+                        ? beCyanClr
+                        : (at.liveR >= 0 ? bullClr.color : bearClr.color);
                     lbl.alpha = 1.0;
                     lbl.x = Math.min(layout.chartWidth - 6, xEnd);
                     lbl.y = Math.max(12, Math.min(layout.mainChartHeight - 12, yEntry - 4));
@@ -2270,10 +2390,11 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
         const swTag = sw > 0 ? ` ${formatSwingTag(sw)}` : '';
         const flipAtBar = this.flips.find(f => f.barIndex === idx);
 
-        const { wins, losses, totalNetR, totalTrades } = this.tradeSummary;
+        const { wins, breakevens, losses, totalNetR, totalTrades } = this.tradeSummary;
         const netSign = totalNetR >= 0 ? '+' : '';
+        const recordStr = breakevens > 0 ? `${wins}W/${breakevens}BE/${losses}L` : `${wins}W/${losses}L`;
         const summaryStr = (totalTrades > 0 || this.activeTrades.length > 0)
-            ? ` | ${wins}W/${losses}L | ${netSign}${totalNetR.toFixed(1)}R`
+            ? ` | ${recordStr} | ${netSign}${totalNetR.toFixed(1)}R`
             : '';
 
         if (flipAtBar) {
@@ -2304,11 +2425,14 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
         if (activeTrade) {
             const sideTxt = activeTrade.dir === 1 ? 'LONG' : 'SHORT';
             const prefix = activeTrade.isPendingEntry ? 'PENDING' : 'ACTIVE';
+            const beTag = activeTrade.beArmed ? ' BE ARMED' : '';
             const rSign = activeTrade.liveR >= 0 ? '+' : '';
             return {
                 label: this.name,
-                valueStr: `${prefix} ${sideTxt} ${rSign}${activeTrade.liveR.toFixed(2)}R | Qty:${activeTrade.risk.positionSize.toFixed(2)}${summaryStr}`,
-                valueColor: activeTrade.liveR >= 0 ? bullClr : bearClr
+                valueStr: `${prefix} ${sideTxt}${beTag} ${rSign}${activeTrade.liveR.toFixed(2)}R | Qty:${activeTrade.risk.positionSize.toFixed(2)}${summaryStr}`,
+                valueColor: activeTrade.beArmed && activeTrade.liveR <= 0
+                    ? 0x00BCD4
+                    : (activeTrade.liveR >= 0 ? bullClr : bearClr)
             };
         }
 
@@ -2347,6 +2471,7 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
         this.gpuDtfxData = new Float32Array(0);
         this.gpuPbData = new Float32Array(0);
         this.gpuTradeData = new Float32Array(0);
+        this.alertedFlipIds.clear();
         super.destroy();
     }
 }

@@ -33,8 +33,11 @@ export class AlertToastManager {
         toast.className = 'alert-toast-card';
         const isPullback = !!event.boxDetails || event.condition.startsWith('pullback_');
         const isCross = !!event.crossDetails || event.condition.startsWith('ema_sma_');
+        const isChronos = !!event.chronosDetails || event.condition.startsWith('chronos_v52_');
         let borderColor = '#FF9800';
-        if (isCross) {
+        if (isChronos) {
+            borderColor = event.condition === 'chronos_v52_bull_flip' || event.chronosDetails?.direction === 'bull' ? '#089981' : '#F23645';
+        } else if (isCross) {
             borderColor = event.condition === 'ema_sma_bull_cross' || event.crossDetails?.direction === 'bull' ? '#00E676' : '#EF5350';
         } else if (isPullback) {
             borderColor = event.boxDetails?.boxType === 'macro' ? '#EF5350' : event.boxDetails?.boxType === 'micro' ? '#2962FF' : '#FF9800';
@@ -75,13 +78,15 @@ export class AlertToastManager {
             pullback_macro_break_down: 'Macro Box Breakdown Down ▼',
             ema_sma_any_cross: 'MA Cross 🔀',
             ema_sma_bull_cross: 'Golden Cross (Bullish Breakout ▲)',
-            ema_sma_bear_cross: 'Death Cross (Bearish Breakdown ▼)'
+            ema_sma_bear_cross: 'Death Cross (Bearish Breakdown ▼)',
+            chronos_v52_bull_flip: 'Chronos V5.2 Flip LONG ▲',
+            chronos_v52_bear_flip: 'Chronos V5.2 Flip SHORT ▼'
         };
 
         const condLabel = conditionLabels[event.condition] || event.condition;
         const timeStr = new Date(event.timestamp).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
 
-        const icon = isCross ? (event.condition === 'ema_sma_bull_cross' ? '📈' : '📉') : (isPullback ? '📦' : '🔔');
+        const icon = isChronos ? '⚡' : (isCross ? (event.condition === 'ema_sma_bull_cross' ? '📈' : '📉') : (isPullback ? '📦' : '🔔'));
 
         toast.innerHTML = `
             <div style="font-size: 18px; line-height: 1; margin-top: 2px;">${icon}</div>

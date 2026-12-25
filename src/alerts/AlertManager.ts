@@ -9,6 +9,7 @@ export class AlertManager {
     private alerts: PriceAlert[] = [];
     private history: TriggerEvent[] = [];
     private lastPrices = new Map<string, number>();
+    private triggeredChronosFlipIds = new Set<string>();
     private subscribers = new Set<() => void>();
 
     private constructor() {
@@ -539,6 +540,101 @@ export class AlertManager {
         );
 
         window.dispatchEvent(new CustomEvent('ecochart-alert-triggered', { detail: triggerEvent }));
+    }
+
+    /**
+     * Chronos V5.2 Live Flip Alert (deduplicated per symbol + flipId).
+     * Returns true if the alert fired, false if deduplicated.
+     */
+    public triggerChronosV52FlipAlert(params: {
+        readonly flipId: string;
+        readonly symbol: string;
+        readonly dir: 1 | -1;
+        readonly entryPrice: number;
+        readonly slPrice: number;
+        readonly tpPrice: number;
+        readonly swingCount: number;
+        readonly isFirstFlipForZone: boolean;
+        readonly sessionTag: string;
+        readonly antiPatternFlags?: readonly string[];
+        readonly soundEnabled?: boolean;
+        readonly silent?: boolean;
+    }): boolean {
+        const normSymbol = (params.symbol || 'SOLUSDT').toUpperCase();
+        const dedupKey = `${normSymbol}::${params.flipId}`;
+        if (this.triggeredChronosFlipIds.has(dedupKey)) {
+            return false;
+        }
+        this.triggeredChronosFlipIds.add(dedupKey);
+        if (this.triggeredChronosFlipIds.size > 500) {
+            const oldest = this.triggeredChronosFlipIds.values().next().value;
+            if (oldest !== undefined) this.triggeredChronosFlipIds.delete(oldest);
+        }
+
+        const now = Date.now();
+        const isBull = params.dir === 1;
+        const direction: 'bull' | 'bear' = isBull ? 'bull' : 'bear';
+        const condition: AlertCondition = isBull ? 'chronos_v52_bull_flip' : 'chronos_v52_bear_flip';
+        const badge = params.isFirstFlipForZone ? 'A+ 1st Flip' : 'Repeat Flip';
+        const sideLabel = isBull ? 'LONG ▲' : 'SHORT ▼';
+        const flags = params.antiPatternFlags ? [...params.antiPatternFlags] : [];
+        const warnSuffix = flags.length > 0 ? ` [!50% ${flags[0]}]` : '';
+
+        const triggerEvent: TriggerEvent = {
+            id: 'trig_' + now + '_' + Math.random().toString(36).substring(2, 6),
+            alertId: `chronos_v52_${params.flipId}`,
+            symbol: normSymbol,
+            targetPrice: params.entryPrice,
+            triggeredPrice: params.entryPrice,
+            timestamp: now,
+            condition,
+            name: `Chronos V5.2 ${sideLabel} (${badge} S${params.swingCount})`,
+            note: `${params.sessionTag}${warnSuffix} | SL: ${params.slPrice.toFixed(4)} | TP: ${params.tpPrice.toFixed(4)}`,
+            chronosDetails: {
+                flipId: params.flipId,
+                direction,
+                swingCount: params.swingCount,
+                isFirstFlipForZone: params.isFirstFlipForZone,
+                sessionTag: params.sessionTag,
+                slPrice: params.slPrice,
+                tpPrice: params.tpPrice,
+                antiPatternFlags: flags
+            }
+        };
+
+        this.history.unshift(triggerEvent);
+        if (this.history.length > 200) {
+            this.history = this.history.slice(0, 200);
+        }
+        this.save();
+
+        if (!params.silent) {
+            const soundEnabled = params.soundEnabled ?? true;
+            if (soundEnabled) {
+                AlarmOverlay.triggerAlarm(triggerEvent);
+            } else {
+                AlertToastManager.show(triggerEvent, (sym) => {
+                    window.dispatchEvent(new CustomEvent('ecochart-switch-symbol', { detail: sym }));
+                });
+            }
+
+            CapacitorNotificationService.send(
+                `⚡ ${normSymbol} Chronos V5.2 ${sideLabel}`,
+                `${badge} S${params.swingCount} ${params.sessionTag} @ $${params.entryPrice.toLocaleString()} (SL $${params.slPrice.toFixed(4)} / TP $${params.tpPrice.toFixed(4)})${warnSuffix}`,
+                { symbol: normSymbol, flipId: params.flipId, direction, entryPrice: params.entryPrice }
+            );
+
+            ForegroundServiceManager.updateServiceStatus(
+                normSymbol,
+                `CHRONOS V5.2: ${sideLabel} S${params.swingCount} @ $${params.entryPrice.toLocaleString()}`
+            );
+
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('ecochart-alert-triggered', { detail: triggerEvent }));
+            }
+        }
+
+        return true;
     }
 
     /**

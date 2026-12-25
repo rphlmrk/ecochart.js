@@ -148,7 +148,7 @@ export interface ChronosFlipEvent {
     readonly risk: ChronosRiskSnapshot;
 }
 
-export type ChronosTradeStatus = 'ACTIVE' | 'TP_HIT' | 'SL_HIT' | 'GAP_RESET';
+export type ChronosTradeStatus = 'ACTIVE' | 'TP_HIT' | 'BE_HIT' | 'SL_HIT' | 'GAP_RESET';
 
 export interface ChronosPendingTradeSignal {
     readonly flipId: string;
@@ -161,10 +161,15 @@ export interface ChronosPendingTradeSignal {
     readonly swingCount: number;
     readonly isExhaustion: boolean;
     readonly sessionTag: ChronosSessionTag;
+    readonly pbMode?: ChronosPbMode | 'NONE';
     readonly antiPatternFlags: readonly ChronosAntiPatternFlag[];
     readonly atrAtSignal: number;
     readonly slAtrMult: number;
     readonly tpRMult: number;
+    readonly beTriggerR?: number;
+    readonly partialTpTriggerR?: number;
+    readonly partialTpFraction?: number;
+    readonly feeCostR?: number;
     readonly accountBalance: number;
     readonly riskPct: number;
 }
@@ -184,8 +189,14 @@ export interface ChronosTradeBase {
     readonly stopDist: number;
     readonly atrAtSignal: number;
     readonly tpRMult: number;
+    readonly beArmed: boolean;
+    readonly bePrice: number;
+    readonly partialTaken: boolean;
+    readonly partialNetR: number;
+    readonly remainingWeight: number;
     readonly isPendingEntry: boolean;
     readonly swingCount: number;
+    readonly pbMode: ChronosPbMode | 'NONE';
     readonly sessionTag: ChronosSessionTag;
     readonly antiPatternFlags: readonly ChronosAntiPatternFlag[];
     readonly risk: ChronosRiskSnapshot;
@@ -206,7 +217,7 @@ export interface ChronosActiveTrade extends ChronosTradeBase {
 }
 
 export interface ChronosHistoryTrade extends ChronosTradeBase {
-    readonly status: 'TP_HIT' | 'SL_HIT' | 'GAP_RESET';
+    readonly status: 'TP_HIT' | 'BE_HIT' | 'SL_HIT' | 'GAP_RESET';
     readonly exitPrice: number;
     readonly exitBarIndex: number;
     readonly exitTimestamp: number;
@@ -216,8 +227,10 @@ export interface ChronosHistoryTrade extends ChronosTradeBase {
 export interface ChronosTradeSummary {
     readonly totalTrades: number;
     readonly wins: number;
+    readonly breakevens: number;
     readonly losses: number;
     readonly winRate: number;
+    readonly profitFactor: number;
     readonly totalNetR: number;
     readonly activeCount: number;
     /** Peak-to-trough closed-trade drawdown magnitude in R-multiples (>= 0). */
@@ -583,7 +596,7 @@ export function computeChronosRiskSizing(params: {
     const safeBalance = Number.isFinite(params.accountBalance) && params.accountBalance > 0 ? params.accountBalance : 10000;
     const safeRiskPct = Number.isFinite(params.riskPct) && params.riskPct > 0 ? params.riskPct : 1.0;
     const safeSlMult = Number.isFinite(params.slAtrMult) && params.slAtrMult > 0 ? params.slAtrMult : 1.5;
-    const safeTpMult = Number.isFinite(params.tpRMult) && params.tpRMult > 0 ? params.tpRMult : 2.0;
+    const safeTpMult = Number.isFinite(params.tpRMult) && params.tpRMult > 0 ? params.tpRMult : 3.0;
 
     const effAtr = params.atr14 !== null && Number.isFinite(params.atr14) && params.atr14 > 0
         ? params.atr14
@@ -626,8 +639,10 @@ export function createEmptyTradeSummary(): ChronosTradeSummary {
     return {
         totalTrades: 0,
         wins: 0,
+        breakevens: 0,
         losses: 0,
         winRate: 0,
+        profitFactor: 0,
         totalNetR: 0,
         activeCount: 0,
         maxDrawdownR: 0
@@ -659,7 +674,10 @@ export function openTradeFromPendingSignal(params: {
     const { signal, tradeSeq, entryBar, entryTimestamp, entryPrice, high, low } = params;
     const isPendingEntry = params.isPendingEntry === true;
     const safeSlMult = Number.isFinite(signal.slAtrMult) && signal.slAtrMult > 0 ? signal.slAtrMult : 1.5;
-    const safeTpMult = Number.isFinite(signal.tpRMult) && signal.tpRMult > 0 ? signal.tpRMult : 2.0;
+    const safeTpMult = Number.isFinite(signal.tpRMult) && signal.tpRMult > 0 ? signal.tpRMult : 3.0;
+    const safeFeeCostR = signal.feeCostR !== undefined && Number.isFinite(signal.feeCostR) && signal.feeCostR >= 0
+        ? signal.feeCostR
+        : 0.05;
     const risk = computeChronosRiskSizing({
         dir: signal.dir,
         entryPrice,
@@ -675,6 +693,9 @@ export function openTradeFromPendingSignal(params: {
         swingCount: signal.swingCount,
         isExhaustion: signal.isExhaustion
     });
+    const bePrice = signal.dir === 1
+        ? entryPrice + safeFeeCostR * risk.stopDist
+        : Math.max(1e-8, entryPrice - safeFeeCostR * risk.stopDist);
 
     return {
         tradeId: `CHRONOS_V52_TR_${tradeSeq}_${entryBar}`,
@@ -691,8 +712,14 @@ export function openTradeFromPendingSignal(params: {
         stopDist: risk.stopDist,
         atrAtSignal: risk.atr14,
         tpRMult: safeTpMult,
+        beArmed: false,
+        bePrice,
+        partialTaken: false,
+        partialNetR: 0,
+        remainingWeight: 1.0,
         isPendingEntry,
         swingCount: signal.swingCount,
+        pbMode: signal.pbMode ?? 'NONE',
         sessionTag: signal.sessionTag,
         antiPatternFlags: [...signal.antiPatternFlags],
         risk,
@@ -716,8 +743,25 @@ export function stepActiveTradesBar(params: {
     readonly high: number;
     readonly low: number;
     readonly close: number;
+    readonly beTriggerR?: number;
+    readonly partialTpTriggerR?: number;
+    readonly partialTpFraction?: number;
+    readonly feeCostR?: number;
 }): { remainingActive: ChronosActiveTrade[]; resolvedTrades: ChronosHistoryTrade[] } {
     const { activeTrades, barIndex, timestamp, open, high, low, close } = params;
+    const beTriggerR = params.beTriggerR !== undefined && Number.isFinite(params.beTriggerR)
+        ? Math.max(0, params.beTriggerR)
+        : 1.25;
+    const partialTpTriggerR = params.partialTpTriggerR !== undefined && Number.isFinite(params.partialTpTriggerR)
+        ? Math.max(0, params.partialTpTriggerR)
+        : 0;
+    const partialTpFraction = params.partialTpFraction !== undefined && Number.isFinite(params.partialTpFraction)
+        ? Math.max(0.1, Math.min(0.9, params.partialTpFraction))
+        : 0.5;
+    const feeCostR = params.feeCostR !== undefined && Number.isFinite(params.feeCostR) && params.feeCostR >= 0
+        ? params.feeCostR
+        : 0.05;
+
     const remainingActive: ChronosActiveTrade[] = [];
     const resolvedTrades: ChronosHistoryTrade[] = [];
 
@@ -730,52 +774,72 @@ export function stepActiveTradesBar(params: {
         const durationBars = Math.max(1, barIndex - tr.entryBar + 1);
         const isBull = tr.dir === 1;
 
-        let exitStatus: 'TP_HIT' | 'SL_HIT' | null = null;
+        // 1) Active protective stop: BE price once armed on a prior bar close, else original SL
+        const curSl = tr.beArmed ? tr.bePrice : tr.slPrice;
+
+        let exitStatus: 'TP_HIT' | 'BE_HIT' | 'SL_HIT' | null = null;
         let exitPrice = 0;
         let realizedR = 0;
+        let gapR = 0;
         let isOpenGapExit = false;
 
-        // Precedence Step 2: Open-gap check on open[i] (SL checked before TP)
+        // 2) Open-gap check on open[i] (SL/BE checked before TP)
         if (isBull) {
-            if (open <= tr.slPrice) {
-                exitStatus = 'SL_HIT';
+            if (open <= curSl) {
+                gapR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
                 exitPrice = open;
-                realizedR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
+                realizedR = tr.partialNetR + tr.remainingWeight * (gapR - feeCostR);
+                exitStatus = tr.beArmed && Math.abs(gapR - feeCostR) <= 0.15 ? 'BE_HIT' : 'SL_HIT';
                 isOpenGapExit = true;
             } else if (open >= tr.tpPrice) {
-                exitStatus = 'TP_HIT';
+                gapR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
                 exitPrice = open;
-                realizedR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
+                realizedR = tr.partialNetR + tr.remainingWeight * (gapR - feeCostR);
+                exitStatus = 'TP_HIT';
                 isOpenGapExit = true;
-            } else if (low <= tr.slPrice) {
-                // Precedence Step 3: Intrabar conservative barrier check (SL BEFORE TP)
-                exitStatus = 'SL_HIT';
-                exitPrice = tr.slPrice;
-                realizedR = -1.0;
+            } else if (low <= curSl) {
+                // 3) Intrabar conservative check (SL/BE BEFORE TP)
+                if (tr.beArmed) {
+                    exitStatus = 'BE_HIT';
+                    exitPrice = tr.bePrice;
+                    realizedR = tr.partialNetR;
+                } else {
+                    exitStatus = 'SL_HIT';
+                    exitPrice = tr.slPrice;
+                    realizedR = tr.partialNetR + tr.remainingWeight * (-1.0 - feeCostR);
+                }
             } else if (high >= tr.tpPrice) {
                 exitStatus = 'TP_HIT';
                 exitPrice = tr.tpPrice;
-                realizedR = tr.tpRMult;
+                realizedR = tr.partialNetR + tr.remainingWeight * (tr.tpRMult - feeCostR);
             }
         } else {
-            if (open >= tr.slPrice) {
-                exitStatus = 'SL_HIT';
+            if (open >= curSl) {
+                gapR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
                 exitPrice = open;
-                realizedR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
+                realizedR = tr.partialNetR + tr.remainingWeight * (gapR - feeCostR);
+                exitStatus = tr.beArmed && Math.abs(gapR - feeCostR) <= 0.15 ? 'BE_HIT' : 'SL_HIT';
                 isOpenGapExit = true;
             } else if (open <= tr.tpPrice) {
-                exitStatus = 'TP_HIT';
+                gapR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
                 exitPrice = open;
-                realizedR = computeTradeR(tr.dir, tr.entryPrice, open, tr.stopDist);
+                realizedR = tr.partialNetR + tr.remainingWeight * (gapR - feeCostR);
+                exitStatus = 'TP_HIT';
                 isOpenGapExit = true;
-            } else if (high >= tr.slPrice) {
-                exitStatus = 'SL_HIT';
-                exitPrice = tr.slPrice;
-                realizedR = -1.0;
+            } else if (high >= curSl) {
+                if (tr.beArmed) {
+                    exitStatus = 'BE_HIT';
+                    exitPrice = tr.bePrice;
+                    realizedR = tr.partialNetR;
+                } else {
+                    exitStatus = 'SL_HIT';
+                    exitPrice = tr.slPrice;
+                    realizedR = tr.partialNetR + tr.remainingWeight * (-1.0 - feeCostR);
+                }
             } else if (low <= tr.tpPrice) {
                 exitStatus = 'TP_HIT';
                 exitPrice = tr.tpPrice;
-                realizedR = tr.tpRMult;
+                realizedR = tr.partialNetR + tr.remainingWeight * (tr.tpRMult - feeCostR);
             }
         }
 
@@ -784,21 +848,24 @@ export function stepActiveTradesBar(params: {
             let nextMaeR = tr.maeR;
 
             if (isOpenGapExit) {
-                if (exitStatus === 'SL_HIT') {
-                    nextMaeR = Math.max(nextMaeR, Math.max(0, -realizedR));
+                if (exitStatus === 'TP_HIT') {
+                    nextMfeR = Math.max(nextMfeR, Math.max(0, gapR));
                 } else {
-                    nextMfeR = Math.max(nextMfeR, Math.max(0, realizedR));
+                    nextMaeR = Math.max(nextMaeR, Math.max(0, -gapR));
                 }
             } else if (exitStatus === 'SL_HIT') {
                 // Conservative SL exit: do not credit post-stop favorable wick
                 nextMaeR = Math.max(nextMaeR, 1.0);
-            } else {
-                // Intrabar TP hit (SL was NOT touched on this bar)
+            } else if (exitStatus === 'TP_HIT') {
+                // Intrabar TP hit (SL/BE was NOT touched on this bar)
                 const barAdvR = isBull
                     ? (tr.entryPrice - low) / tr.stopDist
                     : (high - tr.entryPrice) / tr.stopDist;
-                nextMfeR = Math.max(nextMfeR, Math.max(0, realizedR));
+                nextMfeR = Math.max(nextMfeR, Math.max(0, tr.tpRMult));
                 nextMaeR = Math.max(nextMaeR, Math.max(0, barAdvR));
+            } else {
+                // BE_HIT exit at bePrice
+                nextMfeR = Math.max(nextMfeR, Math.max(0, feeCostR));
             }
 
             resolvedTrades.push({
@@ -816,8 +883,14 @@ export function stepActiveTradesBar(params: {
                 stopDist: tr.stopDist,
                 atrAtSignal: tr.atrAtSignal,
                 tpRMult: tr.tpRMult,
+                beArmed: tr.beArmed,
+                bePrice: tr.bePrice,
+                partialTaken: tr.partialTaken,
+                partialNetR: tr.partialNetR,
+                remainingWeight: tr.remainingWeight,
                 isPendingEntry: false,
                 swingCount: tr.swingCount,
+                pbMode: tr.pbMode,
                 sessionTag: tr.sessionTag,
                 antiPatternFlags: tr.antiPatternFlags,
                 risk: tr.risk,
@@ -831,19 +904,41 @@ export function stepActiveTradesBar(params: {
                 durationBars
             });
         } else {
-            const barFavR = isBull
+            // 4) End-of-bar BE / Partial TP arming (effective for bar i + 1 ONLY — never retroactive on bar i)
+            const favR = isBull
                 ? (high - tr.entryPrice) / tr.stopDist
                 : (tr.entryPrice - low) / tr.stopDist;
             const barAdvR = isBull
                 ? (tr.entryPrice - low) / tr.stopDist
                 : (high - tr.entryPrice) / tr.stopDist;
-            const liveR = computeTradeR(tr.dir, tr.entryPrice, close, tr.stopDist);
+            const closePastBe = isBull ? close > tr.bePrice : close < tr.bePrice;
+
+            let nextBeArmed = tr.beArmed;
+            let nextPartialTaken = tr.partialTaken;
+            let nextPartialNetR = tr.partialNetR;
+            let nextRemainingWeight = tr.remainingWeight;
+
+            if (partialTpTriggerR > 0 && !nextPartialTaken && favR >= partialTpTriggerR && closePastBe) {
+                nextPartialTaken = true;
+                nextPartialNetR = partialTpFraction * (partialTpTriggerR - feeCostR);
+                nextRemainingWeight = 1.0 - partialTpFraction;
+                nextBeArmed = true;
+            } else if (beTriggerR > 0 && !nextBeArmed && favR >= beTriggerR && closePastBe) {
+                nextBeArmed = true;
+            }
+
+            const remLiveR = computeTradeR(tr.dir, tr.entryPrice, close, tr.stopDist);
+            const liveR = nextPartialNetR + nextRemainingWeight * (remLiveR - feeCostR);
 
             remainingActive.push({
                 ...tr,
+                beArmed: nextBeArmed,
+                partialTaken: nextPartialTaken,
+                partialNetR: nextPartialNetR,
+                remainingWeight: nextRemainingWeight,
                 isPendingEntry: false,
                 liveR,
-                mfeR: Math.max(tr.mfeR, Math.max(0, barFavR)),
+                mfeR: Math.max(tr.mfeR, Math.max(0, favR)),
                 maeR: Math.max(tr.maeR, Math.max(0, barAdvR)),
                 durationBars
             });
@@ -858,14 +953,19 @@ export function closeActiveTradesAsGapReset(params: {
     readonly exitBarIndex: number;
     readonly exitTimestamp: number;
     readonly exitPrice: number | null;
+    readonly feeCostR?: number;
 }): ChronosHistoryTrade[] {
     const { activeTrades, exitBarIndex, exitTimestamp, exitPrice } = params;
+    const feeCostR = params.feeCostR !== undefined && Number.isFinite(params.feeCostR) && params.feeCostR >= 0
+        ? params.feeCostR
+        : 0.05;
     const out: ChronosHistoryTrade[] = [];
     for (const tr of activeTrades) {
         const px = exitPrice !== null && Number.isFinite(exitPrice) && exitPrice > 0
             ? exitPrice
             : tr.entryPrice;
-        const realizedR = computeTradeR(tr.dir, tr.entryPrice, px, tr.stopDist);
+        const rawR = computeTradeR(tr.dir, tr.entryPrice, px, tr.stopDist);
+        const realizedR = tr.partialNetR + tr.remainingWeight * (rawR - feeCostR);
         const clampedBar = Math.max(tr.entryBar, exitBarIndex);
         out.push({
             tradeId: tr.tradeId,
@@ -882,8 +982,14 @@ export function closeActiveTradesAsGapReset(params: {
             stopDist: tr.stopDist,
             atrAtSignal: tr.atrAtSignal,
             tpRMult: tr.tpRMult,
+            beArmed: tr.beArmed,
+            bePrice: tr.bePrice,
+            partialTaken: tr.partialTaken,
+            partialNetR: tr.partialNetR,
+            remainingWeight: tr.remainingWeight,
             isPendingEntry: false,
             swingCount: tr.swingCount,
+            pbMode: tr.pbMode,
             sessionTag: tr.sessionTag,
             antiPatternFlags: tr.antiPatternFlags,
             risk: tr.risk,
@@ -892,8 +998,8 @@ export function closeActiveTradesAsGapReset(params: {
             exitBarIndex: clampedBar,
             exitTimestamp: exitTimestamp > 0 ? exitTimestamp : tr.entryTimestamp,
             realizedR,
-            mfeR: Math.max(tr.mfeR, Math.max(0, realizedR)),
-            maeR: Math.max(tr.maeR, Math.max(0, -realizedR)),
+            mfeR: Math.max(tr.mfeR, Math.max(0, rawR)),
+            maeR: Math.max(tr.maeR, Math.max(0, -rawR)),
             durationBars: Math.max(1, clampedBar - tr.entryBar + 1)
         });
     }
@@ -905,14 +1011,22 @@ export function computeChronosTradeSummary(
     historyTrades: readonly ChronosHistoryTrade[]
 ): ChronosTradeSummary {
     let wins = 0;
+    let breakevens = 0;
     let losses = 0;
+    let grossProfit = 0;
+    let grossLoss = 0;
     let totalNetR = 0;
     let peakR = 0;
     let maxDrawdownR = 0;
 
     for (const tr of historyTrades) {
         if (tr.status === 'TP_HIT') wins++;
+        else if (tr.status === 'BE_HIT') breakevens++;
         else if (tr.status === 'SL_HIT') losses++;
+
+        if (tr.realizedR > 0) grossProfit += tr.realizedR;
+        else if (tr.realizedR < 0) grossLoss += Math.abs(tr.realizedR);
+
         totalNetR += tr.realizedR;
         if (totalNetR > peakR) {
             peakR = totalNetR;
@@ -925,12 +1039,15 @@ export function computeChronosTradeSummary(
 
     const decided = wins + losses;
     const winRate = decided > 0 ? wins / decided : 0;
+    const profitFactor = grossLoss > 0 ? grossProfit / grossLoss : (grossProfit > 0 ? Infinity : 0);
 
     return {
         totalTrades: historyTrades.length,
         wins,
+        breakevens,
         losses,
         winRate,
+        profitFactor,
         totalNetR,
         activeCount: activeTrades.length,
         maxDrawdownR

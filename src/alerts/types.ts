@@ -13,7 +13,9 @@ export type AlertCondition =
     | 'pullback_macro_break_down'
     | 'ema_sma_any_cross'
     | 'ema_sma_bull_cross'
-    | 'ema_sma_bear_cross';
+    | 'ema_sma_bear_cross'
+    | 'chronos_v52_bull_flip'
+    | 'chronos_v52_bear_flip';
 
 export type AlertFrequency = 'once' | 'every_time';
 
@@ -77,5 +79,15 @@ export interface TriggerEvent {
         direction: 'bull' | 'bear';
         fastName: string;
         slowName: string;
+    };
+    chronosDetails?: {
+        flipId: string;
+        direction: 'bull' | 'bear';
+        swingCount: number;
+        isFirstFlipForZone: boolean;
+        sessionTag: string;
+        slPrice: number;
+        tpPrice: number;
+        antiPatternFlags: readonly string[];
     };
 }

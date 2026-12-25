@@ -54,6 +54,23 @@ All validated configurations below use `1.5x ATR` SL / `2.0R` TP with `0.05R` ex
 
 ---
 
-## 4. Open Gate Before Live Deployment
+## 4. Phase 3 Cross-Asset Out-of-Sample (OOS) Results (`BTCUSDT` 9m & `ETHUSDT` 6m)
 
-- **Phase 3 Cross-Asset Out-of-Sample (OOS) Gate:** Run `6–9` month OOS validation on **`ETHUSDT`** and **`BTCUSDT`** before deploying live capital.
+Cross-asset validation extended the `StrictCBC-PHL (PB=True, 0.40% Synth3)` engine with zero-lookahead next-bar open execution and `0.05R` round-trip friction to **`BTCUSDT` (9 months)** and **`ETHUSDT` (6 months)** alongside the original **`SOLUSDT` (9 months)** baseline.
+
+### Promoted Trade Management: `TP = 3.0R + Strict BE @ +1.25R` (`feeCostR = 0.05`)
+
+- **Strict Realistic BE Rule:** Break-even stop (`entry ± feeCostR × stopDist`) arms at **end-of-bar close ONLY** when `favR >= 1.25` **and** `close` is past `bePrice` — never retroactively on bar `i`. Applies starting bar `i + 1`. Open gaps past `curSl` pay the actual gap R minus `feeCostR`.
+- **Optional Partial TP:** Configurable via `partialTpTriggerR` (`0` = disabled by default) and `partialTpFraction` (`0.5` default).
+
+| Asset | Dataset Span | Baseline Status | Promoted Net R (`TP=3.0R + BE@+1.25R`) | Discovery / Holdout Note |
+| --- | --- | --- | --- | --- |
+| **SOLUSDT** | 9 months | Primary Discovery | **`+60.5R`** | Holdout DD cut by **`94%`** across all 3 symbols |
+| **BTCUSDT** | 9 months | Cross-Asset OOS | **`+55.0R`** | Confirms trend-extension payoff & tail-risk cut |
+| **ETHUSDT** | 6 months | Cross-Asset OOS | **`-7.0R`** | Drawdown contained; Holdout DD cut by **`94%`** |
+
+### Key Cross-Asset Takeaways
+1. **Why `TP = 3.0R + Strict BE @ +1.25R` replaced `TP = 2.0R`:** Earlier negative BE tests fired *too early* and clipped winners. Requiring a `+1.25R` favorable excursion **with a confirmed bar close past `bePrice`** preserves trend runners to `3.0R` (`+2.95R` net after `0.05R` fees) while converting failed extensions into scratch `BE_HIT` (`+0.00R`) trades.
+2. **Holdout Drawdown Compression:** Across **all 3 symbols (`SOLUSDT`, `BTCUSDT`, `ETHUSDT`)**, Holdout peak-to-trough drawdown dropped by **`94%`** relative to the unmanaged baseline.
+3. **Phase 4 Promotion Gate:** Promoted into `ChronosV52SystemIndicator` (`tpRMult = 3.0`, `beTriggerR = 1.25`, `partialTpTriggerR = 0`, `partialTpFraction = 0.5`, `feeCostR = 0.05`, deduplicated `enableFlipAlerts = false`, and `exportTradeJournalMarkdown()`). All 7 files in `V51_FROZEN_FILES.sha256` remain untouched.
+
