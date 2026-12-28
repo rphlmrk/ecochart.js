@@ -68,6 +68,7 @@ export interface StrictCBCWaveNode {
     readonly isSweepEvent?: boolean;
     readonly isMacroSweep?: boolean;
     readonly macroSweepDir?: 1 | -1 | null;
+    readonly microAligned?: boolean;
     readonly rangeResolutionState?: StrictCBCRangeResolutionState;
     readonly microPivotCount?: number;
     readonly microFlipCount?: number;
@@ -85,6 +86,7 @@ export interface StrictCBCWaveTradeConfig {
     readonly riskPct: number;
     readonly sweepSessionFilter: StrictCBCWaveSessionFilter;
     readonly onlyZeroMicroFlips: boolean;
+    readonly onlyMicroAligned: boolean;
 }
 
 export interface StrictCBCWaveActiveTrade {
@@ -695,6 +697,7 @@ export function stepMacroSweepTrades(
                 if (row.atr14 <= 0 || !Number.isFinite(row.atr14)) break;
                 if (!passesSweepSessionFilter(row.timestamp, config.sweepSessionFilter)) break;
                 if (config.onlyZeroMicroFlips && flips !== 0) break;
+                if (config.onlyMicroAligned && !n.microAligned) break;
 
                 pendingSignal = {
                     sweepId: `${row.timestamp}_${n.id}_${n.macroSweepDir}`,
@@ -804,7 +807,7 @@ export function exportMacroSweepJournalMarkdown(
     const lines: string[] = [
         `# Strict CBC Wave MACRO_SWEEP Trade Journal — ${symbol}`,
         '',
-        `**Exit Mode:** ${config.exitMode} | **Session:** ${config.sweepSessionFilter} | **Only 0-Flip:** ${config.onlyZeroMicroFlips ? 'Yes' : 'No'}`,
+        `**Exit Mode:** ${config.exitMode} | **Session:** ${config.sweepSessionFilter} | **Only 0-Flip:** ${config.onlyZeroMicroFlips ? 'Yes' : 'No'} | **Only Micro-Aligned (E5a):** ${config.onlyMicroAligned ? 'Yes' : 'No'}`,
         `**Risk Params:** SL=${config.slAtrMult}xATR14 | TP=${config.tpRMult}R | BE@${config.beTriggerR}R (Close) | Fee=${config.feeCostR}R | Bal=$${config.accountBalance} | Risk=${config.riskPct}%`,
         '',
         '## Summary',
@@ -1056,6 +1059,7 @@ export function stepStrictCBCWaveLabeler(
     let isSweepEvent = false;
     let isMacroSweep = false;
     let macroSweepDir: 1 | -1 | null = null;
+    let microAligned = false;
     let nodeMicroPivotCount = prev.microPivotCount;
     let nodeMicroFlipCount = prev.microFlipCount;
     let nodeExtRatio: number | null = null;
@@ -1122,6 +1126,7 @@ export function stepStrictCBCWaveLabeler(
                 isSweepEvent = true;
                 isMacroSweep = true;
                 macroSweepDir = -1;
+                microAligned = prev.mode === 'RANGE_BEAR';
                 if (sweepLabelMode !== 'Off') {
                     bearLetterIdx = preSweepBearIdx;
                     const sweptLabel = `S ${formatStrictCBCWaveLabel('TREND_BEAR', bearLetterIdx)}`;
@@ -1204,6 +1209,7 @@ export function stepStrictCBCWaveLabeler(
                 isSweepEvent = true;
                 isMacroSweep = true;
                 macroSweepDir = 1;
+                microAligned = prev.mode === 'RANGE_BULL';
                 if (sweepLabelMode !== 'Off') {
                     bullLetterIdx = preSweepBullIdx;
                     const sweptLabel = `S ${formatStrictCBCWaveLabel('TREND_BULL', bullLetterIdx)}`;
@@ -1692,6 +1698,7 @@ export function stepStrictCBCWaveLabeler(
         isSweepEvent,
         isMacroSweep,
         macroSweepDir,
+        microAligned,
         rangeResolutionState,
         microPivotCount: nodeMicroPivotCount,
         microFlipCount: nodeMicroFlipCount,
@@ -1883,6 +1890,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 options: ['GOLDEN (10-16 UTC)', 'LDN+OVLP (07-16 UTC)', 'All 24h']
             },
             { id: 'onlyZeroMicroFlips', name: 'Only 0 Micro Flips', type: 'boolean', value: false },
+            { id: 'onlyMicroAligned', name: 'Only Micro-Aligned Sweeps (E5a)', type: 'boolean', value: true },
             {
                 id: 'exitMode',
                 name: 'Exit Mode',
@@ -1918,7 +1926,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             accountBalance: this.getParam<number>('accountBalance', 10000),
             riskPct: this.getParam<number>('riskPct', 1.0),
             sweepSessionFilter,
-            onlyZeroMicroFlips: this.getParam<boolean>('onlyZeroMicroFlips', false)
+            onlyZeroMicroFlips: this.getParam<boolean>('onlyZeroMicroFlips', false),
+            onlyMicroAligned: this.getParam<boolean>('onlyMicroAligned', true)
         };
     }
 
@@ -1947,6 +1956,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 { name: 'range_resolution_state', type: 'string', extract: t => t.rangeResolutionState },
                 { name: 'micro_pivot_count', type: 'number', extract: t => t.microPivotCount },
                 { name: 'micro_flip_count', type: 'number', extract: t => t.microFlipCount },
+                { name: 'micro_aligned', type: 'boolean', extract: t => t.waveNodesOnBar.some(n => Boolean(n.isMacroSweep && n.microAligned)) },
                 { name: 'range_top', type: 'number', nullable: true, extract: t => t.rangeTop },
                 { name: 'range_bot', type: 'number', nullable: true, extract: t => t.rangeBot },
                 { name: 'prev_leg_fib50', type: 'number', nullable: true, extract: t => t.prevLegFib50 },
@@ -2075,6 +2085,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 isSweepEvent: Boolean(node.isSweepEvent),
                 isMacroSweep: Boolean(node.isMacroSweep),
                 macroSweepDir: node.macroSweepDir ?? null,
+                microAligned: Boolean(node.microAligned),
                 rangeResolutionState: node.rangeResolutionState ?? waveState.rangeResolutionState,
                 microPivotCount: node.microPivotCount ?? waveState.microPivotCount,
                 microFlipCount: node.microFlipCount ?? waveState.microFlipCount,
@@ -2845,6 +2856,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             const flips = n.microFlipCount ?? lastRow.microFlipCount;
             const mc = n.microPivotCount ?? lastRow.microPivotCount;
             if (cfg.onlyZeroMicroFlips && flips !== 0) break;
+            if (cfg.onlyMicroAligned && !n.microAligned) break;
 
             const sweepId = `${lastRow.timestamp}_${n.id}_${n.macroSweepDir}`;
             if (this.lastAlertedSweepKeys.has(sweepId)) break;

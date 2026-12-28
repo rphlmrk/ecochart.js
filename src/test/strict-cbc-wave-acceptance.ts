@@ -72,7 +72,8 @@ function makeMacroSweepNode(
     price: number,
     dir: 1 | -1,
     microPivotCount: number,
-    microFlipCount: number
+    microFlipCount: number,
+    microAligned = true
 ): StrictCBCWaveNode {
     return {
         id,
@@ -87,6 +88,7 @@ function makeMacroSweepNode(
         isSweepEvent: true,
         isMacroSweep: true,
         macroSweepDir: dir,
+        microAligned,
         rangeResolutionState: 'CONFIRMED_SWEEP',
         microPivotCount,
         microFlipCount,
@@ -118,7 +120,8 @@ const DEFAULT_CFG: StrictCBCWaveTradeConfig = {
     accountBalance: 10000,
     riskPct: 1.0,
     sweepSessionFilter: 'LDN+OVLP (07-16 UTC)',
-    onlyZeroMicroFlips: false
+    onlyZeroMicroFlips: false,
+    onlyMicroAligned: true
 };
 
 export function runStrictCBCWaveAcceptanceTests(): void {
@@ -170,6 +173,7 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         st = res.nextState;
         assert(res.node.rangeResolutionState === 'CONFIRMED_SWEEP', 'Break above rangeTop after bear MSS = CONFIRMED_SWEEP');
         assert(res.node.isMacroSweep === true && res.node.macroSweepDir === 1, 'Bull macro sweep flags set');
+        assert(res.node.microAligned === false, 'Bull sweep from RANGE_BEAR prev.mode is NOT micro-aligned');
         assert(res.node.microPivotCount === 4 && res.node.microFlipCount === 1, 'Node captures resolved micro counts');
         assert(st.microPivotCount === 0 && st.microFlipCount === 0, 'State resets micro counts after breakout');
 
@@ -224,6 +228,16 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         assert(allowed.activeTrades[0].entryBar === 1, 'Entry opens at bar i + 1');
         approxEq(allowed.activeTrades[0].entryPrice, 105, 1e-9, 'Entry fills at open[i + 1]');
         approxEq(allowed.activeTrades[0].stopDist, 15, 1e-9, 'SL distance = ATR14 * 1.5 = 15');
+
+        // E5a_MICRO_DIR (onlyMicroAligned) blocks unaligned macro sweeps when true, allows when false
+        const unalignedTelem = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, waveNodesOnBar: [makeMacroSweepNode(1, 0, tGolden, 102, 1, 2, 0, false)] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs })
+        ];
+        const e5aBlocked = stepMacroSweepTrades(bars.slice(0, 12), unalignedTelem, baseMs, { ...DEFAULT_CFG, onlyMicroAligned: true });
+        assert(e5aBlocked.activeTrades.length === 0 && e5aBlocked.historyTrades.length === 0, 'onlyMicroAligned=true blocks unaligned sweep');
+        const e5aAllowed = stepMacroSweepTrades(bars.slice(0, 12), unalignedTelem, baseMs, { ...DEFAULT_CFG, onlyMicroAligned: false });
+        assert(e5aAllowed.activeTrades.length === 1, 'onlyMicroAligned=false allows unaligned sweep');
     }
 
     // 4. Wick-only vs STRICT close-confirmed BE arming + BE exit
