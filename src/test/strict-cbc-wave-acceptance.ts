@@ -2,6 +2,7 @@ import { DataStore } from '../data/DataStore';
 import { alertManager } from '../alerts/AlertManager';
 import {
     StrictCBCWaveIndicator,
+    computeDirectionalEfficiency10,
     computeMacroSweepTradeSummary,
     createInitialWaveLabelerState,
     exportMacroSweepJournalMarkdown,
@@ -375,6 +376,8 @@ export function runStrictCBCWaveAcceptanceTests(): void {
             sessionTag: 'GOLDEN',
             microPivotCount: 3,
             microFlipCount: 0,
+            isGolden: true,
+            vcsRatio360: 1.12,
             silent: true
         });
         const second = alertManager.triggerStrictCBCWaveSweepAlert({
@@ -388,10 +391,16 @@ export function runStrictCBCWaveAcceptanceTests(): void {
             sessionTag: 'GOLDEN',
             microPivotCount: 3,
             microFlipCount: 0,
+            isGolden: true,
+            vcsRatio360: 1.12,
             silent: true
         });
         assert(first === true, 'First triggerStrictCBCWaveSweepAlert returns true');
         assert(second === false, 'Duplicate triggerStrictCBCWaveSweepAlert returns false');
+        const latestAlert = alertManager.getHistory()[0];
+        assert(latestAlert.name.includes('LIVE ENTRY') && latestAlert.name.includes('G★'), 'Golden VCS>=0.85 alert includes LIVE ENTRY and G★');
+        assert(latestAlert.waveSweepDetails?.isGolden === true, 'waveSweepDetails.isGolden stored');
+        approxEq(latestAlert.waveSweepDetails?.vcsRatio360 ?? 0, 1.12, 1e-9, 'waveSweepDetails.vcsRatio360 stored');
 
         // Confirm calculate(ds) does NOT emit alerts even with enableSweepAlerts=true
         const ind = new StrictCBCWaveIndicator();
@@ -419,5 +428,114 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         ind.destroy();
     }
 
-    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (8/8 suites)');
+    // 9. 1m-only VCS_360 guard, DirEff_10, 4 font params, 2-WAY ↕ legend, and live entry alert seeding
+    {
+        // DirEff_10 unit checks
+        assert(computeDirectionalEfficiency10([100, 101, 102]) === null, 'DirEff_10 null during warmup (<11)');
+        const straightUp = Array.from({ length: 11 }, (_, i) => 100 + i * 2);
+        approxEq(computeDirectionalEfficiency10(straightUp) ?? -1, 1.0, 1e-9, 'Linear trend has DirEff_10 = 1.0');
+        const flat = Array.from({ length: 11 }, () => 100);
+        approxEq(computeDirectionalEfficiency10(flat) ?? -1, 0.0, 1e-9, 'Flat series has DirEff_10 = 0.0');
+
+        // Trade filter: missing vcsRatio360 (non-1m) must NOT silently reject trade when minVcsRatio360 > 0
+        const barsF = packOhlc([
+            [tGolden, 100, 101, 99, 100],
+            [tGolden + baseMs, 100, 102, 99, 101]
+        ]);
+        const telemNullVcs = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: null, dirEff10: 0.4, waveNodesOnBar: [makeMacroSweepNode(1, 0, tGolden, 101, 1, 1, 0)] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: null, dirEff10: 0.4 })
+        ];
+        const passNullVcs = stepMacroSweepTrades(barsF, telemNullVcs, baseMs, { ...DEFAULT_CFG, minVcsRatio360: 0.85, maxDirEff10: 0.50 });
+        assert(passNullVcs.activeTrades.length === 1, 'Non-1m null vcsRatio360 must NOT be rejected by minVcsRatio360');
+
+        // Low vcsRatio360 on 1m IS rejected by minVcsRatio360
+        const telemLowVcs = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 0.60, dirEff10: 0.30, waveNodesOnBar: [makeMacroSweepNode(1, 0, tGolden, 101, 1, 1, 0)] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 0.60, dirEff10: 0.30 })
+        ];
+        const rejectLowVcs = stepMacroSweepTrades(barsF, telemLowVcs, baseMs, { ...DEFAULT_CFG, minVcsRatio360: 0.85 });
+        assert(rejectLowVcs.activeTrades.length === 0 && rejectLowVcs.historyTrades.length === 0, '1m vcsRatio360 < minVcsRatio360 must be rejected');
+
+        // High dirEff10 IS rejected by maxDirEff10
+        const telemHighDe = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.2, dirEff10: 0.72, waveNodesOnBar: [makeMacroSweepNode(1, 0, tGolden, 101, 1, 1, 0)] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.2, dirEff10: 0.72 })
+        ];
+        const rejectHighDe = stepMacroSweepTrades(barsF, telemHighDe, baseMs, { ...DEFAULT_CFG, maxDirEff10: 0.50 });
+        assert(rejectHighDe.activeTrades.length === 0 && rejectHighDe.historyTrades.length === 0, 'dirEff10 > maxDirEff10 must be rejected');
+
+        // 1m vs 5m VCS_360 guard directly via stepBar()
+        const ind = new StrictCBCWaveIndicator();
+        assert(ind.getParam<number>('macroFontSize', 0) === 13, 'macroFontSize default 13');
+        assert(ind.getParam<number>('microFontSize', 0) === 11, 'microFontSize default 11');
+        assert(ind.getParam<number>('fib50FontSize', 0) === 10, 'fib50FontSize default 10');
+        assert(ind.getParam<number>('tradeFontSize', 0) === 10, 'tradeFontSize default 10');
+        assert(ind.getParam<string>('decisionBadgeMode', '') === 'Hide on Micro (a,b..)', 'decisionBadgeMode default');
+
+        // Non-1m stepBar must keep vcsRatio360 === null even after 365 bars
+        const cfg5m = { ...ind.createConfig(), baseIntervalMs: 300_000, zoneIntervalMs: 300_000, expectedBarsPerBucket: 1, isHTF: false };
+        let st5 = ind.createInitialTeacherState(cfg5m);
+        let last5Vcs: number | null | undefined = undefined;
+        let last5De: number | null | undefined = undefined;
+        for (let i = 0; i < 365; i++) {
+            const p = 100 + i * 0.5;
+            const res = ind.stepBar({ time: tGolden + i * 300_000, open: p, high: p + 1, low: p - 1, close: p + 0.5, volume: 100 }, i, st5, cfg5m, false);
+            st5 = res.nextState;
+            last5Vcs = res.telemetry.vcsRatio360;
+            last5De = res.telemetry.dirEff10;
+        }
+        assert(last5Vcs === null, 'Non-1m stepBar must keep vcsRatio360 === null');
+        assert(last5De !== null && last5De !== undefined && last5De > 0.9, 'Non-1m stepBar still computes dirEff10');
+
+        // 1m stepBar computes finite vcsRatio360 after 360 unbroken bars
+        const cfg1m = { ...ind.createConfig(), baseIntervalMs: 60_000, zoneIntervalMs: 60_000, expectedBarsPerBucket: 1, isHTF: false };
+        let st1 = ind.createInitialTeacherState(cfg1m);
+        let vcsAt359: number | null | undefined = undefined;
+        let vcsAt360: number | null | undefined = undefined;
+        for (let i = 0; i < 362; i++) {
+            const p = 100 + Math.sin(i * 0.2) * 2;
+            const res = ind.stepBar({ time: tGolden + i * 60_000, open: p, high: p + 1, low: p - 1, close: p + 0.2, volume: 100 + (i === 360 ? 50 : 0) }, i, st1, cfg1m, false);
+            st1 = res.nextState;
+            if (i === 359) vcsAt359 = res.telemetry.vcsRatio360;
+            if (i === 360) vcsAt360 = res.telemetry.vcsRatio360;
+        }
+        assert(vcsAt359 === null, '1m vcsRatio360 is null before 360 unbroken prior bars');
+        assert(vcsAt360 !== null && vcsAt360 !== undefined && vcsAt360 > 1.0, `1m vcsRatio360 should be valid > 1.0 at bar 360; got ${vcsAt360}`);
+
+        // Verify 2-WAY ↕ wording (never PENDING 48/52) when inRange
+        const dsRange = new DataStore();
+        const rangeBars: Array<[number, number, number, number, number, number]> = [];
+        for (let i = 0; i < 20; i++) {
+            rangeBars.push([tGolden + i * baseMs, 100, 102, 98, 100, 100]);
+        }
+        dsRange.interval = '1m';
+        dsRange.setAll(rangeBars);
+        ind.calculate(dsRange);
+        (ind as any).inRangeFlags[19] = 1;
+        const val = ind.getValueAt(19, dsRange, false, 0x334155);
+        assert(val.valueStr.includes('2-WAY ↕ 48/52') && !val.valueStr.includes('PENDING 48/52'), `Legend must use 2-WAY ↕ 48/52; got ${val.valueStr}`);
+
+        // Verify calculate(ds) seeds dedup set and update(ds, false) does NOT re-alert seeded trades
+        ind.setParam('enableSweepAlerts', true);
+        const seededId = `seeded_${Date.now()}`;
+        (ind as any).recordAlertedSweepKey(seededId);
+        assert((ind as any).lastAlertedSweepKeys.has(seededId), 'recordAlertedSweepKey stores sweepId');
+        const oldHistLen = alertManager.getHistory().length;
+        (ind as any).activeTrades = [{
+            id: 't1', sweepId: seededId, dir: 1, waveLabel: 'E',
+            signalBar: 18, signalTime: rangeBars[18][0], entryBar: 19, entryTime: rangeBars[19][0],
+            entryPrice: 100, slPrice: 95, tpPrice: 115, bePrice: 100.25, stopDist: 5, atr14: 3.33,
+            beArmed: false, beArmedBar: -1, isPendingEntry: false, sessionTag: 'GOLDEN',
+            isGolden: true, vcsRatio360: 1.1, dirEff10: 0.3, microPivotCount: 1, microFlipCount: 0,
+            extRatio: 0.5, extZone: 'DEEP', unrealizedR: 0, mfeR: 0, maeR: 0
+        }];
+        ind.calculate(dsRange);
+        ind.update(dsRange, true);
+        assert(alertManager.getHistory().length === oldHistLen, 'Seeded trade must not fire alert on update()');
+
+        ind.destroy();
+    }
+
+    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (9/9 suites)');
 }

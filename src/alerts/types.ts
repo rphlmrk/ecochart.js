@@ -101,5 +101,7 @@ export interface TriggerEvent {
         microFlipCount: number;
         slPrice: number;
         tpPrice: number;
+        isGolden?: boolean;
+        vcsRatio360?: number | null;
     };
 }

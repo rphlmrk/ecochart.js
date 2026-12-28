@@ -653,6 +653,8 @@ export class AlertManager {
         readonly sessionTag: string;
         readonly microPivotCount: number;
         readonly microFlipCount: number;
+        readonly isGolden?: boolean;
+        readonly vcsRatio360?: number | null;
         readonly soundEnabled?: boolean;
         readonly silent?: boolean;
     }): boolean {
@@ -672,6 +674,10 @@ export class AlertManager {
         const direction: 'bull' | 'bear' = isBull ? 'bull' : 'bear';
         const condition: AlertCondition = isBull ? 'strict_cbc_wave_bull_sweep' : 'strict_cbc_wave_bear_sweep';
         const sideLabel = isBull ? 'LONG ▲' : 'SHORT ▼';
+        const isGolden = params.isGolden ?? params.sessionTag === 'GOLDEN';
+        const hasVcs = params.vcsRatio360 !== undefined && params.vcsRatio360 !== null && Number.isFinite(params.vcsRatio360);
+        const goldenTag = isGolden ? (hasVcs && (params.vcsRatio360 as number) >= 0.85 ? ' G★' : ' G') : '';
+        const vcsNote = hasVcs ? ` | VCS360=${(params.vcsRatio360 as number).toFixed(2)}` : '';
 
         const triggerEvent: TriggerEvent = {
             id: 'trig_' + now + '_' + Math.random().toString(36).substring(2, 6),
@@ -681,8 +687,8 @@ export class AlertManager {
             triggeredPrice: params.entryPrice,
             timestamp: now,
             condition,
-            name: `Strict CBC Wave SWEEP ${sideLabel} (${params.waveLabel})`,
-            note: `${params.sessionTag} | mc=${params.microPivotCount} flips=${params.microFlipCount} | SL: ${params.slPrice.toFixed(4)} | TP: ${params.tpPrice.toFixed(4)}`,
+            name: `Strict CBC Wave LIVE ENTRY ${sideLabel}${goldenTag} (${params.waveLabel})`,
+            note: `${params.sessionTag}${vcsNote} | mc=${params.microPivotCount} flips=${params.microFlipCount} | SL: ${params.slPrice.toFixed(4)} | TP: ${params.tpPrice.toFixed(4)}`,
             waveSweepDetails: {
                 sweepId: params.sweepId,
                 direction,
@@ -691,7 +697,9 @@ export class AlertManager {
                 microPivotCount: params.microPivotCount,
                 microFlipCount: params.microFlipCount,
                 slPrice: params.slPrice,
-                tpPrice: params.tpPrice
+                tpPrice: params.tpPrice,
+                isGolden,
+                vcsRatio360: hasVcs ? (params.vcsRatio360 as number) : null
             }
         };
 
@@ -712,14 +720,14 @@ export class AlertManager {
             }
 
             CapacitorNotificationService.send(
-                `⚡ ${normSymbol} Macro Sweep ${sideLabel}`,
-                `${params.waveLabel} ${params.sessionTag} (mc=${params.microPivotCount} flips=${params.microFlipCount}) @ $${params.entryPrice.toLocaleString()}`,
-                { symbol: normSymbol, sweepId: params.sweepId, direction, entryPrice: params.entryPrice }
+                `⚡ ${normSymbol} LIVE ENTRY ${sideLabel}${goldenTag}`,
+                `${params.waveLabel} ${params.sessionTag}${vcsNote} (mc=${params.microPivotCount} flips=${params.microFlipCount}) @ $${params.entryPrice.toLocaleString()}`,
+                { symbol: normSymbol, sweepId: params.sweepId, direction, entryPrice: params.entryPrice, isGolden, vcsRatio360: hasVcs ? params.vcsRatio360 : null }
             );
 
             ForegroundServiceManager.updateServiceStatus(
                 normSymbol,
-                `MACRO SWEEP: ${sideLabel} ${params.waveLabel} @ $${params.entryPrice.toLocaleString()}`
+                `LIVE ENTRY${goldenTag}: ${sideLabel} ${params.waveLabel} @ $${params.entryPrice.toLocaleString()}`
             );
 
             if (typeof window !== 'undefined') {

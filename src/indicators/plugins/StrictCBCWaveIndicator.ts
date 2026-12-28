@@ -21,7 +21,8 @@ import {
     type StrictZigZagPivot
 } from '../mlr1/teachers/StrictCBCCore';
 import { updateWilderATR } from '../mlr1/volatility/ATR';
-import type { ATRPeriodState } from '../mlr1/ML1FeatureTypes';
+import { updateVolumeCandleSize } from '../mlr1/volume/VolumeCandleSize';
+import type { ATRPeriodState, VolumeCandleSizeState } from '../mlr1/ML1FeatureTypes';
 import { alertManager } from '../../alerts/AlertManager';
 
 export type StrictCBCWaveMode = 'TREND_BULL' | 'TREND_BEAR' | 'RANGE_BULL' | 'RANGE_BEAR';
@@ -55,6 +56,12 @@ export type StrictCBCWaveTradeStatus =
     | 'INV_PIVOT_EXIT'
     | 'GAP_RESET';
 
+export type StrictCBCDecisionBadgeMode =
+    | 'Hide on Micro (a,b..)'
+    | 'Always in Range'
+    | 'Legend Only'
+    | 'Off';
+
 export interface StrictCBCWaveNode {
     readonly id: number;
     readonly barIndex: number;
@@ -87,6 +94,8 @@ export interface StrictCBCWaveTradeConfig {
     readonly sweepSessionFilter: StrictCBCWaveSessionFilter;
     readonly onlyZeroMicroFlips: boolean;
     readonly onlyMicroAligned: boolean;
+    readonly minVcsRatio360?: number;
+    readonly maxDirEff10?: number;
 }
 
 export interface StrictCBCWaveActiveTrade {
@@ -108,6 +117,9 @@ export interface StrictCBCWaveActiveTrade {
     readonly beArmedBar: number;
     readonly isPendingEntry: boolean;
     readonly sessionTag: 'GOLDEN' | 'LDN' | 'OFF';
+    readonly isGolden: boolean;
+    readonly vcsRatio360: number | null;
+    readonly dirEff10: number | null;
     readonly microPivotCount: number;
     readonly microFlipCount: number;
     readonly extRatio: number | null;
@@ -141,6 +153,9 @@ export interface StrictCBCWaveHistoryTrade {
     readonly realizedR: number;
     readonly pnlDollars: number;
     readonly sessionTag: 'GOLDEN' | 'LDN' | 'OFF';
+    readonly isGolden: boolean;
+    readonly vcsRatio360: number | null;
+    readonly dirEff10: number | null;
     readonly microPivotCount: number;
     readonly microFlipCount: number;
     readonly extRatio: number | null;
@@ -279,6 +294,8 @@ export interface StrictCBCWaveTeacherState {
     readonly eventSeq: number;
     readonly waveState: StrictCBCWaveLabelerState;
     readonly atrState: ATRPeriodState | null;
+    readonly vcsState: VolumeCandleSizeState | null;
+    readonly closeHistory: readonly number[];
     readonly prevClose: number | null;
 }
 
@@ -292,6 +309,8 @@ export interface StrictCBCWaveTelemetry {
     readonly microPivotCount: number;
     readonly microFlipCount: number;
     readonly atr14: number;
+    readonly vcsRatio360?: number | null;
+    readonly dirEff10?: number | null;
     readonly rangeTop: number | null;
     readonly rangeBot: number | null;
     readonly prevLegFib50: number | null;
@@ -328,6 +347,24 @@ const RES_STATE_CONFIRMED_SWEEP = 2;
 const RES_STATE_CONFIRMED_CONT = 3;
 
 const ATR_PERIOD = 14;
+const VCS_PERIOD = 360;
+const DIR_EFF_PERIOD = 10;
+
+export function computeDirectionalEfficiency10(closes: readonly number[]): number | null {
+    if (closes.length < DIR_EFF_PERIOD + 1) return null;
+    const start = closes.length - (DIR_EFF_PERIOD + 1);
+    const net = Math.abs(closes[closes.length - 1] - closes[start]);
+    let path = 0;
+    for (let k = start + 1; k < closes.length; k++) {
+        const diff = Math.abs(closes[k] - closes[k - 1]);
+        if (!Number.isFinite(diff)) return null;
+        path += diff;
+    }
+    if (!Number.isFinite(net) || !Number.isFinite(path)) return null;
+    if (path === 0) return 0;
+    const ratio = net / path;
+    return Number.isFinite(ratio) ? Math.min(1, Math.max(0, ratio)) : null;
+}
 
 function encodeRangeResolutionState(state: StrictCBCRangeResolutionState): number {
     switch (state) {
@@ -375,6 +412,9 @@ interface PendingMacroSweepSignal {
     readonly signalTime: number;
     readonly atr14: number;
     readonly sessionTag: 'GOLDEN' | 'LDN' | 'OFF';
+    readonly isGolden: boolean;
+    readonly vcsRatio360: number | null;
+    readonly dirEff10: number | null;
     readonly microPivotCount: number;
     readonly microFlipCount: number;
     readonly extRatio: number | null;
@@ -400,6 +440,9 @@ interface OpenMacroSweepTrade {
     beArmedBar: number;
     pendingInvExit: boolean;
     sessionTag: 'GOLDEN' | 'LDN' | 'OFF';
+    isGolden: boolean;
+    vcsRatio360: number | null;
+    dirEff10: number | null;
     microPivotCount: number;
     microFlipCount: number;
     extRatio: number | null;
@@ -484,6 +527,8 @@ export function stepMacroSweepTrades(
     const tpRMult = Math.max(0.1, Number.isFinite(config.tpRMult) ? config.tpRMult : 3.0);
     const beTriggerR = Math.max(0, Number.isFinite(config.beTriggerR) ? config.beTriggerR : 1.25);
     const feeCostR = Math.max(0, Number.isFinite(config.feeCostR) ? config.feeCostR : 0.05);
+    const minVcsRatio360 = Math.max(0, Number.isFinite(config.minVcsRatio360 ?? 0) ? (config.minVcsRatio360 ?? 0) : 0);
+    const maxDirEff10 = Math.max(0, Number.isFinite(config.maxDirEff10 ?? 0) ? (config.maxDirEff10 ?? 0) : 0);
     const riskDollars = Math.max(0, (config.accountBalance || 10000) * ((config.riskPct || 1.0) / 100));
     const isFixedMode = config.exitMode === 'Fixed 3.0R + BE@1.25R';
 
@@ -526,6 +571,9 @@ export function stepMacroSweepTrades(
             realizedR,
             pnlDollars: realizedR * riskDollars,
             sessionTag: trade.sessionTag,
+            isGolden: trade.isGolden,
+            vcsRatio360: trade.vcsRatio360,
+            dirEff10: trade.dirEff10,
             microPivotCount: trade.microPivotCount,
             microFlipCount: trade.microFlipCount,
             extRatio: trade.extRatio,
@@ -579,6 +627,9 @@ export function stepMacroSweepTrades(
                     beArmedBar: -1,
                     pendingInvExit: false,
                     sessionTag: pendingSignal.sessionTag,
+                    isGolden: pendingSignal.isGolden,
+                    vcsRatio360: pendingSignal.vcsRatio360,
+                    dirEff10: pendingSignal.dirEff10,
                     microPivotCount: pendingSignal.microPivotCount,
                     microFlipCount: pendingSignal.microFlipCount,
                     extRatio: pendingSignal.extRatio,
@@ -695,6 +746,12 @@ export function stepMacroSweepTrades(
                 if (!passesSweepSessionFilter(row.timestamp, config.sweepSessionFilter)) break;
                 if (config.onlyZeroMicroFlips && flips !== 0) break;
                 if (config.onlyMicroAligned && !n.microAligned) break;
+                const vcsVal = row.vcsRatio360 ?? null;
+                const dirEffVal = row.dirEff10 ?? null;
+                // Do NOT silently reject trades on non-1m charts where vcsRatio360 is null
+                if (minVcsRatio360 > 0 && vcsVal !== null && vcsVal < minVcsRatio360) break;
+                if (maxDirEff10 > 0 && dirEffVal !== null && dirEffVal > maxDirEff10) break;
+                const sessionTag = getUtcSessionTag(row.timestamp);
 
                 pendingSignal = {
                     sweepId: `${row.timestamp}_${n.id}_${n.macroSweepDir}`,
@@ -703,7 +760,10 @@ export function stepMacroSweepTrades(
                     signalBar: i,
                     signalTime: row.timestamp,
                     atr14: row.atr14,
-                    sessionTag: getUtcSessionTag(row.timestamp),
+                    sessionTag,
+                    isGolden: sessionTag === 'GOLDEN',
+                    vcsRatio360: vcsVal,
+                    dirEff10: dirEffVal,
                     microPivotCount: mc,
                     microFlipCount: flips,
                     extRatio: n.extRatio ?? row.macroExtRatio ?? null,
@@ -741,6 +801,9 @@ export function stepMacroSweepTrades(
             beArmedBar: openTrade.beArmedBar,
             isPendingEntry: false,
             sessionTag: openTrade.sessionTag,
+            isGolden: openTrade.isGolden,
+            vcsRatio360: openTrade.vcsRatio360,
+            dirEff10: openTrade.dirEff10,
             microPivotCount: openTrade.microPivotCount,
             microFlipCount: openTrade.microFlipCount,
             extRatio: openTrade.extRatio,
@@ -772,6 +835,9 @@ export function stepMacroSweepTrades(
                 beArmedBar: -1,
                 isPendingEntry: true,
                 sessionTag: pendingSignal.sessionTag,
+                isGolden: pendingSignal.isGolden,
+                vcsRatio360: pendingSignal.vcsRatio360,
+                dirEff10: pendingSignal.dirEff10,
                 microPivotCount: pendingSignal.microPivotCount,
                 microFlipCount: pendingSignal.microFlipCount,
                 extRatio: pendingSignal.extRatio,
@@ -800,11 +866,18 @@ export function exportMacroSweepJournalMarkdown(
     const pfStr = Number.isFinite(summary.profitFactor) ? summary.profitFactor.toFixed(2) : '∞';
     const fmtPx = (p: number) => (Number.isFinite(p) ? (p >= 10 ? p.toFixed(2) : p.toPrecision(5)) : '—');
     const fmtTime = (ms: number) => (Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString().replace('T', ' ').slice(0, 16) + 'Z' : '—');
+    const fmtOpt = (v: number | null) => (v !== null && Number.isFinite(v) ? v.toFixed(2) : 'N/A');
+    const fmtSess = (t: { isGolden: boolean; sessionTag: 'GOLDEN' | 'LDN' | 'OFF'; vcsRatio360: number | null }) => {
+        if (!t.isGolden) return t.sessionTag;
+        return t.vcsRatio360 !== null && t.vcsRatio360 >= 0.85 ? `${t.sessionTag} G★` : `${t.sessionTag} G`;
+    };
+    const minVcs = config.minVcsRatio360 ?? 0;
+    const maxDe = config.maxDirEff10 ?? 0;
 
     const lines: string[] = [
         `# Strict CBC Wave MACRO_SWEEP Trade Journal — ${symbol}`,
         '',
-        `**Exit Mode:** ${config.exitMode} | **Session:** ${config.sweepSessionFilter} | **Only 0-Flip:** ${config.onlyZeroMicroFlips ? 'Yes' : 'No'} | **Only Micro-Aligned (E5a):** ${config.onlyMicroAligned ? 'Yes' : 'No'}`,
+        `**Exit Mode:** ${config.exitMode} | **Session:** ${config.sweepSessionFilter} | **Only 0-Flip:** ${config.onlyZeroMicroFlips ? 'Yes' : 'No'} | **Only Micro-Aligned (E5a):** ${config.onlyMicroAligned ? 'Yes' : 'No'} | **Min VCS360 (1m):** ${minVcs > 0 ? minVcs.toFixed(2) : 'Off'} | **Max DE10:** ${maxDe > 0 ? maxDe.toFixed(2) : 'Off'}`,
         `**Risk Params:** SL=${config.slAtrMult}xATR14 | TP=${config.tpRMult}R | BE@${config.beTriggerR}R (Close) | Fee=${config.feeCostR}R | Bal=$${config.accountBalance} | Risk=${config.riskPct}%`,
         '',
         '## Summary',
@@ -822,11 +895,11 @@ export function exportMacroSweepJournalMarkdown(
 
     if (activeTrades.length > 0) {
         lines.push('## Active & Pending Trades');
-        lines.push('| State | Side | Wave | Session | mc/flips | Entry Time | Entry | SL | TP | BE | uR |');
-        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+        lines.push('| State | Side | Wave | Session | VCS360 | DE10 | mc/flips | Entry Time | Entry | SL | TP | BE | uR |');
+        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
         for (const t of activeTrades) {
             lines.push(
-                `| ${t.isPendingEntry ? 'PENDING' : 'LIVE'} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${t.sessionTag} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtPx(t.entryPrice)} | ${fmtPx(t.slPrice)} | ${fmtPx(t.tpPrice)} | ${t.beArmed ? 'ARMED' : '—'} | ${t.unrealizedR >= 0 ? '+' : ''}${t.unrealizedR.toFixed(2)}R |`
+                `| ${t.isPendingEntry ? 'PEND' : 'LIVE'} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${fmtSess(t)} | ${fmtOpt(t.vcsRatio360)} | ${fmtOpt(t.dirEff10)} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtPx(t.entryPrice)} | ${fmtPx(t.slPrice)} | ${fmtPx(t.tpPrice)} | ${t.beArmed ? 'ARMED' : '—'} | ${t.unrealizedR >= 0 ? '+' : ''}${t.unrealizedR.toFixed(2)}R |`
             );
         }
         lines.push('');
@@ -836,11 +909,11 @@ export function exportMacroSweepJournalMarkdown(
     if (historyTrades.length === 0) {
         lines.push('_No closed MACRO_SWEEP trades under current filters._');
     } else {
-        lines.push('| # | Side | Wave | Status | Session | mc/flips | Entry Time | Exit Time | Entry | Exit | Net R | PnL ($) |');
-        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+        lines.push('| # | Side | Wave | Status | Session | VCS360 | DE10 | mc/flips | Entry Time | Exit Time | Entry | Exit | Net R | PnL ($) |');
+        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
         historyTrades.forEach((t, idx) => {
             lines.push(
-                `| ${idx + 1} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${t.status} | ${t.sessionTag} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtTime(t.exitTime)} | ${fmtPx(t.entryPrice)} | ${fmtPx(t.exitPrice)} | ${t.realizedR >= 0 ? '+' : ''}${t.realizedR.toFixed(2)}R | ${t.pnlDollars >= 0 ? '+' : ''}$${t.pnlDollars.toFixed(2)} |`
+                `| ${idx + 1} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${t.status} | ${fmtSess(t)} | ${fmtOpt(t.vcsRatio360)} | ${fmtOpt(t.dirEff10)} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtTime(t.exitTime)} | ${fmtPx(t.entryPrice)} | ${fmtPx(t.exitPrice)} | ${t.realizedR >= 0 ? '+' : ''}${t.realizedR.toFixed(2)}R | ${t.pnlDollars >= 0 ? '+' : ''}$${t.pnlDollars.toFixed(2)} |`
             );
         });
     }
@@ -1827,6 +1900,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
     private prevLegFib50s: Float64Array = new Float64Array(0);
     private macroExtRatios: Float64Array = new Float64Array(0);
     private macroExtZoneCodes: Int8Array = new Int8Array(0);
+    private vcsRatio360s: Float64Array = new Float64Array(0);
+    private dirEff10s: Float64Array = new Float64Array(0);
     private waveLabelsByBar: string[] = [];
 
     constructor() {
@@ -1876,9 +1951,21 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             { id: 'rangeBullColor', name: 'Range Bull Color (a,b,c)', type: 'color', value: '#15803D' },
             { id: 'rangeBearColor', name: 'Range Bear Color (-a,-b,-c)', type: 'color', value: '#475569' },
             { id: 'sweepColor', name: 'Sweep Annotation Color', type: 'color', value: '#C2410C' },
-            { id: 'labelFontSize', name: 'Label Font Size', type: 'number', value: 13, min: 9, max: 28, step: 1 },
+            { id: 'macroFontSize', name: 'Macro Label Font Size', type: 'number', value: 13, min: 9, max: 28, step: 1 },
+            { id: 'microFontSize', name: 'Micro Label Font Size', type: 'number', value: 11, min: 8, max: 24, step: 1 },
+            { id: 'fib50FontSize', name: 'Fib 50% Label Font Size', type: 'number', value: 10, min: 8, max: 20, step: 1 },
+            { id: 'tradeFontSize', name: 'Trade & Badge Font Size', type: 'number', value: 10, min: 8, max: 20, step: 1 },
+            {
+                id: 'decisionBadgeMode',
+                name: '2-Way Decision Badge Mode',
+                type: 'select',
+                value: 'Hide on Micro (a,b..)',
+                options: ['Hide on Micro (a,b..)', 'Always in Range', 'Legend Only', 'Off']
+            },
             { id: 'showActiveTrades', name: 'Show Active Trades', type: 'boolean', value: true },
             { id: 'showHistoryTrades', name: 'Show History Trades', type: 'boolean', value: true },
+            { id: 'highlightGoldenTrades', name: 'Highlight Golden Trades (10-16U)', type: 'boolean', value: true },
+            { id: 'goldenTradeColor', name: 'Golden Trade Color', type: 'color', value: '#D97706' },
             {
                 id: 'sweepSessionFilter',
                 name: 'Sweep Session Filter',
@@ -1888,6 +1975,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             },
             { id: 'onlyZeroMicroFlips', name: 'Only 0 Micro Flips', type: 'boolean', value: false },
             { id: 'onlyMicroAligned', name: 'Only Micro-Aligned Sweeps (E5a)', type: 'boolean', value: true },
+            { id: 'minVcsRatio360', name: 'Min VCS Ratio 360 (1m, 0=Off)', type: 'number', value: 0.0, min: 0, max: 10, step: 0.05 },
+            { id: 'maxDirEff10', name: 'Max DirEff 10 (0=Off)', type: 'number', value: 0.0, min: 0, max: 1, step: 0.05 },
             {
                 id: 'exitMode',
                 name: 'Exit Mode',
@@ -1924,7 +2013,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             riskPct: this.getParam<number>('riskPct', 1.0),
             sweepSessionFilter,
             onlyZeroMicroFlips: this.getParam<boolean>('onlyZeroMicroFlips', false),
-            onlyMicroAligned: this.getParam<boolean>('onlyMicroAligned', true)
+            onlyMicroAligned: this.getParam<boolean>('onlyMicroAligned', true),
+            minVcsRatio360: Math.max(0, this.getParam<number>('minVcsRatio360', 0.0)),
+            maxDirEff10: Math.max(0, this.getParam<number>('maxDirEff10', 0.0))
         };
     }
 
@@ -1961,6 +2052,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 { name: 'fib50_ref_label', type: 'string', extract: t => t.fib50RefLabel },
                 { name: 'macro_ext_ratio', type: 'number', nullable: true, extract: t => t.macroExtRatio },
                 { name: 'macro_ext_zone', type: 'string', extract: t => t.macroExtZone },
+                { name: 'vcs_ratio_360', type: 'number', nullable: true, extract: t => t.vcsRatio360 ?? null },
+                { name: 'dir_eff_10', type: 'number', nullable: true, extract: t => t.dirEff10 ?? null },
                 { name: 'is_sweep_event', type: 'boolean', extract: t => t.isSweepEvent },
                 { name: 'confirmed_wave_event', type: 'string', extract: t => t.confirmedWaveEvent },
                 { name: 'pivot_bar_index', type: 'number', nullable: true, extract: t => t.confirmedPivotsOnBar.length > 0 ? t.confirmedPivotsOnBar[t.confirmedPivotsOnBar.length - 1].barIndex : null },
@@ -2049,6 +2142,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             eventSeq: 0,
             waveState: createInitialWaveLabelerState(),
             atrState: null,
+            vcsState: null,
+            closeHistory: Object.freeze([]),
             prevClose: null
         };
     }
@@ -2124,6 +2219,29 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         const atr14 = atrRes.isValid ? atrRes.atrValue : 0;
         const nextPrevClose = Number.isFinite(candle.close) ? candle.close : null;
 
+        // VolumeCandleSize_Ratio_360 strictly on 1m base timeframe (matches VolumeCandleSizeIndicator.ts & ML1_CONFIG_D)
+        let nextVcsState: VolumeCandleSizeState | null = null;
+        let vcsRatio360: number | null = null;
+        if (config.baseIntervalMs === 60_000) {
+            const vcsRes = updateVolumeCandleSize(
+                candle.high,
+                candle.low,
+                candle.volume,
+                VCS_PERIOD,
+                resetActive ? undefined : (prevState.vcsState ?? undefined),
+                resetActive
+            );
+            nextVcsState = vcsRes.nextState;
+            vcsRatio360 = vcsRes.isRatioValid && Number.isFinite(vcsRes.ratio) ? vcsRes.ratio : null;
+        }
+
+        // Causal DirectionalEfficiency_10 on any timeframe (null during warmup / gap)
+        const baseCloses = resetActive ? [] : prevState.closeHistory;
+        const nextCloseHistory: readonly number[] = Number.isFinite(candle.close)
+            ? Object.freeze([...baseCloses, candle.close].slice(-(DIR_EFF_PERIOD + 1)))
+            : Object.freeze([]);
+        const dirEff10 = computeDirectionalEfficiency10(nextCloseHistory);
+
         const cbcCandleBase: StrictCBCCandle = {
             time: candle.time,
             open: candle.open,
@@ -2193,6 +2311,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         eventSeq: nextEventSeq,
                         waveState: nextWaveState,
                         atrState: nextAtrState,
+                        vcsState: nextVcsState,
+                        closeHistory: nextCloseHistory,
                         prevClose: nextPrevClose
                     },
                     telemetry: {
@@ -2205,6 +2325,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         microPivotCount: nextWaveState.microPivotCount,
                         microFlipCount: nextWaveState.microFlipCount,
                         atr14,
+                        vcsRatio360,
+                        dirEff10,
                         rangeTop: nextWaveState.rangeTop,
                         rangeBot: nextWaveState.rangeBot,
                         prevLegFib50: nextWaveState.prevLegFib50,
@@ -2338,6 +2460,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     eventSeq: nextEventSeq,
                     waveState,
                     atrState: nextAtrState,
+                    vcsState: nextVcsState,
+                    closeHistory: nextCloseHistory,
                     prevClose: nextPrevClose
                 },
                 telemetry: {
@@ -2350,6 +2474,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     microPivotCount: waveState.microPivotCount,
                     microFlipCount: waveState.microFlipCount,
                     atr14,
+                    vcsRatio360,
+                    dirEff10,
                     rangeTop: waveState.rangeTop,
                     rangeBot: waveState.rangeBot,
                     prevLegFib50: waveState.prevLegFib50,
@@ -2456,6 +2582,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     eventSeq: nextEventSeq,
                     waveState,
                     atrState: nextAtrState,
+                    vcsState: nextVcsState,
+                    closeHistory: nextCloseHistory,
                     prevClose: nextPrevClose
                 },
                 telemetry: {
@@ -2468,6 +2596,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     microPivotCount: waveState.microPivotCount,
                     microFlipCount: waveState.microFlipCount,
                     atr14,
+                    vcsRatio360,
+                    dirEff10,
                     rangeTop: waveState.rangeTop,
                     rangeBot: waveState.rangeBot,
                     prevLegFib50: waveState.prevLegFib50,
@@ -2589,6 +2719,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 eventSeq: nextEventSeq,
                 waveState,
                 atrState: nextAtrState,
+                vcsState: nextVcsState,
+                closeHistory: nextCloseHistory,
                 prevClose: nextPrevClose
             },
             telemetry: {
@@ -2601,6 +2733,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 microPivotCount: waveState.microPivotCount,
                 microFlipCount: waveState.microFlipCount,
                 atr14,
+                vcsRatio360,
+                dirEff10,
                 rangeTop: waveState.rangeTop,
                 rangeBot: waveState.rangeBot,
                 prevLegFib50: waveState.prevLegFib50,
@@ -2659,6 +2793,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.prevLegFib50s = resize(this.prevLegFib50s, Float64Array);
         this.macroExtRatios = resize(this.macroExtRatios, Float64Array);
         this.macroExtZoneCodes = resize(this.macroExtZoneCodes, Int8Array);
+        this.vcsRatio360s = resize(this.vcsRatio360s, Float64Array);
+        this.dirEff10s = resize(this.dirEff10s, Float64Array);
     }
 
     private syncChartArraysFromTelemetry(ds: DataStore): void {
@@ -2677,6 +2813,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.prevLegFib50s.fill(NaN);
         this.macroExtRatios.fill(NaN);
         this.macroExtZoneCodes.fill(EXT_ZONE_NONE);
+        this.vcsRatio360s.fill(NaN);
+        this.dirEff10s.fill(NaN);
         this.waveLabelsByBar = new Array(len).fill('');
 
         const pivots: StrictZigZagPivot[] = [];
@@ -2701,6 +2839,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             this.prevLegFib50s[i] = r.prevLegFib50 !== null ? r.prevLegFib50 : NaN;
             this.macroExtRatios[i] = r.macroExtRatio !== null ? r.macroExtRatio : NaN;
             this.macroExtZoneCodes[i] = encodeExtZone(r.macroExtZone);
+            this.vcsRatio360s[i] = r.vcsRatio360 !== undefined && r.vcsRatio360 !== null ? r.vcsRatio360 : NaN;
+            this.dirEff10s[i] = r.dirEff10 !== undefined && r.dirEff10 !== null ? r.dirEff10 : NaN;
             this.waveLabelsByBar[i] = r.waveLabel;
 
             for (let p = 0; p < r.confirmedPivotsOnBar.length; p++) {
@@ -2821,12 +2961,28 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.lastSyncedRev = (ds as any).revision ?? 0;
     }
 
+    private recordAlertedSweepKey(sweepId: string): void {
+        this.lastAlertedSweepKeys.add(sweepId);
+        if (this.lastAlertedSweepKeys.size > 500) {
+            const oldest = this.lastAlertedSweepKeys.values().next().value;
+            if (oldest !== undefined) this.lastAlertedSweepKeys.delete(oldest);
+        }
+    }
+
     public override calculate(ds: DataStore): void {
         if (ds.length > 0) {
             this.runtimeBaseIntervalMs = this.detectDataStoreIntervalMs(ds);
         }
         super.calculate(ds);
         this.syncChartArraysFromTelemetry(ds);
+
+        // Seed dedup set with all existing historical and active trades so browser refresh never re-alerts old trades
+        for (let i = 0; i < this.historyTrades.length; i++) {
+            this.recordAlertedSweepKey(this.historyTrades[i].sweepId);
+        }
+        for (let i = 0; i < this.activeTrades.length; i++) {
+            this.recordAlertedSweepKey(this.activeTrades[i].sweepId);
+        }
     }
 
     public override update(ds: DataStore, isClosedTick: boolean): void {
@@ -2836,54 +2992,31 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         super.update(ds, isClosedTick);
         this.syncChartArraysFromTelemetry(ds);
 
-        // Fire live AlertManager notification strictly on confirmed closed ticks
-        if (!isClosedTick || !this.getParam<boolean>('enableSweepAlerts', false)) return;
-        const rows = this.getCachedTelemetry();
-        if (rows.length === 0) return;
-        const lastRow = rows[rows.length - 1];
-        if (!lastRow || lastRow.waveNodesOnBar.length === 0) return;
-        if (lastRow.atr14 <= 0 || !Number.isFinite(lastRow.atr14)) return;
+        // Trigger live AlertManager notification when a non-pending trade actually ENTERS on the current bar
+        if (!this.getParam<boolean>('enableSweepAlerts', false)) return;
+        const lastBarIdx = ds.length - 1;
+        if (lastBarIdx < 0) return;
 
-        const cfg = this.getTradeConfig();
-        if (!passesSweepSessionFilter(lastRow.timestamp, cfg.sweepSessionFilter)) return;
+        for (let i = 0; i < this.activeTrades.length; i++) {
+            const t = this.activeTrades[i];
+            if (t.isPendingEntry || t.entryBar !== lastBarIdx) continue;
+            if (this.lastAlertedSweepKeys.has(t.sweepId)) continue;
 
-        for (let w = lastRow.waveNodesOnBar.length - 1; w >= 0; w--) {
-            const n = lastRow.waveNodesOnBar[w];
-            if (!n.isMacroSweep || (n.macroSweepDir !== 1 && n.macroSweepDir !== -1)) continue;
-            const flips = n.microFlipCount ?? lastRow.microFlipCount;
-            const mc = n.microPivotCount ?? lastRow.microPivotCount;
-            if (cfg.onlyZeroMicroFlips && flips !== 0) break;
-            if (cfg.onlyMicroAligned && !n.microAligned) break;
-
-            const sweepId = `${lastRow.timestamp}_${n.id}_${n.macroSweepDir}`;
-            if (this.lastAlertedSweepKeys.has(sweepId)) break;
-
-            const entryPrice = ds.length > 0 ? ds.data[(ds.length - 1) * 6 + 4] : n.price;
-            const stopDist = lastRow.atr14 * Math.max(0.1, cfg.slAtrMult);
-            const slPrice = n.macroSweepDir === 1 ? entryPrice - stopDist : entryPrice + stopDist;
-            const tpPrice = n.macroSweepDir === 1
-                ? entryPrice + stopDist * Math.max(0.1, cfg.tpRMult)
-                : entryPrice - stopDist * Math.max(0.1, cfg.tpRMult);
-
-            this.lastAlertedSweepKeys.add(sweepId);
-            if (this.lastAlertedSweepKeys.size > 500) {
-                const oldest = this.lastAlertedSweepKeys.values().next().value;
-                if (oldest !== undefined) this.lastAlertedSweepKeys.delete(oldest);
-            }
-
+            this.recordAlertedSweepKey(t.sweepId);
             alertManager.triggerStrictCBCWaveSweepAlert({
-                sweepId,
+                sweepId: t.sweepId,
                 symbol: this.currentSymbol || 'BTCUSDT',
-                dir: n.macroSweepDir,
-                waveLabel: n.label,
-                entryPrice,
-                slPrice,
-                tpPrice,
-                sessionTag: getUtcSessionTag(lastRow.timestamp),
-                microPivotCount: mc,
-                microFlipCount: flips
+                dir: t.dir,
+                waveLabel: t.waveLabel,
+                entryPrice: t.entryPrice,
+                slPrice: t.slPrice,
+                tpPrice: t.tpPrice,
+                sessionTag: t.sessionTag,
+                microPivotCount: t.microPivotCount,
+                microFlipCount: t.microFlipCount,
+                isGolden: t.isGolden,
+                vcsRatio360: t.vcsRatio360
             });
-            break;
         }
     }
 
@@ -2937,6 +3070,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             RANGE_BULL: this.resolveThemeColor('rangeBullColor', '#15803D', '#2E7D32', '#15803D', '#4ADE80', isDark, 0.85),
             RANGE_BEAR: this.resolveThemeColor('rangeBearColor', '#475569', '#607D8B', '#475569', '#94A3B8', isDark, 0.85),
             SWEEP: this.resolveThemeColor('sweepColor', '#C2410C', '#FF6D00', '#C2410C', '#FB923C', isDark, 1.0),
+            GOLDEN: this.resolveThemeColor('goldenTradeColor', '#D97706', '#D97706', '#D97706', '#F59E0B', isDark, 1.0),
             TP: isDark ? 0x2dd4bf : 0x0f766e,
             SL: isDark ? 0xf87171 : 0xb91c1c,
             BE: isDark ? 0x38bdf8 : 0x0369a1,
@@ -2989,10 +3123,24 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         const sweepLabelMode: StrictCBCSweepLabelMode = rawRenderSweep === 'Off'
             ? 'Off'
             : 'Continue + Prefix (U, S V, W)';
-        const labelFontSize = Math.min(28, Math.max(9, Math.round(this.getParam<number>('labelFontSize', 13))));
-        const microFontSize = Math.max(9, labelFontSize - 2);
-        const extFontSize = Math.max(9, labelFontSize - 3);
-        const tagFontSize = Math.max(9, Math.min(12, labelFontSize - 2));
+        const legacyLabelSizeRaw = this.params.find(p => p.id === 'labelFontSize')?.value;
+        const legacyLabelSize = typeof legacyLabelSizeRaw === 'number' && Number.isFinite(legacyLabelSizeRaw)
+            ? legacyLabelSizeRaw
+            : null;
+        const macroFontSize = Math.min(28, Math.max(9, Math.round(
+            this.getParam<number>('macroFontSize', legacyLabelSize ?? 13)
+        )));
+        const microFontSize = Math.min(24, Math.max(8, Math.round(
+            this.getParam<number>('microFontSize', legacyLabelSize !== null ? Math.max(8, legacyLabelSize - 2) : 11)
+        )));
+        const fib50FontSize = Math.min(20, Math.max(8, Math.round(
+            this.getParam<number>('fib50FontSize', legacyLabelSize !== null ? Math.max(8, Math.min(12, legacyLabelSize - 2)) : 10)
+        )));
+        const tradeFontSize = Math.min(20, Math.max(8, Math.round(
+            this.getParam<number>('tradeFontSize', legacyLabelSize !== null ? Math.max(8, Math.min(12, legacyLabelSize - 2)) : 10)
+        )));
+        const extFontSize = Math.max(8, macroFontSize - 3);
+        const decisionBadgeMode = this.getParam<StrictCBCDecisionBadgeMode>('decisionBadgeMode', 'Hide on Micro (a,b..)');
 
         const modeColorMap: Record<StrictCBCWaveMode, { color: number; alpha: number }> = {
             TREND_BULL: palette.TREND_BULL,
@@ -3141,12 +3289,16 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             }
         }
 
-        // 5) Active & History MACRO_SWEEP Trade Brackets (softer fills, theme-aware GPU & Canvas fallback)
+        // 5) Active & History MACRO_SWEEP Trade Brackets (Golden highlight + dimmer non-Golden on All 24h)
         const showActiveTrades = this.getParam<boolean>('showActiveTrades', true);
         const showHistoryTrades = this.getParam<boolean>('showHistoryTrades', true);
+        const highlightGolden = this.getParam<boolean>('highlightGoldenTrades', true);
+        const rawSessionFilter = this.getParam<string>('sweepSessionFilter', 'LDN+OVLP (07-16 UTC)');
+        const dimNonGolden = highlightGolden && rawSessionFilter === 'All 24h';
         const tpClrHex = palette.TP;
         const slClrHex = palette.SL;
         const beClrHex = palette.BE;
+        const goldenClrHex = palette.GOLDEN.color;
         const invAmberClr = palette.INV;
         const dsLenRender = r.dataStore.length;
         const activeRightBar = Math.max(0, dsLenRender - 1) + 6;
@@ -3158,28 +3310,31 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             if (neededFloats > this.gpuTradeData.length) {
                 this.gpuTradeData = new Float32Array(Math.max(neededFloats, 2048));
             }
-            const key = `${this.lastSyncedLength}_${this.lastSyncedRev}_${isDark ? 1 : 0}_${showActiveTrades ? 1 : 0}_${showHistoryTrades ? 1 : 0}_${this.activeTrades.length}_${this.historyTrades.length}_${activeRightBar}`;
+            const key = `${this.lastSyncedLength}_${this.lastSyncedRev}_${isDark ? 1 : 0}_${showActiveTrades ? 1 : 0}_${showHistoryTrades ? 1 : 0}_${highlightGolden ? 1 : 0}_${goldenClrHex}_${rawSessionFilter}_${this.activeTrades.length}_${this.historyTrades.length}_${activeRightBar}`;
             if (key !== this.gpuTradeKey) {
                 const toRGB = (hex: number) => [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255] as const;
                 const [bR, bG, bB] = toRGB(tpClrHex);
                 const [rR, rG, rB] = toRGB(slClrHex);
                 const [cR, cG, cB] = toRGB(beClrHex);
+                const [gR, gG, gB] = toRGB(goldenClrHex);
                 let idx = 0;
 
                 if (showHistoryTrades) {
                     for (let i = 0; i < this.historyTrades.length; i++) {
                         const ht = this.historyTrades[i];
+                        const isGold = highlightGolden && ht.isGolden;
+                        const alphaScale = dimNonGolden && !ht.isGolden ? 0.60 : 1.0;
                         const tpHit = ht.status === 'TP_HIT';
                         const offTp = idx * 12;
                         this.gpuTradeData[offTp] = ht.entryBar;
                         this.gpuTradeData[offTp + 1] = ht.exitBarIndex;
                         this.gpuTradeData[offTp + 2] = Math.max(ht.entryPrice, ht.tpPrice);
                         this.gpuTradeData[offTp + 3] = Math.min(ht.entryPrice, ht.tpPrice);
-                        this.gpuTradeData[offTp + 4] = bR;
-                        this.gpuTradeData[offTp + 5] = bG;
-                        this.gpuTradeData[offTp + 6] = bB;
-                        this.gpuTradeData[offTp + 7] = tpHit ? 0.08 : 0.03;
-                        this.gpuTradeData[offTp + 8] = tpHit ? 0.35 : 0.20;
+                        this.gpuTradeData[offTp + 4] = isGold ? gR : bR;
+                        this.gpuTradeData[offTp + 5] = isGold ? gG : bG;
+                        this.gpuTradeData[offTp + 6] = isGold ? gB : bB;
+                        this.gpuTradeData[offTp + 7] = (tpHit ? (isGold ? 0.11 : 0.08) : (isGold ? 0.05 : 0.03)) * alphaScale;
+                        this.gpuTradeData[offTp + 8] = (tpHit ? (isGold ? 0.55 : 0.35) : (isGold ? 0.35 : 0.20)) * alphaScale;
                         this.gpuTradeData[offTp + 9] = 1.0;
                         this.gpuTradeData[offTp + 10] = 1.0;
                         this.gpuTradeData[offTp + 11] = 0;
@@ -3196,8 +3351,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         this.gpuTradeData[offSl + 4] = isBe ? cR : rR;
                         this.gpuTradeData[offSl + 5] = isBe ? cG : rG;
                         this.gpuTradeData[offSl + 6] = isBe ? cB : rB;
-                        this.gpuTradeData[offSl + 7] = (slHit || isBe) ? 0.08 : 0.03;
-                        this.gpuTradeData[offSl + 8] = (slHit || isBe) ? 0.35 : 0.20;
+                        this.gpuTradeData[offSl + 7] = ((slHit || isBe) ? 0.08 : 0.03) * alphaScale;
+                        this.gpuTradeData[offSl + 8] = ((slHit || isBe) ? (isGold ? 0.45 : 0.35) : 0.20) * alphaScale;
                         this.gpuTradeData[offSl + 9] = 1.0;
                         this.gpuTradeData[offSl + 10] = 1.0;
                         this.gpuTradeData[offSl + 11] = 0;
@@ -3208,18 +3363,21 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 if (showActiveTrades) {
                     for (let i = 0; i < this.activeTrades.length; i++) {
                         const at = this.activeTrades[i];
-                        const fillA = at.isPendingEntry ? 0.06 : 0.10;
+                        const isGold = highlightGolden && at.isGolden;
+                        const alphaScale = dimNonGolden && !at.isGolden ? 0.60 : 1.0;
+                        const fillA = (at.isPendingEntry ? 0.06 : (isGold ? 0.13 : 0.10)) * alphaScale;
+                        const borderA = (isGold ? 0.55 : 0.35) * alphaScale;
                         const dashed = at.isPendingEntry ? 1.0 : 0.0;
                         const offTp = idx * 12;
                         this.gpuTradeData[offTp] = at.entryBar;
                         this.gpuTradeData[offTp + 1] = activeRightBar;
                         this.gpuTradeData[offTp + 2] = Math.max(at.entryPrice, at.tpPrice);
                         this.gpuTradeData[offTp + 3] = Math.min(at.entryPrice, at.tpPrice);
-                        this.gpuTradeData[offTp + 4] = bR;
-                        this.gpuTradeData[offTp + 5] = bG;
-                        this.gpuTradeData[offTp + 6] = bB;
+                        this.gpuTradeData[offTp + 4] = isGold ? gR : bR;
+                        this.gpuTradeData[offTp + 5] = isGold ? gG : bG;
+                        this.gpuTradeData[offTp + 6] = isGold ? gB : bB;
                         this.gpuTradeData[offTp + 7] = fillA;
-                        this.gpuTradeData[offTp + 8] = 0.35;
+                        this.gpuTradeData[offTp + 8] = borderA;
                         this.gpuTradeData[offTp + 9] = 1.0;
                         this.gpuTradeData[offTp + 10] = dashed;
                         this.gpuTradeData[offTp + 11] = 0;
@@ -3234,8 +3392,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         this.gpuTradeData[offSl + 4] = at.beArmed ? cR : rR;
                         this.gpuTradeData[offSl + 5] = at.beArmed ? cG : rG;
                         this.gpuTradeData[offSl + 6] = at.beArmed ? cB : rB;
-                        this.gpuTradeData[offSl + 7] = fillA;
-                        this.gpuTradeData[offSl + 8] = 0.35;
+                        this.gpuTradeData[offSl + 7] = (at.isPendingEntry ? 0.06 : 0.10) * alphaScale;
+                        this.gpuTradeData[offSl + 8] = (isGold ? 0.45 : 0.35) * alphaScale;
                         this.gpuTradeData[offSl + 9] = 1.0;
                         this.gpuTradeData[offSl + 10] = dashed;
                         this.gpuTradeData[offSl + 11] = 0;
@@ -3258,6 +3416,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 if (Math.max(xEntry, xExit) < minX || Math.min(xEntry, xExit) > maxX) continue;
                 const yEntry = r.priceToY(ht.entryPrice);
                 const yExit = r.priceToY(ht.exitPrice);
+                const isGold = highlightGolden && ht.isGolden;
+                const alphaScale = dimNonGolden && !ht.isGolden ? 0.60 : 1.0;
 
                 if (!useGpu) {
                     const yTp = r.priceToY(ht.tpPrice);
@@ -3267,28 +3427,33 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     const tpHit = ht.status === 'TP_HIT';
                     const slHit = ht.status === 'SL_HIT';
                     const isBe = ht.status === 'BE_HIT';
+                    const tpBoxClr = isGold ? goldenClrHex : tpClrHex;
 
                     g.beginPath();
                     g.rect(boxX, Math.min(yEntry, yTp), boxW, Math.max(1, Math.abs(yTp - yEntry)));
-                    g.fill({ color: tpClrHex, alpha: tpHit ? 0.08 : 0.03 });
-                    g.stroke({ color: tpClrHex, width: 1.0, alpha: tpHit ? 0.35 : 0.20 });
+                    g.fill({ color: tpBoxClr, alpha: (tpHit ? (isGold ? 0.11 : 0.08) : (isGold ? 0.05 : 0.03)) * alphaScale });
+                    g.stroke({ color: tpBoxClr, width: isGold ? 1.25 : 1.0, alpha: (tpHit ? (isGold ? 0.55 : 0.35) : (isGold ? 0.35 : 0.20)) * alphaScale });
 
                     const slBoxClr = isBe ? beClrHex : slClrHex;
                     g.beginPath();
                     g.rect(boxX, Math.min(yEntry, ySl), boxW, Math.max(1, Math.abs(ySl - yEntry)));
-                    g.fill({ color: slBoxClr, alpha: (slHit || isBe) ? 0.08 : 0.03 });
-                    g.stroke({ color: slBoxClr, width: 1.0, alpha: (slHit || isBe) ? 0.35 : 0.20 });
+                    g.fill({ color: slBoxClr, alpha: ((slHit || isBe) ? 0.08 : 0.03) * alphaScale });
+                    g.stroke({ color: slBoxClr, width: 1.0, alpha: ((slHit || isBe) ? (isGold ? 0.45 : 0.35) : 0.20) * alphaScale });
                 }
 
-                const connClr = ht.status === 'TP_HIT'
-                    ? tpClrHex
-                    : ht.status === 'SL_HIT'
-                        ? slClrHex
-                        : ht.status === 'BE_HIT'
-                            ? beClrHex
-                            : ht.status === 'INV_PIVOT_EXIT'
-                                ? invAmberClr
-                                : palette.GAP;
+                const connClr = isGold && ht.status === 'TP_HIT'
+                    ? goldenClrHex
+                    : ht.status === 'TP_HIT'
+                        ? tpClrHex
+                        : ht.status === 'SL_HIT'
+                            ? slClrHex
+                            : ht.status === 'BE_HIT'
+                                ? beClrHex
+                                : isGold
+                                    ? goldenClrHex
+                                    : ht.status === 'INV_PIVOT_EXIT'
+                                        ? invAmberClr
+                                        : palette.GAP;
                 const dist = Math.hypot(xExit - xEntry, yExit - yEntry);
                 const steps = Math.max(1, Math.floor(dist / 6));
                 g.beginPath();
@@ -3298,7 +3463,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     g.moveTo(xEntry + (xExit - xEntry) * t0, yEntry + (yExit - yEntry) * t0)
                         .lineTo(xEntry + (xExit - xEntry) * t1, yEntry + (yExit - yEntry) * t1);
                 }
-                g.stroke({ color: connClr, width: 1.0, alpha: 0.55 });
+                g.stroke({ color: connClr, width: isGold ? 1.25 : 1.0, alpha: (isGold ? 0.72 : 0.55) * alphaScale });
             }
         }
 
@@ -3312,29 +3477,32 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const yEntry = r.priceToY(at.entryPrice);
                 const yTp = r.priceToY(at.tpPrice);
                 const ySl = r.priceToY(at.beArmed ? at.bePrice : at.slPrice);
+                const isGold = highlightGolden && at.isGolden;
+                const alphaScale = dimNonGolden && !at.isGolden ? 0.60 : 1.0;
 
                 if (!useGpu) {
-                    const fillA = at.isPendingEntry ? 0.06 : 0.10;
+                    const fillA = (at.isPendingEntry ? 0.06 : (isGold ? 0.13 : 0.10)) * alphaScale;
+                    const tpBoxClr = isGold ? goldenClrHex : tpClrHex;
                     g.beginPath();
                     g.rect(x1, Math.min(yEntry, yTp), x2 - x1, Math.max(1, Math.abs(yTp - yEntry)));
-                    g.fill({ color: tpClrHex, alpha: fillA });
-                    g.stroke({ color: tpClrHex, width: 1.0, alpha: 0.35 });
+                    g.fill({ color: tpBoxClr, alpha: fillA });
+                    g.stroke({ color: tpBoxClr, width: isGold ? 1.25 : 1.0, alpha: (isGold ? 0.55 : 0.35) * alphaScale });
 
                     const slBoxClr = at.beArmed ? beClrHex : slClrHex;
                     g.beginPath();
                     g.rect(x1, Math.min(yEntry, ySl), x2 - x1, Math.max(1, Math.abs(ySl - yEntry)));
-                    g.fill({ color: slBoxClr, alpha: fillA });
-                    g.stroke({ color: slBoxClr, width: 1.0, alpha: 0.35 });
+                    g.fill({ color: slBoxClr, alpha: (at.isPendingEntry ? 0.06 : 0.10) * alphaScale });
+                    g.stroke({ color: slBoxClr, width: 1.0, alpha: (isGold ? 0.45 : 0.35) * alphaScale });
                 }
 
                 g.beginPath();
                 if (drawDashedHorizontalLine(g, x1, x2, yEntry, 4, 3)) {
-                    g.stroke({ color: palette.ENTRY_LINE, width: 1.0, alpha: 0.72 });
+                    g.stroke({ color: isGold ? goldenClrHex : palette.ENTRY_LINE, width: isGold ? 1.2 : 1.0, alpha: (isGold ? 0.85 : 0.72) * alphaScale });
                 }
                 if (at.beArmed) {
                     g.beginPath();
                     if (drawDashedHorizontalLine(g, x1, x2, ySl, 4, 2)) {
-                        g.stroke({ color: beClrHex, width: 1.25, alpha: 0.85 });
+                        g.stroke({ color: beClrHex, width: 1.25, alpha: 0.85 * alphaScale });
                     }
                 }
             }
@@ -3444,7 +3612,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const mainText = sweepRep ? sweepRep.label : n.label;
                 const mainColor = sweepRep ? sweepClr.color : modeColorMap[n.mode].color;
                 const mainY = isHigh ? py - baseWavePad : py + baseWavePad;
-                tryPlaceLabel(mainText, labelFontSize, mainColor, 1.0, px, mainY, 0.5, isHigh ? 1 : 0, true);
+                tryPlaceLabel(mainText, macroFontSize, mainColor, 1.0, px, mainY, 0.5, isHigh ? 1 : 0, true);
             }
 
             // 6b) Compact second-line macro extension sub-labels (de-collided)
@@ -3460,7 +3628,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     const py = r.priceToY(n.price);
                     const isHigh = n.type === 'high';
                     const mainY = isHigh ? py - baseWavePad : py + baseWavePad;
-                    const subY = isHigh ? mainY - labelFontSize - 1 : mainY + labelFontSize + 1;
+                    const subY = isHigh ? mainY - macroFontSize - 1 : mainY + macroFontSize + 1;
                     if (tryPlaceLabel(extSuffix, extFontSize, modeColorMap[n.mode].color, 0.72, px, subY, 0.5, isHigh ? 1 : 0, false)) {
                         extDrawnByNodeId.add(n.id);
                     }
@@ -3488,7 +3656,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
 
         // 6d) Secondary macroRef labels (-B / B) offset cleanly above/below wave label
         if (this.cachedMacroRefAnnotations.length > 0 && (showMacroRefLabels || sweepLabelMode !== 'Off')) {
-            const macroFontSize = Math.max(10, labelFontSize);
+            const refFontSize = Math.max(9, macroFontSize);
             const stackedByNodeId = new Map<number, number>();
             for (let i = 0; i < this.cachedMacroRefAnnotations.length; i++) {
                 const ref = this.cachedMacroRefAnnotations[i];
@@ -3502,11 +3670,11 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const stackCount = stackedByNodeId.get(ref.id) ?? 0;
                 stackedByNodeId.set(ref.id, stackCount + 1);
                 const extShift = extDrawnByNodeId.has(ref.id) ? extFontSize + 2 : 0;
-                const yOffset = baseWavePad + labelFontSize + 5 + extShift + stackCount * (macroFontSize + 3);
+                const yOffset = baseWavePad + macroFontSize + 5 + extShift + stackCount * (refFontSize + 3);
                 const y = isHigh ? py - yOffset : py + yOffset;
                 tryPlaceLabel(
                     ref.label,
-                    macroFontSize,
+                    refFontSize,
                     isSweep ? sweepClr.color : modeColorMap[ref.mode].color,
                     isSweep ? 0.95 : 0.85,
                     px,
@@ -3518,55 +3686,123 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             }
         }
 
-        // 6e) Compact PENDING range badge at top-right of active range box (clamped from price axis)
+        // 6e) 2-WAY ↕ decision badge (auto-hides on chart when microPivotCount >= 1 under 'Hide on Micro (a,b..)')
         if (this.activeRangeMeta) {
             const rm = this.activeRangeMeta;
-            const badgeText = `PENDING 48/52 · mc=${rm.microPivotCount} f=${rm.microFlipCount}`;
-            const estW = badgeText.length * tagFontSize * 0.58;
-            const xBadge = Math.min(screenW - 8, Math.max(estW + 8, r.getCandleCenterX(rm.endBar) + 16));
-            const baseY = Math.max(tagFontSize + 4, Math.min(chartH - 10, r.priceToY(rm.rangeTop) - 6));
-            if (!tryPlaceLabel(badgeText, tagFontSize, palette.PENDING, 0.95, xBadge, baseY, 1, 1, false)) {
-                const altY = Math.max(tagFontSize + 4, Math.min(chartH - 10, r.priceToY(rm.rangeBot) + tagFontSize + 6));
-                tryPlaceLabel(badgeText, tagFontSize, palette.PENDING, 0.95, xBadge, altY, 1, 0, false);
+            const showChartDecisionBadge =
+                decisionBadgeMode === 'Always in Range' ||
+                (decisionBadgeMode === 'Hide on Micro (a,b..)' && rm.microPivotCount === 0);
+            if (showChartDecisionBadge) {
+                const badgeText = `2-WAY ↕ 48/52 · mc=${rm.microPivotCount} f=${rm.microFlipCount}`;
+                const estW = badgeText.length * tradeFontSize * 0.58;
+                const xBadge = Math.min(screenW - 8, Math.max(estW + 8, r.getCandleCenterX(rm.endBar) + 16));
+                const baseY = Math.max(tradeFontSize + 4, Math.min(chartH - 10, r.priceToY(rm.rangeTop) - 6));
+                if (!tryPlaceLabel(badgeText, tradeFontSize, palette.PENDING, 0.95, xBadge, baseY, 1, 1, false)) {
+                    const altY = Math.max(tradeFontSize + 4, Math.min(chartH - 10, r.priceToY(rm.rangeBot) + tradeFontSize + 6));
+                    tryPlaceLabel(badgeText, tradeFontSize, palette.PENDING, 0.95, xBadge, altY, 1, 0, false);
+                }
             }
         }
 
-        // 6f) Active trade badge right-aligned cleanly inside chart bounds
+        const formatGoldenPrefix = (isGolden: boolean, vcsRatio360: number | null) => {
+            if (!highlightGolden || !isGolden) return '';
+            return vcsRatio360 !== null && vcsRatio360 >= 0.85 ? 'G★ ' : 'G ';
+        };
+
+        // 6f) Active trade badge right-aligned cleanly inside chart bounds + left-edge R:R labels
         if (showActiveTrades && this.activeTrades.length > 0) {
             for (let i = 0; i < this.activeTrades.length; i++) {
                 const at = this.activeTrades[i];
-                const xRight = Math.min(screenW - 8, r.getCandleCenterX(activeRightBar));
-                const yEntry = Math.max(10, Math.min(chartH - 10, r.priceToY(at.entryPrice)));
+                const isGold = highlightGolden && at.isGolden;
+                const alphaScale = dimNonGolden && !at.isGolden ? 0.60 : 1.0;
+                const xEntry = r.getCandleCenterX(at.entryBar);
+                const xRightRaw = r.getCandleCenterX(activeRightBar);
+                const xRight = Math.min(screenW - 8, xRightRaw);
+                const yEntryRaw = r.priceToY(at.entryPrice);
+                const yEntry = Math.max(10, Math.min(chartH - 10, yEntryRaw));
                 const side = at.dir === 1 ? 'LONG' : 'SHORT';
                 const uSign = at.unrealizedR >= 0 ? '+' : '';
+                const gPrefix = formatGoldenPrefix(at.isGolden, at.vcsRatio360);
                 const tag = at.isPendingEntry
-                    ? `PEND ${side}`
-                    : `LIVE ${side} ${uSign}${at.unrealizedR.toFixed(1)}R${at.beArmed ? ' (BE)' : ''}`;
-                const clr = at.beArmed ? beClrHex : (at.dir === 1 ? tpClrHex : slClrHex);
-                tryPlaceLabel(tag, tagFontSize, clr, 0.95, xRight, yEntry - 2, 1, 1, true);
+                    ? `${gPrefix}PEND ${side}`
+                    : `${gPrefix}LIVE ${side} ${uSign}${at.unrealizedR.toFixed(1)}R${at.beArmed ? ' (BE)' : ''}`;
+                const clr = isGold
+                    ? goldenClrHex
+                    : at.beArmed
+                        ? beClrHex
+                        : (at.dir === 1 ? tpClrHex : slClrHex);
+                tryPlaceLabel(tag, tradeFontSize, clr, 0.95 * alphaScale, xRight, yEntry - 2, 1, 1, true);
+
+                // Left-edge R:R labels on active trade rectangle box
+                if (barSpacing >= 3) {
+                    const yTp = r.priceToY(at.tpPrice);
+                    const ySl = r.priceToY(at.beArmed ? at.bePrice : at.slPrice);
+                    const xLeft = Math.max(4, Math.min(xEntry, xRightRaw) + 3);
+                    if (xLeft < screenW - 12 && Math.max(xEntry, xRightRaw) > 4) {
+                        const tpR = at.stopDist > 0 ? Math.abs(at.tpPrice - at.entryPrice) / at.stopDist : 0;
+                        const tpLabel = `TP +${tpR.toFixed(1)}R`;
+                        const slLabel = at.beArmed ? 'BE' : 'SL -1.0R';
+                        const tpClr = isGold ? goldenClrHex : tpClrHex;
+                        const slClr = at.beArmed ? beClrHex : slClrHex;
+                        if (Math.abs(yTp - yEntryRaw) >= tradeFontSize + 2) {
+                            const tpY = at.dir === 1 ? Math.max(2, yTp + 2) : Math.min(chartH - 2, yTp - 2);
+                            tryPlaceLabel(tpLabel, tradeFontSize, tpClr, 0.92 * alphaScale, xLeft, tpY, 0, at.dir === 1 ? 0 : 1, false);
+                        }
+                        if (Math.abs(ySl - yEntryRaw) >= tradeFontSize + 2) {
+                            const slY = at.dir === 1 ? Math.min(chartH - 2, ySl - 2) : Math.max(2, ySl + 2);
+                            tryPlaceLabel(slLabel, tradeFontSize, slClr, 0.92 * alphaScale, xLeft, slY, 0, at.dir === 1 ? 1 : 0, false);
+                        }
+                    }
+                }
             }
         }
 
-        // 6g) Locked 50% fib label (de-collided)
+        // 6g) Locked 50% fib label (uses dedicated fib50FontSize, de-collided)
         if (fibLabelAnchor) {
             const p = fibLabelAnchor.price;
             const text = `${fibLabelAnchor.text} ${p >= 10 ? p.toFixed(2) : p.toPrecision(5)}`;
             const x = Math.min(screenW - 8, fibLabelAnchor.x + 4);
-            const estW = text.length * tagFontSize * 0.58;
+            const estW = text.length * fib50FontSize * 0.58;
             const anchorX = x + estW > screenW - 6 ? 1 : 0;
             const finalX = anchorX === 1 ? screenW - 8 : x;
-            tryPlaceLabel(text, tagFontSize, palette.FIB50, 0.85, finalX, fibLabelAnchor.y, anchorX, 0.5, false);
+            tryPlaceLabel(text, fib50FontSize, palette.FIB50, 0.85, finalX, fibLabelAnchor.y, anchorX, 0.5, false);
         }
 
-        // 6h) Compact history trade outcome tags centered vertically inside hit trade box (zoom-culled & de-collided)
+        // 6h) History trade left-edge R:R labels + right-edge outcome tags (zoom-culled & de-collided)
         if (showHistoryTrades && drawHistoryTags && this.historyTrades.length > 0) {
             for (let i = 0; i < this.historyTrades.length; i++) {
                 const ht = this.historyTrades[i];
+                const xEntry = r.getCandleCenterX(ht.entryBar);
                 const xExit = r.getCandleCenterX(ht.exitBarIndex);
-                if (xExit < minX || xExit > maxX) continue;
+                if (Math.max(xEntry, xExit) < minX || Math.min(xEntry, xExit) > maxX) continue;
+                const isGold = highlightGolden && ht.isGolden;
+                const alphaScale = dimNonGolden && !ht.isGolden ? 0.60 : 1.0;
                 const yEntry = r.priceToY(ht.entryPrice);
                 const yTp = r.priceToY(ht.tpPrice);
                 const ySl = r.priceToY(ht.beArmed ? ht.bePrice : ht.slPrice);
+
+                // Left-edge R:R labels
+                const xLeft = Math.max(4, Math.min(xEntry, xExit) + 3);
+                if (xLeft < screenW - 12) {
+                    const tpR = ht.stopDist > 0 ? Math.abs(ht.tpPrice - ht.entryPrice) / ht.stopDist : 0;
+                    const tpLabel = ht.status === 'TP_HIT'
+                        ? `TP +${ht.realizedR.toFixed(2)}R`
+                        : `TP +${tpR.toFixed(1)}R`;
+                    const slLabel = ht.beArmed ? 'BE' : 'SL -1.0R';
+                    const tpClr = isGold ? goldenClrHex : tpClrHex;
+                    const slClr = ht.beArmed ? beClrHex : slClrHex;
+                    if (Math.abs(yTp - yEntry) >= tradeFontSize + 2) {
+                        const tpY = ht.dir === 1 ? Math.max(2, yTp + 2) : Math.min(chartH - 2, yTp - 2);
+                        tryPlaceLabel(tpLabel, tradeFontSize, tpClr, 0.88 * alphaScale, xLeft, tpY, 0, ht.dir === 1 ? 0 : 1, false);
+                    }
+                    if (Math.abs(ySl - yEntry) >= tradeFontSize + 2) {
+                        const slY = ht.dir === 1 ? Math.min(chartH - 2, ySl - 2) : Math.max(2, ySl + 2);
+                        tryPlaceLabel(slLabel, tradeFontSize, slClr, 0.88 * alphaScale, xLeft, slY, 0, ht.dir === 1 ? 1 : 0, false);
+                    }
+                }
+
+                // Right-edge concise hit outcome tag inside hit box
+                if (xExit < minX || xExit > maxX) continue;
                 const yTarget = ht.status === 'TP_HIT' ? yTp : ySl;
                 const boxTop = Math.min(yEntry, yTarget);
                 const boxBot = Math.max(yEntry, yTarget);
@@ -3576,26 +3812,29 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const yClamped = Math.max(10, Math.min(chartH - 10, yCenter));
 
                 const sign = ht.realizedR >= 0 ? '+' : '';
+                const gPrefix = formatGoldenPrefix(ht.isGolden, ht.vcsRatio360);
                 const outcomeText = ht.status === 'TP_HIT'
-                    ? `${sign}${ht.realizedR.toFixed(2)}R`
+                    ? `${gPrefix}${sign}${ht.realizedR.toFixed(2)}R`
                     : ht.status === 'BE_HIT'
-                        ? (Math.abs(ht.realizedR) < 0.005 ? 'BE' : `BE ${sign}${ht.realizedR.toFixed(2)}R`)
+                        ? (Math.abs(ht.realizedR) < 0.005 ? `${gPrefix}BE` : `${gPrefix}BE ${sign}${ht.realizedR.toFixed(2)}R`)
                         : ht.status === 'SL_HIT'
-                            ? `${sign}${ht.realizedR.toFixed(2)}R`
+                            ? `${gPrefix}${sign}${ht.realizedR.toFixed(2)}R`
                             : ht.status === 'INV_PIVOT_EXIT'
-                                ? `INV ${sign}${ht.realizedR.toFixed(1)}R`
-                                : `GAP ${sign}${ht.realizedR.toFixed(1)}R`;
-                const connClr = ht.status === 'TP_HIT'
-                    ? tpClrHex
-                    : ht.status === 'SL_HIT'
-                        ? slClrHex
-                        : ht.status === 'BE_HIT'
-                            ? beClrHex
-                            : ht.status === 'INV_PIVOT_EXIT'
-                                ? invAmberClr
-                                : palette.GAP;
+                                ? `${gPrefix}INV ${sign}${ht.realizedR.toFixed(1)}R`
+                                : `${gPrefix}GAP ${sign}${ht.realizedR.toFixed(1)}R`;
+                const connClr = isGold
+                    ? goldenClrHex
+                    : ht.status === 'TP_HIT'
+                        ? tpClrHex
+                        : ht.status === 'SL_HIT'
+                            ? slClrHex
+                            : ht.status === 'BE_HIT'
+                                ? beClrHex
+                                : ht.status === 'INV_PIVOT_EXIT'
+                                    ? invAmberClr
+                                    : palette.GAP;
                 const xTag = Math.max(24, Math.min(screenW - 8, xExit - 4));
-                tryPlaceLabel(outcomeText, tagFontSize, connClr, 0.92, xTag, yClamped, 1, 0.5, false);
+                tryPlaceLabel(outcomeText, tradeFontSize, connClr, 0.92 * alphaScale, xTag, yClamped, 1, 0.5, false);
             }
         }
 
@@ -3637,9 +3876,12 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     : mode === 'RANGE_BEAR'
                         ? 'rBEAR'
                         : 'INIT';
+        const decisionBadgeMode = this.getParam<StrictCBCDecisionBadgeMode>('decisionBadgeMode', 'Hide on Micro (a,b..)');
         const parts: string[] = [`${waveLabel} (${shortMode})`];
         if (inRange) {
-            parts.push(`PENDING 48/52 mc=${mc} f=${flips}`);
+            if (decisionBadgeMode !== 'Off') {
+                parts.push(`2-WAY ↕ 48/52 mc=${mc} f=${flips}`);
+            }
         } else if (resState === 'CONFIRMED_SWEEP') {
             parts.push('SWEEP');
         } else if (resState === 'CONFIRMED_CONT') {
@@ -3696,6 +3938,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.prevLegFib50s.fill(NaN);
         this.macroExtRatios.fill(NaN);
         this.macroExtZoneCodes.fill(EXT_ZONE_NONE);
+        this.vcsRatio360s.fill(NaN);
+        this.dirEff10s.fill(NaN);
         this.waveLabelsByBar = [];
         this.hideLabels();
         super.reset();
@@ -3728,6 +3972,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.prevLegFib50s = new Float64Array(0);
         this.macroExtRatios = new Float64Array(0);
         this.macroExtZoneCodes = new Int8Array(0);
+        this.vcsRatio360s = new Float64Array(0);
+        this.dirEff10s = new Float64Array(0);
         this.waveLabelsByBar = [];
         if (this.labelContainer) {
             if (this.labelContainer.parent) {
