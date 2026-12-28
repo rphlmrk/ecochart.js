@@ -471,7 +471,14 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         assert(ind.getParam<number>('microFontSize', 0) === 11, 'microFontSize default 11');
         assert(ind.getParam<number>('fib50FontSize', 0) === 10, 'fib50FontSize default 10');
         assert(ind.getParam<number>('tradeFontSize', 0) === 10, 'tradeFontSize default 10');
-        assert(ind.getParam<string>('decisionBadgeMode', '') === 'Hide on Micro (a,b..)', 'decisionBadgeMode default');
+        assert(ind.getParam<string>('decisionBadgeMode', '') === 'Right-Side Offset', 'decisionBadgeMode default');
+        const badgeParam = ind.params.find(p => p.id === 'decisionBadgeMode');
+        assert(
+            badgeParam !== undefined &&
+            Array.isArray(badgeParam.options) &&
+            badgeParam.options.join('|') === 'Right-Side Offset|Always in Range|Hide on Micro (a,b..)|Legend Only|Off',
+            'decisionBadgeMode options match spec'
+        );
 
         // Non-1m stepBar must keep vcsRatio360 === null even after 365 bars
         const cfg5m = { ...ind.createConfig(), baseIntervalMs: 300_000, zoneIntervalMs: 300_000, expectedBarsPerBucket: 1, isHTF: false };
@@ -503,7 +510,7 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         assert(vcsAt359 === null, '1m vcsRatio360 is null before 360 unbroken prior bars');
         assert(vcsAt360 !== null && vcsAt360 !== undefined && vcsAt360 > 1.0, `1m vcsRatio360 should be valid > 1.0 at bar 360; got ${vcsAt360}`);
 
-        // Verify 2-WAY ↕ wording (never PENDING 48/52) when inRange
+        // Verify 2-WAY ↕ wording (never PENDING 48/52) when inRange + VCS: N/A (1m only) on non-1m
         const dsRange = new DataStore();
         const rangeBars: Array<[number, number, number, number, number, number]> = [];
         for (let i = 0; i < 20; i++) {
@@ -515,6 +522,16 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         (ind as any).inRangeFlags[19] = 1;
         const val = ind.getValueAt(19, dsRange, false, 0x334155);
         assert(val.valueStr.includes('2-WAY ↕ 48/52') && !val.valueStr.includes('PENDING 48/52'), `Legend must use 2-WAY ↕ 48/52; got ${val.valueStr}`);
+        assert(!val.valueStr.includes('N/A (1m only)'), `1m legend must not show N/A (1m only); got ${val.valueStr}`);
+
+        const ds5m = new DataStore();
+        ds5m.interval = '5m';
+        ds5m.setAll(rangeBars.map((b, i) => [tGolden + i * 300_000, b[1], b[2], b[3], b[4], b[5]]));
+        ind.calculate(ds5m);
+        const val5 = ind.getValueAt(19, ds5m, false, 0x334155);
+        assert(val5.valueStr.includes('VCS: N/A (1m only)'), `Non-1m legend must show VCS: N/A (1m only); got ${val5.valueStr}`);
+        dsRange.interval = '1m';
+        ind.calculate(dsRange);
 
         // Verify calculate(ds) seeds dedup set and update(ds, false) does NOT re-alert seeded trades
         ind.setParam('enableSweepAlerts', true);

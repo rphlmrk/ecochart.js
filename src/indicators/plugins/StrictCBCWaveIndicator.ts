@@ -57,8 +57,9 @@ export type StrictCBCWaveTradeStatus =
     | 'GAP_RESET';
 
 export type StrictCBCDecisionBadgeMode =
-    | 'Hide on Micro (a,b..)'
+    | 'Right-Side Offset'
     | 'Always in Range'
+    | 'Hide on Micro (a,b..)'
     | 'Legend Only'
     | 'Off';
 
@@ -1959,8 +1960,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 id: 'decisionBadgeMode',
                 name: '2-Way Decision Badge Mode',
                 type: 'select',
-                value: 'Hide on Micro (a,b..)',
-                options: ['Hide on Micro (a,b..)', 'Always in Range', 'Legend Only', 'Off']
+                value: 'Right-Side Offset',
+                options: ['Right-Side Offset', 'Always in Range', 'Hide on Micro (a,b..)', 'Legend Only', 'Off']
             },
             { id: 'showActiveTrades', name: 'Show Active Trades', type: 'boolean', value: true },
             { id: 'showHistoryTrades', name: 'Show History Trades', type: 'boolean', value: true },
@@ -3140,7 +3141,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             this.getParam<number>('tradeFontSize', legacyLabelSize !== null ? Math.max(8, Math.min(12, legacyLabelSize - 2)) : 10)
         )));
         const extFontSize = Math.max(8, macroFontSize - 3);
-        const decisionBadgeMode = this.getParam<StrictCBCDecisionBadgeMode>('decisionBadgeMode', 'Hide on Micro (a,b..)');
+        const decisionBadgeMode = this.getParam<StrictCBCDecisionBadgeMode>('decisionBadgeMode', 'Right-Side Offset');
 
         const modeColorMap: Record<StrictCBCWaveMode, { color: number; alpha: number }> = {
             TREND_BULL: palette.TREND_BULL,
@@ -3221,11 +3222,12 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
 
             g.beginPath();
             let hasActive = false;
+            const activeRangeEndBar = Math.max(0, r.dataStore.length - 1) + 10;
             for (let i = 0; i < this.cachedRanges.length; i++) {
                 const seg = this.cachedRanges[i];
                 if (!seg.active) continue;
                 const x1 = Math.max(minX, r.getCandleCenterX(seg.startBar));
-                const x2 = Math.min(maxX, r.getCandleCenterX(seg.endBar) + 16);
+                const x2 = Math.min(screenW - 8, r.getCandleCenterX(Math.max(seg.endBar, activeRangeEndBar)));
                 if (x2 <= x1) continue;
                 hasActive = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeTop), 5, 4) || hasActive;
                 hasActive = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeBot), 5, 4) || hasActive;
@@ -3686,20 +3688,41 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             }
         }
 
-        // 6e) 2-WAY ↕ decision badge (auto-hides on chart when microPivotCount >= 1 under 'Hide on Micro (a,b..)')
+        // 6e) 2-WAY ↕ decision badge (Right-Side Offset keeps it right of live candles away from micro letters & price scale)
         if (this.activeRangeMeta) {
             const rm = this.activeRangeMeta;
             const showChartDecisionBadge =
+                decisionBadgeMode === 'Right-Side Offset' ||
                 decisionBadgeMode === 'Always in Range' ||
                 (decisionBadgeMode === 'Hide on Micro (a,b..)' && rm.microPivotCount === 0);
             if (showChartDecisionBadge) {
                 const badgeText = `2-WAY ↕ 48/52 · mc=${rm.microPivotCount} f=${rm.microFlipCount}`;
                 const estW = badgeText.length * tradeFontSize * 0.58;
-                const xBadge = Math.min(screenW - 8, Math.max(estW + 8, r.getCandleCenterX(rm.endBar) + 16));
-                const baseY = Math.max(tradeFontSize + 4, Math.min(chartH - 10, r.priceToY(rm.rangeTop) - 6));
-                if (!tryPlaceLabel(badgeText, tradeFontSize, palette.PENDING, 0.95, xBadge, baseY, 1, 1, false)) {
-                    const altY = Math.max(tradeFontSize + 4, Math.min(chartH - 10, r.priceToY(rm.rangeBot) + tradeFontSize + 6));
-                    tryPlaceLabel(badgeText, tradeFontSize, palette.PENDING, 0.95, xBadge, altY, 1, 0, false);
+                const yTop = r.priceToY(rm.rangeTop);
+                const yBot = r.priceToY(rm.rangeBot);
+                const minY = tradeFontSize + 4;
+                const maxY = chartH - 10;
+
+                if (decisionBadgeMode === 'Right-Side Offset') {
+                    const liveRightX = r.getCandleCenterX(Math.max(0, r.dataStore.length - 1)) + 14;
+                    const fitsRight = liveRightX + estW <= screenW - 8;
+                    const xBadge = fitsRight ? liveRightX : Math.max(estW + 8, screenW - 8);
+                    const anchorX = fitsRight ? 0 : 1;
+                    const yMid = Math.max(minY, Math.min(maxY, (yTop + yBot) * 0.5));
+                    const yTopClamp = Math.max(minY, Math.min(maxY, yTop - 6));
+                    if (!tryPlaceLabel(badgeText, tradeFontSize, palette.PENDING, 0.95, xBadge, yMid, anchorX, 0.5, false)) {
+                        if (!tryPlaceLabel(badgeText, tradeFontSize, palette.PENDING, 0.95, xBadge, yTopClamp, anchorX, 1, false)) {
+                            const yBotClamp = Math.max(minY, Math.min(maxY, yBot + tradeFontSize + 6));
+                            tryPlaceLabel(badgeText, tradeFontSize, palette.PENDING, 0.95, xBadge, yBotClamp, anchorX, 0, false);
+                        }
+                    }
+                } else {
+                    const xBadge = Math.min(screenW - 8, Math.max(estW + 8, r.getCandleCenterX(rm.endBar) + 16));
+                    const baseY = Math.max(minY, Math.min(maxY, yTop - 6));
+                    if (!tryPlaceLabel(badgeText, tradeFontSize, palette.PENDING, 0.95, xBadge, baseY, 1, 1, false)) {
+                        const altY = Math.max(minY, Math.min(maxY, yBot + tradeFontSize + 6));
+                        tryPlaceLabel(badgeText, tradeFontSize, palette.PENDING, 0.95, xBadge, altY, 1, 0, false);
+                    }
                 }
             }
         }
@@ -3876,7 +3899,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     : mode === 'RANGE_BEAR'
                         ? 'rBEAR'
                         : 'INIT';
-        const decisionBadgeMode = this.getParam<StrictCBCDecisionBadgeMode>('decisionBadgeMode', 'Hide on Micro (a,b..)');
+        const decisionBadgeMode = this.getParam<StrictCBCDecisionBadgeMode>('decisionBadgeMode', 'Right-Side Offset');
+        const baseIntervalMs = this.runtimeBaseIntervalMs ?? this.detectDataStoreIntervalMs(ds);
+        const vcs = this.vcsRatio360s[idx];
         const parts: string[] = [`${waveLabel} (${shortMode})`];
         if (inRange) {
             if (decisionBadgeMode !== 'Off') {
@@ -3894,6 +3919,11 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         }
         if (Number.isFinite(extRatio) && extRatio > 0 && extZone !== 'NONE' && !inRange) {
             parts.push(`Ext ${extRatio.toFixed(2)}`);
+        }
+        if (baseIntervalMs !== 60_000) {
+            parts.push('VCS: N/A (1m only)');
+        } else if (Number.isFinite(vcs)) {
+            parts.push(`VCS: ${vcs.toFixed(2)}`);
         }
         if (this.tradeSummary.totalTrades > 0 || this.activeTrades.length > 0) {
             const netSign = this.tradeSummary.totalNetR >= 0 ? '+' : '';
