@@ -2,7 +2,7 @@ import { BitmapText, Container, Graphics } from 'pixi.js';
 import type { DataStore } from '../../data/DataStore';
 import type { ChartRenderer } from '../../renderer/ChartRenderer';
 import { TimeframeResampler } from '../../data/TimeframeResampler';
-import { parseColor, parseColorAndAlpha, type IndicatorLayout } from '../Indicator';
+import { parseColorAndAlpha, type IndicatorLayout } from '../Indicator';
 import {
     CausalTeacherIndicator,
     type CausalTeacherBar,
@@ -316,9 +316,6 @@ const WAVE_MODE_TREND_BULL = 1;
 const WAVE_MODE_TREND_BEAR = 2;
 const WAVE_MODE_RANGE_BULL = 3;
 const WAVE_MODE_RANGE_BEAR = 4;
-
-const DEFAULT_HIGH_DIAMOND_COLOR = 0x2196f3; // blue
-const DEFAULT_LOW_DIAMOND_COLOR = 0x00bcd4;  // cyan fill w/ black outline
 
 const EXT_ZONE_NONE = 0;
 const EXT_ZONE_SUB = 1;
@@ -891,12 +888,12 @@ function formatMacroExtSuffix(
     const ratioStr = extRatio.toFixed(2);
     switch (format) {
         case 'Ratio Only':
-            return `(${ratioStr})`;
+            return ratioStr;
         case 'Zone Only':
-            return `(${shortZone})`;
+            return shortZone;
         case 'Ratio + Zone':
         default:
-            return `(${ratioStr} ${shortZone})`;
+            return `${ratioStr} ${shortZone}`;
     }
 }
 
@@ -1865,21 +1862,21 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             { id: 'showMacroRefLabels', name: 'Show Macro Ref Labels (-B / B)', type: 'boolean', value: true },
             { id: 'showRangeLines', name: 'Show Range Lines', type: 'boolean', value: true },
             { id: 'showFib50', name: 'Show 50% Prev Pivot Level', type: 'boolean', value: true },
-            { id: 'showConfirmDiamonds', name: 'Show Confirm Diamonds', type: 'boolean', value: true },
+            { id: 'showConfirmDiamonds', name: 'Show Confirm Diamonds', type: 'boolean', value: false },
             { id: 'showMacroExtensions', name: 'Show Macro Extensions', type: 'boolean', value: true },
             {
                 id: 'macroExtFormat',
                 name: 'Macro Extension Format',
                 type: 'select',
-                value: 'Ratio + Zone',
+                value: 'Ratio Only',
                 options: ['Ratio + Zone', 'Ratio Only', 'Zone Only']
             },
-            { id: 'bullTrendColor', name: 'Bull Trend Color (A,B,C)', type: 'color', value: '#B8860B' },
-            { id: 'bearTrendColor', name: 'Bear Trend Color (-A,-B,-C)', type: 'color', value: '#9C27B0' },
-            { id: 'rangeBullColor', name: 'Range Bull Color (a,b,c)', type: 'color', value: '#2E7D32' },
-            { id: 'rangeBearColor', name: 'Range Bear Color (-a,-b,-c)', type: 'color', value: '#607D8B' },
-            { id: 'sweepColor', name: 'Sweep Annotation Color', type: 'color', value: '#FF6D00' },
-            { id: 'labelFontSize', name: 'Label Font Size', type: 'number', value: 16, min: 10, max: 28, step: 1 },
+            { id: 'bullTrendColor', name: 'Bull Trend Color (A,B,C)', type: 'color', value: '#9A6700' },
+            { id: 'bearTrendColor', name: 'Bear Trend Color (-A,-B,-C)', type: 'color', value: '#7E22CE' },
+            { id: 'rangeBullColor', name: 'Range Bull Color (a,b,c)', type: 'color', value: '#15803D' },
+            { id: 'rangeBearColor', name: 'Range Bear Color (-a,-b,-c)', type: 'color', value: '#475569' },
+            { id: 'sweepColor', name: 'Sweep Annotation Color', type: 'color', value: '#C2410C' },
+            { id: 'labelFontSize', name: 'Label Font Size', type: 'number', value: 13, min: 9, max: 28, step: 1 },
             { id: 'showActiveTrades', name: 'Show Active Trades', type: 'boolean', value: true },
             { id: 'showHistoryTrades', name: 'Show History Trades', type: 'boolean', value: true },
             {
@@ -2911,17 +2908,48 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         }
         lbl.style.fontSize = fontSize;
         lbl.anchor.set(anchorX, anchorY);
+        lbl.alpha = 1.0;
         lbl.visible = true;
         return lbl;
     }
 
-    private getModeColor(mode: StrictCBCWaveMode): number {
-        switch (mode) {
-            case 'TREND_BULL': return parseColor(this.getParam<string>('bullTrendColor', '#B8860B'));
-            case 'TREND_BEAR': return parseColor(this.getParam<string>('bearTrendColor', '#9C27B0'));
-            case 'RANGE_BULL': return parseColor(this.getParam<string>('rangeBullColor', '#2E7D32'));
-            case 'RANGE_BEAR': return parseColor(this.getParam<string>('rangeBearColor', '#607D8B'));
+    private resolveThemeColor(
+        paramId: string,
+        defaultHex: string,
+        legacyHex: string,
+        lightHex: string,
+        darkHex: string,
+        isDark: boolean,
+        defaultAlpha = 1.0
+    ): { color: number; alpha: number } {
+        const raw = this.getParam<string>(paramId, defaultHex);
+        const norm = (raw || '').trim().toUpperCase();
+        if (!norm || norm === defaultHex.toUpperCase() || norm === legacyHex.toUpperCase()) {
+            return parseColorAndAlpha(isDark ? darkHex : lightHex, defaultAlpha);
         }
+        return parseColorAndAlpha(raw, defaultAlpha);
+    }
+
+    private getThemePalette(isDark: boolean) {
+        return {
+            TREND_BULL: this.resolveThemeColor('bullTrendColor', '#9A6700', '#B8860B', '#9A6700', '#E3B341', isDark, 1.0),
+            TREND_BEAR: this.resolveThemeColor('bearTrendColor', '#7E22CE', '#9C27B0', '#7E22CE', '#C084FC', isDark, 1.0),
+            RANGE_BULL: this.resolveThemeColor('rangeBullColor', '#15803D', '#2E7D32', '#15803D', '#4ADE80', isDark, 0.85),
+            RANGE_BEAR: this.resolveThemeColor('rangeBearColor', '#475569', '#607D8B', '#475569', '#94A3B8', isDark, 0.85),
+            SWEEP: this.resolveThemeColor('sweepColor', '#C2410C', '#FF6D00', '#C2410C', '#FB923C', isDark, 1.0),
+            TP: isDark ? 0x2dd4bf : 0x0f766e,
+            SL: isDark ? 0xf87171 : 0xb91c1c,
+            BE: isDark ? 0x38bdf8 : 0x0369a1,
+            PENDING: isDark ? 0xfbbf24 : 0xb45309,
+            INV: isDark ? 0xfbbf24 : 0xb45309,
+            GAP: isDark ? 0x94a3b8 : 0x64748b,
+            FIB50: isDark ? 0xfbbf24 : 0xb45309,
+            RANGE_LINE: isDark ? 0x94a3b8 : 0x64748b,
+            ENTRY_LINE: isDark ? 0xe2e8f0 : 0x334155,
+            DIAMOND_HIGH: isDark ? 0x60a5fa : 0x1d4ed8,
+            DIAMOND_LOW: isDark ? 0x22d3ee : 0x0e7490,
+            DIAMOND_STROKE: isDark ? 0x0f172a : 0x1e293b
+        };
     }
 
     public override render(r: ChartRenderer, layout: IndicatorLayout, g: Graphics): void {
@@ -2947,39 +2975,50 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             return;
         }
 
+        const isDark = Boolean((r as any).isDarkTheme ?? (r as any).isDark ?? false);
+        const palette = this.getThemePalette(isDark);
+
         const showWaveLabels = this.getParam<boolean>('showWaveLabels', true);
         const showMacroRefLabels = this.getParam<boolean>('showMacroRefLabels', true);
         const showRangeLines = this.getParam<boolean>('showRangeLines', true);
         const showFib50 = this.getParam<boolean>('showFib50', true);
-        const showConfirmDiamonds = this.getParam<boolean>('showConfirmDiamonds', true);
+        const showConfirmDiamonds = this.getParam<boolean>('showConfirmDiamonds', false);
         const showMacroExtensions = this.getParam<boolean>('showMacroExtensions', true);
-        const macroExtFormat = this.getParam<string>('macroExtFormat', 'Ratio + Zone');
+        const macroExtFormat = this.getParam<string>('macroExtFormat', 'Ratio Only');
         const rawRenderSweep = this.getParam<string>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
         const sweepLabelMode: StrictCBCSweepLabelMode = rawRenderSweep === 'Off'
             ? 'Off'
             : 'Continue + Prefix (U, S V, W)';
-        const labelFontSize = Math.min(28, Math.max(10, Math.round(this.getParam<number>('labelFontSize', 16))));
-
-        const bullTrend = parseColorAndAlpha(this.getParam<string>('bullTrendColor', '#B8860B'), 1.0);
-        const bearTrend = parseColorAndAlpha(this.getParam<string>('bearTrendColor', '#9C27B0'), 1.0);
-        const rangeBull = parseColorAndAlpha(this.getParam<string>('rangeBullColor', '#2E7D32'), 1.0);
-        const rangeBear = parseColorAndAlpha(this.getParam<string>('rangeBearColor', '#607D8B'), 1.0);
-        const sweepClr = parseColorAndAlpha(this.getParam<string>('sweepColor', '#FF6D00'), 1.0);
+        const labelFontSize = Math.min(28, Math.max(9, Math.round(this.getParam<number>('labelFontSize', 13))));
+        const microFontSize = Math.max(9, labelFontSize - 2);
+        const extFontSize = Math.max(9, labelFontSize - 3);
+        const tagFontSize = Math.max(9, Math.min(12, labelFontSize - 2));
 
         const modeColorMap: Record<StrictCBCWaveMode, { color: number; alpha: number }> = {
-            TREND_BULL: bullTrend,
-            TREND_BEAR: bearTrend,
-            RANGE_BULL: rangeBull,
-            RANGE_BEAR: rangeBear
+            TREND_BULL: palette.TREND_BULL,
+            TREND_BEAR: palette.TREND_BEAR,
+            RANGE_BULL: palette.RANGE_BULL,
+            RANGE_BEAR: palette.RANGE_BEAR
         };
+        const sweepClr = palette.SWEEP;
+
+        const barSpacing = r.dataStore.length >= 2
+            ? Math.abs(r.getCandleCenterX(1) - r.getCandleCenterX(0))
+            : 8;
+        const showMicroLabels = barSpacing >= 5;
+        const drawDiamonds = showConfirmDiamonds && barSpacing >= 5;
+        const drawExtSubLabels = showMacroExtensions && barSpacing >= 3;
+        const drawHistoryTags = barSpacing >= 3;
 
         const screenW = layout.chartWidth;
+        const chartH = layout.mainChartHeight;
         const minX = -60;
         const maxX = screenW + 60;
 
         // 1) Viewport-culled ZigZag legs grouped by destination wave mode color
         for (const mode of ['TREND_BULL', 'TREND_BEAR', 'RANGE_BULL', 'RANGE_BEAR'] as const) {
             const clr = modeColorMap[mode];
+            const isMacroMode = mode === 'TREND_BULL' || mode === 'TREND_BEAR';
             g.beginPath();
             let hasSeg = false;
             for (let i = 0; i < legs.length; i++) {
@@ -2993,7 +3032,11 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 hasSeg = true;
             }
             if (hasSeg) {
-                g.stroke({ color: clr.color, width: 2, alpha: clr.alpha });
+                g.stroke({
+                    color: clr.color,
+                    width: isMacroMode ? 1.5 : 1.25,
+                    alpha: isMacroMode ? 0.9 * clr.alpha : 0.65 * clr.alpha
+                });
             }
         }
 
@@ -3004,14 +3047,14 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             const x1 = r.getCandleCenterX(lastPivot.barIndex);
             const x2 = r.getCandleCenterX(this.activePivot.barIndex);
             if (!(Math.max(x1, x2) < minX || Math.min(x1, x2) > maxX)) {
-                const activeClr = lastNode ? modeColorMap[lastNode.mode] : bullTrend;
+                const activeClr = lastNode ? modeColorMap[lastNode.mode] : palette.TREND_BULL;
                 g.beginPath();
                 g.moveTo(x1, r.priceToY(lastPivot.price)).lineTo(x2, r.priceToY(this.activePivot.price));
-                g.stroke({ color: activeClr.color, width: 1.5, alpha: 0.55 });
+                g.stroke({ color: activeClr.color, width: 1.0, alpha: 0.45 });
             }
         }
 
-        // 2) Dashed rangeTop / rangeBot boundary lines
+        // 2) Minimalist dashed rangeTop / rangeBot boundary lines
         if (showRangeLines && this.cachedRanges.length > 0) {
             g.beginPath();
             let hasHist = false;
@@ -3021,11 +3064,11 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const x1 = Math.max(minX, r.getCandleCenterX(seg.startBar));
                 const x2 = Math.min(maxX, r.getCandleCenterX(seg.endBar));
                 if (x2 <= x1) continue;
-                hasHist = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeTop), 6, 4) || hasHist;
-                hasHist = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeBot), 6, 4) || hasHist;
+                hasHist = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeTop), 5, 4) || hasHist;
+                hasHist = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeBot), 5, 4) || hasHist;
             }
             if (hasHist) {
-                g.stroke({ color: 0x78909c, width: 1, alpha: 0.55 });
+                g.stroke({ color: palette.RANGE_LINE, width: 1.0, alpha: 0.28 });
             }
 
             g.beginPath();
@@ -3034,36 +3077,37 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const seg = this.cachedRanges[i];
                 if (!seg.active) continue;
                 const x1 = Math.max(minX, r.getCandleCenterX(seg.startBar));
-                const x2 = Math.min(maxX, r.getCandleCenterX(seg.endBar) + 20);
+                const x2 = Math.min(maxX, r.getCandleCenterX(seg.endBar) + 16);
                 if (x2 <= x1) continue;
-                hasActive = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeTop), 6, 4) || hasActive;
-                hasActive = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeBot), 6, 4) || hasActive;
+                hasActive = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeTop), 5, 4) || hasActive;
+                hasActive = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeBot), 5, 4) || hasActive;
             }
             if (hasActive) {
-                g.stroke({ color: 0x546e7a, width: 1.5, alpha: 0.9 });
+                g.stroke({ color: palette.RANGE_LINE, width: 1.2, alpha: 0.65 });
             }
         }
 
-        // 3) Active locked 50% midpoint line (locks on -C to -A,-B; holds through -D; moves on -E to -C,-D)
+        // 3) Active locked 50% midpoint line
         let fibLabelAnchor: { x: number; y: number; price: number; text: string } | null = null;
         if (showFib50 && this.activeFib50) {
             const fib50 = this.activeFib50.price;
             const lastBarIdx = Math.max(this.activeFib50.startBar, r.dataStore.length - 1);
             const x1 = Math.max(minX, r.getCandleCenterX(this.activeFib50.startBar));
-            const x2 = Math.min(maxX, r.getCandleCenterX(lastBarIdx) + 24);
+            const x2 = Math.min(maxX, r.getCandleCenterX(lastBarIdx) + 18);
             const y50 = r.priceToY(fib50);
             if (x2 > x1) {
                 g.beginPath();
                 if (drawDashedHorizontalLine(g, x1, x2, y50, 4, 3)) {
-                    g.stroke({ color: 0xff9800, width: 1.5, alpha: 0.9 });
+                    g.stroke({ color: palette.FIB50, width: 1.0, alpha: 0.72 });
                 }
                 fibLabelAnchor = { x: x2, y: y50, price: fib50, text: this.activeFib50.label };
             }
         }
 
-        // 4) Confirmation diamonds (blue above high confirm bar, cyan/black below low confirm bar)
-        if (showConfirmDiamonds) {
+        // 4) Smaller confirmation diamonds (default OFF, zoom-culled when barSpacing < 5)
+        if (drawDiamonds) {
             const dsLen = r.dataStore.length;
+            const rad = 2.8;
             g.beginPath();
             let hasHigh = false;
             for (let i = 0; i < pivots.length; i++) {
@@ -3071,12 +3115,13 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 if (p.type !== 'high' || p.confirmedBarIndex < 0 || p.confirmedBarIndex >= dsLen) continue;
                 const cx = r.getCandleCenterX(p.confirmedBarIndex);
                 if (cx < minX || cx > maxX) continue;
-                const cy = r.priceToY(r.dataStore.data[p.confirmedBarIndex * 6 + 2]) - 10;
-                g.moveTo(cx, cy - 4.5).lineTo(cx + 4.5, cy).lineTo(cx, cy + 4.5).lineTo(cx - 4.5, cy).closePath();
+                const cy = r.priceToY(r.dataStore.data[p.confirmedBarIndex * 6 + 2]) - 6;
+                g.moveTo(cx, cy - rad).lineTo(cx + rad, cy).lineTo(cx, cy + rad).lineTo(cx - rad, cy).closePath();
                 hasHigh = true;
             }
             if (hasHigh) {
-                g.fill({ color: DEFAULT_HIGH_DIAMOND_COLOR, alpha: 0.95 });
+                g.fill({ color: palette.DIAMOND_HIGH, alpha: 0.75 });
+                g.stroke({ color: palette.DIAMOND_STROKE, width: 0.8, alpha: 0.6 });
             }
 
             g.beginPath();
@@ -3086,23 +3131,23 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 if (p.type !== 'low' || p.confirmedBarIndex < 0 || p.confirmedBarIndex >= dsLen) continue;
                 const cx = r.getCandleCenterX(p.confirmedBarIndex);
                 if (cx < minX || cx > maxX) continue;
-                const cy = r.priceToY(r.dataStore.data[p.confirmedBarIndex * 6 + 3]) + 10;
-                g.moveTo(cx, cy - 4.5).lineTo(cx + 4.5, cy).lineTo(cx, cy + 4.5).lineTo(cx - 4.5, cy).closePath();
+                const cy = r.priceToY(r.dataStore.data[p.confirmedBarIndex * 6 + 3]) + 6;
+                g.moveTo(cx, cy - rad).lineTo(cx + rad, cy).lineTo(cx, cy + rad).lineTo(cx - rad, cy).closePath();
                 hasLow = true;
             }
             if (hasLow) {
-                g.fill({ color: DEFAULT_LOW_DIAMOND_COLOR, alpha: 0.95 });
-                g.stroke({ color: 0x000000, width: 1, alpha: 0.85 });
+                g.fill({ color: palette.DIAMOND_LOW, alpha: 0.75 });
+                g.stroke({ color: palette.DIAMOND_STROKE, width: 0.8, alpha: 0.6 });
             }
         }
 
-        // 5) Active & History MACRO_SWEEP Trade Brackets (GPU zone boxes w/ Graphics fallback)
+        // 5) Active & History MACRO_SWEEP Trade Brackets (softer fills, theme-aware GPU & Canvas fallback)
         const showActiveTrades = this.getParam<boolean>('showActiveTrades', true);
         const showHistoryTrades = this.getParam<boolean>('showHistoryTrades', true);
-        const tpClrHex = 0x26a69a;
-        const slClrHex = 0xef5350;
-        const beCyanClr = 0x00e5ff;
-        const invAmberClr = 0xffb300;
+        const tpClrHex = palette.TP;
+        const slClrHex = palette.SL;
+        const beClrHex = palette.BE;
+        const invAmberClr = palette.INV;
         const dsLenRender = r.dataStore.length;
         const activeRightBar = Math.max(0, dsLenRender - 1) + 6;
         const useGpu = typeof (r as any).drawGPUZoneBoxes === 'function';
@@ -3113,17 +3158,18 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             if (neededFloats > this.gpuTradeData.length) {
                 this.gpuTradeData = new Float32Array(Math.max(neededFloats, 2048));
             }
-            const key = `${this.lastSyncedLength}_${this.lastSyncedRev}_${showActiveTrades ? 1 : 0}_${showHistoryTrades ? 1 : 0}_${this.activeTrades.length}_${this.historyTrades.length}_${activeRightBar}`;
+            const key = `${this.lastSyncedLength}_${this.lastSyncedRev}_${isDark ? 1 : 0}_${showActiveTrades ? 1 : 0}_${showHistoryTrades ? 1 : 0}_${this.activeTrades.length}_${this.historyTrades.length}_${activeRightBar}`;
             if (key !== this.gpuTradeKey) {
                 const toRGB = (hex: number) => [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255] as const;
                 const [bR, bG, bB] = toRGB(tpClrHex);
                 const [rR, rG, rB] = toRGB(slClrHex);
-                const [cR, cG, cB] = toRGB(beCyanClr);
+                const [cR, cG, cB] = toRGB(beClrHex);
                 let idx = 0;
 
                 if (showHistoryTrades) {
                     for (let i = 0; i < this.historyTrades.length; i++) {
                         const ht = this.historyTrades[i];
+                        const tpHit = ht.status === 'TP_HIT';
                         const offTp = idx * 12;
                         this.gpuTradeData[offTp] = ht.entryBar;
                         this.gpuTradeData[offTp + 1] = ht.exitBarIndex;
@@ -3132,8 +3178,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         this.gpuTradeData[offTp + 4] = bR;
                         this.gpuTradeData[offTp + 5] = bG;
                         this.gpuTradeData[offTp + 6] = bB;
-                        this.gpuTradeData[offTp + 7] = ht.status === 'TP_HIT' ? 0.14 : 0.05;
-                        this.gpuTradeData[offTp + 8] = ht.status === 'TP_HIT' ? 0.55 : 0.25;
+                        this.gpuTradeData[offTp + 7] = tpHit ? 0.08 : 0.03;
+                        this.gpuTradeData[offTp + 8] = tpHit ? 0.35 : 0.20;
                         this.gpuTradeData[offTp + 9] = 1.0;
                         this.gpuTradeData[offTp + 10] = 1.0;
                         this.gpuTradeData[offTp + 11] = 0;
@@ -3141,6 +3187,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
 
                         const stopPx = ht.beArmed ? ht.bePrice : ht.slPrice;
                         const isBe = ht.status === 'BE_HIT';
+                        const slHit = ht.status === 'SL_HIT';
                         const offSl = idx * 12;
                         this.gpuTradeData[offSl] = ht.entryBar;
                         this.gpuTradeData[offSl + 1] = ht.exitBarIndex;
@@ -3149,8 +3196,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         this.gpuTradeData[offSl + 4] = isBe ? cR : rR;
                         this.gpuTradeData[offSl + 5] = isBe ? cG : rG;
                         this.gpuTradeData[offSl + 6] = isBe ? cB : rB;
-                        this.gpuTradeData[offSl + 7] = ht.status === 'SL_HIT' ? 0.14 : isBe ? 0.09 : 0.05;
-                        this.gpuTradeData[offSl + 8] = ht.status === 'SL_HIT' ? 0.55 : isBe ? 0.45 : 0.25;
+                        this.gpuTradeData[offSl + 7] = (slHit || isBe) ? 0.08 : 0.03;
+                        this.gpuTradeData[offSl + 8] = (slHit || isBe) ? 0.35 : 0.20;
                         this.gpuTradeData[offSl + 9] = 1.0;
                         this.gpuTradeData[offSl + 10] = 1.0;
                         this.gpuTradeData[offSl + 11] = 0;
@@ -3161,7 +3208,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 if (showActiveTrades) {
                     for (let i = 0; i < this.activeTrades.length; i++) {
                         const at = this.activeTrades[i];
-                        const fillA = at.isPendingEntry ? 0.12 : 0.18;
+                        const fillA = at.isPendingEntry ? 0.06 : 0.10;
                         const dashed = at.isPendingEntry ? 1.0 : 0.0;
                         const offTp = idx * 12;
                         this.gpuTradeData[offTp] = at.entryBar;
@@ -3172,8 +3219,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         this.gpuTradeData[offTp + 5] = bG;
                         this.gpuTradeData[offTp + 6] = bB;
                         this.gpuTradeData[offTp + 7] = fillA;
-                        this.gpuTradeData[offTp + 8] = 0.85;
-                        this.gpuTradeData[offTp + 9] = 1.2;
+                        this.gpuTradeData[offTp + 8] = 0.35;
+                        this.gpuTradeData[offTp + 9] = 1.0;
                         this.gpuTradeData[offTp + 10] = dashed;
                         this.gpuTradeData[offTp + 11] = 0;
                         idx++;
@@ -3188,8 +3235,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         this.gpuTradeData[offSl + 5] = at.beArmed ? cG : rG;
                         this.gpuTradeData[offSl + 6] = at.beArmed ? cB : rB;
                         this.gpuTradeData[offSl + 7] = fillA;
-                        this.gpuTradeData[offSl + 8] = 0.85;
-                        this.gpuTradeData[offSl + 9] = 1.2;
+                        this.gpuTradeData[offSl + 8] = 0.35;
+                        this.gpuTradeData[offSl + 9] = 1.0;
                         this.gpuTradeData[offSl + 10] = dashed;
                         this.gpuTradeData[offSl + 11] = 0;
                         idx++;
@@ -3202,7 +3249,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             (r as any).drawGPUZoneBoxes(`${this.id}_TRADE_BOXES`, this.gpuTradeData, this.gpuTradeCount, this.gpuTradeKey, layout);
         }
 
-        // Graphics fallback boxes + connectors for History Trades
+        // Graphics fallback boxes + subtle dashed connectors for History Trades
         if (showHistoryTrades && this.historyTrades.length > 0) {
             for (let i = 0; i < this.historyTrades.length; i++) {
                 const ht = this.historyTrades[i];
@@ -3217,14 +3264,20 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     const ySl = r.priceToY(ht.beArmed ? ht.bePrice : ht.slPrice);
                     const boxX = Math.min(xEntry, xExit);
                     const boxW = Math.max(2, Math.abs(xExit - xEntry));
+                    const tpHit = ht.status === 'TP_HIT';
+                    const slHit = ht.status === 'SL_HIT';
+                    const isBe = ht.status === 'BE_HIT';
+
                     g.beginPath();
                     g.rect(boxX, Math.min(yEntry, yTp), boxW, Math.max(1, Math.abs(yTp - yEntry)));
-                    g.fill({ color: tpClrHex, alpha: ht.status === 'TP_HIT' ? 0.14 : 0.05 });
+                    g.fill({ color: tpClrHex, alpha: tpHit ? 0.08 : 0.03 });
+                    g.stroke({ color: tpClrHex, width: 1.0, alpha: tpHit ? 0.35 : 0.20 });
 
-                    const slBoxClr = ht.status === 'BE_HIT' ? beCyanClr : slClrHex;
+                    const slBoxClr = isBe ? beClrHex : slClrHex;
                     g.beginPath();
                     g.rect(boxX, Math.min(yEntry, ySl), boxW, Math.max(1, Math.abs(ySl - yEntry)));
-                    g.fill({ color: slBoxClr, alpha: ht.status === 'SL_HIT' ? 0.14 : ht.status === 'BE_HIT' ? 0.09 : 0.05 });
+                    g.fill({ color: slBoxClr, alpha: (slHit || isBe) ? 0.08 : 0.03 });
+                    g.stroke({ color: slBoxClr, width: 1.0, alpha: (slHit || isBe) ? 0.35 : 0.20 });
                 }
 
                 const connClr = ht.status === 'TP_HIT'
@@ -3232,10 +3285,10 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     : ht.status === 'SL_HIT'
                         ? slClrHex
                         : ht.status === 'BE_HIT'
-                            ? beCyanClr
+                            ? beClrHex
                             : ht.status === 'INV_PIVOT_EXIT'
                                 ? invAmberClr
-                                : 0x9e9e9e;
+                                : palette.GAP;
                 const dist = Math.hypot(xExit - xEntry, yExit - yEntry);
                 const steps = Math.max(1, Math.floor(dist / 6));
                 g.beginPath();
@@ -3245,7 +3298,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     g.moveTo(xEntry + (xExit - xEntry) * t0, yEntry + (yExit - yEntry) * t0)
                         .lineTo(xEntry + (xExit - xEntry) * t1, yEntry + (yExit - yEntry) * t1);
                 }
-                g.stroke({ color: connClr, width: 1.2, alpha: 0.85 });
+                g.stroke({ color: connClr, width: 1.0, alpha: 0.55 });
             }
         }
 
@@ -3261,30 +3314,33 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const ySl = r.priceToY(at.beArmed ? at.bePrice : at.slPrice);
 
                 if (!useGpu) {
-                    const fillA = at.isPendingEntry ? 0.12 : 0.18;
+                    const fillA = at.isPendingEntry ? 0.06 : 0.10;
                     g.beginPath();
                     g.rect(x1, Math.min(yEntry, yTp), x2 - x1, Math.max(1, Math.abs(yTp - yEntry)));
                     g.fill({ color: tpClrHex, alpha: fillA });
+                    g.stroke({ color: tpClrHex, width: 1.0, alpha: 0.35 });
 
+                    const slBoxClr = at.beArmed ? beClrHex : slClrHex;
                     g.beginPath();
                     g.rect(x1, Math.min(yEntry, ySl), x2 - x1, Math.max(1, Math.abs(ySl - yEntry)));
-                    g.fill({ color: at.beArmed ? beCyanClr : slClrHex, alpha: fillA });
+                    g.fill({ color: slBoxClr, alpha: fillA });
+                    g.stroke({ color: slBoxClr, width: 1.0, alpha: 0.35 });
                 }
 
                 g.beginPath();
                 if (drawDashedHorizontalLine(g, x1, x2, yEntry, 4, 3)) {
-                    g.stroke({ color: 0xffffff, width: 1.2, alpha: 0.9 });
+                    g.stroke({ color: palette.ENTRY_LINE, width: 1.0, alpha: 0.72 });
                 }
                 if (at.beArmed) {
                     g.beginPath();
                     if (drawDashedHorizontalLine(g, x1, x2, ySl, 4, 2)) {
-                        g.stroke({ color: beCyanClr, width: 1.5, alpha: 0.95 });
+                        g.stroke({ color: beClrHex, width: 1.25, alpha: 0.85 });
                     }
                 }
             }
         }
 
-        // 6) Pooled BitmapText labels under labelContainer
+        // 6) Pooled BitmapText labels under labelContainer with bounding-box de-collision
         const wantsLabels =
             showWaveLabels ||
             showMacroRefLabels ||
@@ -3311,6 +3367,57 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.labelContainer.visible = true;
 
         let lblIdx = 0;
+        const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+        const makeRect = (
+            text: string,
+            fontSize: number,
+            x: number,
+            y: number,
+            anchorX: number,
+            anchorY: number
+        ) => {
+            const w = Math.max(8, text.length * fontSize * 0.58);
+            const h = fontSize * 1.15;
+            const x1 = x - w * anchorX;
+            const y1 = y - h * anchorY;
+            return { x1, y1, x2: x1 + w, y2: y1 + h };
+        };
+        const overlapsAny = (rect: { x1: number; y1: number; x2: number; y2: number }, pad = 2) => {
+            for (let b = 0; b < placedBoxes.length; b++) {
+                const o = placedBoxes[b];
+                if (
+                    rect.x1 - pad < o.x2 &&
+                    rect.x2 + pad > o.x1 &&
+                    rect.y1 - pad < o.y2 &&
+                    rect.y2 + pad > o.y1
+                ) {
+                    return true;
+                }
+            }
+            return false;
+        };
+        const tryPlaceLabel = (
+            text: string,
+            fontSize: number,
+            color: number,
+            alpha: number,
+            x: number,
+            y: number,
+            anchorX: number,
+            anchorY: number,
+            force: boolean
+        ): boolean => {
+            const rect = makeRect(text, fontSize, x, y, anchorX, anchorY);
+            if (!force && overlapsAny(rect)) return false;
+            const lbl = this.allocLabel(lblIdx++, fontSize, anchorX, anchorY);
+            lbl.text = text;
+            lbl.tint = color;
+            lbl.alpha = alpha;
+            lbl.x = x;
+            lbl.y = y;
+            placedBoxes.push(rect);
+            return true;
+        };
 
         const replacedBySweepId = new Map<number, StrictCBCMacroRefAnnotation>();
         if (sweepLabelMode !== 'Off') {
@@ -3320,32 +3427,68 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             }
         }
 
+        const baseWavePad = drawDiamonds ? 14 : 7;
+        const extDrawnByNodeId = new Set<number>();
+
+        // 6a) Primary macro wave labels & swept origins (highest visual priority)
         if (showWaveLabels) {
             for (let i = 0; i < waveNodes.length; i++) {
                 const n = waveNodes[i];
+                const isMicro = n.mode === 'RANGE_BULL' || n.mode === 'RANGE_BEAR';
+                if (isMicro) continue;
                 const px = r.getCandleCenterX(n.barIndex);
                 if (px < minX || px > maxX) continue;
                 const py = r.priceToY(n.price);
                 const isHigh = n.type === 'high';
                 const sweepRep = replacedBySweepId.get(n.id);
-                const lbl = this.allocLabel(lblIdx++, labelFontSize, 0.5, isHigh ? 1 : 0);
-                if (sweepRep) {
-                    lbl.text = sweepRep.label;
-                } else if (showMacroExtensions && (n.mode === 'TREND_BULL' || n.mode === 'TREND_BEAR')) {
+                const mainText = sweepRep ? sweepRep.label : n.label;
+                const mainColor = sweepRep ? sweepClr.color : modeColorMap[n.mode].color;
+                const mainY = isHigh ? py - baseWavePad : py + baseWavePad;
+                tryPlaceLabel(mainText, labelFontSize, mainColor, 1.0, px, mainY, 0.5, isHigh ? 1 : 0, true);
+            }
+
+            // 6b) Compact second-line macro extension sub-labels (de-collided)
+            if (drawExtSubLabels) {
+                for (let i = 0; i < waveNodes.length; i++) {
+                    const n = waveNodes[i];
+                    if (n.mode !== 'TREND_BULL' && n.mode !== 'TREND_BEAR') continue;
+                    if (replacedBySweepId.has(n.id)) continue;
                     const extSuffix = formatMacroExtSuffix(n.extRatio, n.extZone, macroExtFormat);
-                    lbl.text = extSuffix ? `${n.label} ${extSuffix}` : n.label;
-                } else {
-                    lbl.text = n.label;
+                    if (!extSuffix) continue;
+                    const px = r.getCandleCenterX(n.barIndex);
+                    if (px < minX || px > maxX) continue;
+                    const py = r.priceToY(n.price);
+                    const isHigh = n.type === 'high';
+                    const mainY = isHigh ? py - baseWavePad : py + baseWavePad;
+                    const subY = isHigh ? mainY - labelFontSize - 1 : mainY + labelFontSize + 1;
+                    if (tryPlaceLabel(extSuffix, extFontSize, modeColorMap[n.mode].color, 0.72, px, subY, 0.5, isHigh ? 1 : 0, false)) {
+                        extDrawnByNodeId.add(n.id);
+                    }
                 }
-                lbl.tint = sweepRep ? sweepClr.color : modeColorMap[n.mode].color;
-                lbl.x = px;
-                lbl.y = isHigh ? py - 8 : py + 8;
+            }
+
+            // 6c) Smaller lowercase micro range labels (zoom-culled when barSpacing < 5, de-collided)
+            if (showMicroLabels) {
+                for (let i = 0; i < waveNodes.length; i++) {
+                    const n = waveNodes[i];
+                    const isMicro = n.mode === 'RANGE_BULL' || n.mode === 'RANGE_BEAR';
+                    if (!isMicro) continue;
+                    const px = r.getCandleCenterX(n.barIndex);
+                    if (px < minX || px > maxX) continue;
+                    const py = r.priceToY(n.price);
+                    const isHigh = n.type === 'high';
+                    const sweepRep = replacedBySweepId.get(n.id);
+                    const mainText = sweepRep ? sweepRep.label : n.label;
+                    const mainColor = sweepRep ? sweepClr.color : modeColorMap[n.mode].color;
+                    const mainY = isHigh ? py - (baseWavePad - 1) : py + (baseWavePad - 1);
+                    tryPlaceLabel(mainText, microFontSize, mainColor, sweepRep ? 0.95 : 0.85, px, mainY, 0.5, isHigh ? 1 : 0, Boolean(sweepRep));
+                }
             }
         }
 
+        // 6d) Secondary macroRef labels (-B / B) offset cleanly above/below wave label
         if (this.cachedMacroRefAnnotations.length > 0 && (showMacroRefLabels || sweepLabelMode !== 'Off')) {
-            const macroFontSize = Math.min(28, labelFontSize + 2);
-            const baseYOffset = labelFontSize + 12;
+            const macroFontSize = Math.max(10, labelFontSize);
             const stackedByNodeId = new Map<number, number>();
             for (let i = 0; i < this.cachedMacroRefAnnotations.length; i++) {
                 const ref = this.cachedMacroRefAnnotations[i];
@@ -3358,87 +3501,101 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const isHigh = ref.type === 'high';
                 const stackCount = stackedByNodeId.get(ref.id) ?? 0;
                 stackedByNodeId.set(ref.id, stackCount + 1);
-                const yOffset = baseYOffset + stackCount * (macroFontSize + 4);
-                const lbl = this.allocLabel(lblIdx++, macroFontSize, 0.5, isHigh ? 1 : 0);
-                lbl.text = ref.label;
-                lbl.tint = isSweep ? sweepClr.color : modeColorMap[ref.mode].color;
-                lbl.x = px;
-                lbl.y = isHigh ? py - yOffset : py + yOffset;
+                const extShift = extDrawnByNodeId.has(ref.id) ? extFontSize + 2 : 0;
+                const yOffset = baseWavePad + labelFontSize + 5 + extShift + stackCount * (macroFontSize + 3);
+                const y = isHigh ? py - yOffset : py + yOffset;
+                tryPlaceLabel(
+                    ref.label,
+                    macroFontSize,
+                    isSweep ? sweepClr.color : modeColorMap[ref.mode].color,
+                    isSweep ? 0.95 : 0.85,
+                    px,
+                    y,
+                    0.5,
+                    isHigh ? 1 : 0,
+                    isSweep
+                );
             }
         }
 
-        if (fibLabelAnchor) {
-            const lbl = this.allocLabel(lblIdx++, Math.max(10, Math.min(14, labelFontSize - 3)), 0, 0.5);
-            const p = fibLabelAnchor.price;
-            lbl.text = `${fibLabelAnchor.text} (${p >= 10 ? p.toFixed(2) : p.toPrecision(5)})`;
-            lbl.tint = 0xff9800;
-            lbl.x = fibLabelAnchor.x + 4;
-            lbl.y = fibLabelAnchor.y;
-        }
-
+        // 6e) Compact PENDING range badge at top-right of active range box (clamped from price axis)
         if (this.activeRangeMeta) {
             const rm = this.activeRangeMeta;
-            const xBadge = Math.min(screenW - 8, Math.max(8, r.getCandleCenterX(rm.endBar) + 12));
-            const yBadge = r.priceToY((rm.rangeTop + rm.rangeBot) * 0.5);
-            const lbl = this.allocLabel(lblIdx++, Math.max(10, Math.min(13, labelFontSize - 4)), 0, 0.5);
-            lbl.text = `PENDING: SWEEP vs CONT (48/52) | mc=${rm.microPivotCount} flips=${rm.microFlipCount}`;
-            lbl.tint = 0xffc107;
-            lbl.x = Math.min(Math.max(8, xBadge), Math.max(8, screenW - 220));
-            lbl.y = yBadge;
+            const badgeText = `PENDING 48/52 · mc=${rm.microPivotCount} f=${rm.microFlipCount}`;
+            const estW = badgeText.length * tagFontSize * 0.58;
+            const xBadge = Math.min(screenW - 8, Math.max(estW + 8, r.getCandleCenterX(rm.endBar) + 16));
+            const baseY = Math.max(tagFontSize + 4, Math.min(chartH - 10, r.priceToY(rm.rangeTop) - 6));
+            if (!tryPlaceLabel(badgeText, tagFontSize, palette.PENDING, 0.95, xBadge, baseY, 1, 1, false)) {
+                const altY = Math.max(tagFontSize + 4, Math.min(chartH - 10, r.priceToY(rm.rangeBot) + tagFontSize + 6));
+                tryPlaceLabel(badgeText, tagFontSize, palette.PENDING, 0.95, xBadge, altY, 1, 0, false);
+            }
         }
 
-        if (showHistoryTrades && this.historyTrades.length > 0) {
-            const tagFont = Math.max(10, Math.min(13, labelFontSize - 4));
+        // 6f) Active trade badge right-aligned cleanly inside chart bounds
+        if (showActiveTrades && this.activeTrades.length > 0) {
+            for (let i = 0; i < this.activeTrades.length; i++) {
+                const at = this.activeTrades[i];
+                const xRight = Math.min(screenW - 8, r.getCandleCenterX(activeRightBar));
+                const yEntry = Math.max(10, Math.min(chartH - 10, r.priceToY(at.entryPrice)));
+                const side = at.dir === 1 ? 'LONG' : 'SHORT';
+                const uSign = at.unrealizedR >= 0 ? '+' : '';
+                const tag = at.isPendingEntry
+                    ? `PEND ${side}`
+                    : `LIVE ${side} ${uSign}${at.unrealizedR.toFixed(1)}R${at.beArmed ? ' (BE)' : ''}`;
+                const clr = at.beArmed ? beClrHex : (at.dir === 1 ? tpClrHex : slClrHex);
+                tryPlaceLabel(tag, tagFontSize, clr, 0.95, xRight, yEntry - 2, 1, 1, true);
+            }
+        }
+
+        // 6g) Locked 50% fib label (de-collided)
+        if (fibLabelAnchor) {
+            const p = fibLabelAnchor.price;
+            const text = `${fibLabelAnchor.text} ${p >= 10 ? p.toFixed(2) : p.toPrecision(5)}`;
+            const x = Math.min(screenW - 8, fibLabelAnchor.x + 4);
+            const estW = text.length * tagFontSize * 0.58;
+            const anchorX = x + estW > screenW - 6 ? 1 : 0;
+            const finalX = anchorX === 1 ? screenW - 8 : x;
+            tryPlaceLabel(text, tagFontSize, palette.FIB50, 0.85, finalX, fibLabelAnchor.y, anchorX, 0.5, false);
+        }
+
+        // 6h) Compact history trade outcome tags centered vertically inside hit trade box (zoom-culled & de-collided)
+        if (showHistoryTrades && drawHistoryTags && this.historyTrades.length > 0) {
             for (let i = 0; i < this.historyTrades.length; i++) {
                 const ht = this.historyTrades[i];
                 const xExit = r.getCandleCenterX(ht.exitBarIndex);
                 if (xExit < minX || xExit > maxX) continue;
-                const yExit = r.priceToY(ht.exitPrice);
+                const yEntry = r.priceToY(ht.entryPrice);
+                const yTp = r.priceToY(ht.tpPrice);
+                const ySl = r.priceToY(ht.beArmed ? ht.bePrice : ht.slPrice);
+                const yTarget = ht.status === 'TP_HIT' ? yTp : ySl;
+                const boxTop = Math.min(yEntry, yTarget);
+                const boxBot = Math.max(yEntry, yTarget);
+                const yCenter = boxBot - boxTop >= 16
+                    ? Math.max(boxTop + 8, Math.min(boxBot - 8, (boxTop + boxBot) * 0.5))
+                    : (boxTop + boxBot) * 0.5;
+                const yClamped = Math.max(10, Math.min(chartH - 10, yCenter));
+
                 const sign = ht.realizedR >= 0 ? '+' : '';
                 const outcomeText = ht.status === 'TP_HIT'
-                    ? `✓ TP ${sign}${ht.realizedR.toFixed(2)}R`
+                    ? `${sign}${ht.realizedR.toFixed(2)}R`
                     : ht.status === 'BE_HIT'
-                        ? `≡ BE ${sign}${ht.realizedR.toFixed(2)}R`
+                        ? (Math.abs(ht.realizedR) < 0.005 ? 'BE' : `BE ${sign}${ht.realizedR.toFixed(2)}R`)
                         : ht.status === 'SL_HIT'
-                            ? `✕ SL ${sign}${ht.realizedR.toFixed(2)}R`
+                            ? `${sign}${ht.realizedR.toFixed(2)}R`
                             : ht.status === 'INV_PIVOT_EXIT'
-                                ? `↺ INV ${sign}${ht.realizedR.toFixed(2)}R`
-                                : `GAP ${sign}${ht.realizedR.toFixed(2)}R`;
+                                ? `INV ${sign}${ht.realizedR.toFixed(1)}R`
+                                : `GAP ${sign}${ht.realizedR.toFixed(1)}R`;
                 const connClr = ht.status === 'TP_HIT'
                     ? tpClrHex
                     : ht.status === 'SL_HIT'
                         ? slClrHex
                         : ht.status === 'BE_HIT'
-                            ? beCyanClr
+                            ? beClrHex
                             : ht.status === 'INV_PIVOT_EXIT'
                                 ? invAmberClr
-                                : 0x9e9e9e;
-                const lbl = this.allocLabel(lblIdx++, tagFont, 0.5, ht.realizedR >= 0 ? 1 : 0);
-                lbl.text = outcomeText;
-                lbl.tint = connClr;
-                lbl.x = Math.max(24, Math.min(screenW - 24, xExit));
-                lbl.y = ht.realizedR >= 0
-                    ? Math.max(12, yExit - 5)
-                    : Math.min(layout.mainChartHeight - 12, yExit + 5);
-            }
-        }
-
-        if (showActiveTrades && this.activeTrades.length > 0) {
-            const tagFont = Math.max(10, Math.min(13, labelFontSize - 4));
-            for (let i = 0; i < this.activeTrades.length; i++) {
-                const at = this.activeTrades[i];
-                const xRight = Math.min(screenW - 8, r.getCandleCenterX(activeRightBar) + 4);
-                const yEntry = r.priceToY(at.entryPrice);
-                const side = at.dir === 1 ? 'LONG' : 'SHORT';
-                const uSign = at.unrealizedR >= 0 ? '+' : '';
-                const tag = at.isPendingEntry
-                    ? `PENDING ${side} ${at.waveLabel}`
-                    : `LIVE ${side} ${uSign}${at.unrealizedR.toFixed(2)}R${at.beArmed ? ' (BE)' : ''}`;
-                const lbl = this.allocLabel(lblIdx++, tagFont, 0, 0.5);
-                lbl.text = tag;
-                lbl.tint = at.beArmed ? beCyanClr : (at.dir === 1 ? tpClrHex : slClrHex);
-                lbl.x = Math.min(Math.max(8, xRight), Math.max(8, screenW - 140));
-                lbl.y = yEntry;
+                                : palette.GAP;
+                const xTag = Math.max(24, Math.min(screenW - 8, xExit - 4));
+                tryPlaceLabel(outcomeText, tagFontSize, connClr, 0.92, xTag, yClamped, 1, 0.5, false);
             }
         }
 
@@ -3447,16 +3604,19 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         }
     }
 
-    public override getValueAt(idx: number, ds: DataStore, _isDark: boolean, defaultTextClr: number) {
+    public override getValueAt(idx: number, ds: DataStore, isDark: boolean, defaultTextClr: number) {
         if (idx < 0 || idx >= ds.length || idx >= this.waveLabelsByBar.length) {
             return { label: this.name, valueStr: '—', valueColor: defaultTextClr };
         }
 
         const fmt = (p: number) => {
             if (!Number.isFinite(p) || p === 0) return '—';
-            return p >= 10 ? p.toFixed(2) : p.toPrecision(5);
+            return p >= 1000
+                ? p.toLocaleString('en-US', { maximumFractionDigits: 0 })
+                : (p >= 10 ? p.toFixed(2) : p.toPrecision(5));
         };
 
+        const palette = this.getThemePalette(isDark);
         const mode = decodeWaveMode(this.waveModeCodes[idx]);
         const waveLabel = this.waveLabelsByBar[idx] || '—';
         const inRange = this.inRangeFlags[idx] === 1;
@@ -3464,45 +3624,48 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         const resState = decodeRangeResolutionState(this.rangeResolutionCodes[idx]);
         const mc = this.microPivotCounts[idx] || 0;
         const flips = this.microFlipCounts[idx] || 0;
-        const rTop = this.rangeTops[idx];
-        const rBot = this.rangeBots[idx];
         const fib50 = this.prevLegFib50s[idx];
         const extRatio = this.macroExtRatios[idx];
         const extZone = decodeExtZone(this.macroExtZoneCodes[idx]);
 
-        const modeText = mode ?? 'INIT';
-        const parts: string[] = [`${waveLabel} (${modeText})`];
+        const shortMode = mode === 'TREND_BULL'
+            ? 'BULL'
+            : mode === 'TREND_BEAR'
+                ? 'BEAR'
+                : mode === 'RANGE_BULL'
+                    ? 'rBULL'
+                    : mode === 'RANGE_BEAR'
+                        ? 'rBEAR'
+                        : 'INIT';
+        const parts: string[] = [`${waveLabel} (${shortMode})`];
         if (inRange) {
-            parts.push(`PENDING: SWEEP vs CONT (48/52) | mc=${mc} flips=${flips}`);
+            parts.push(`PENDING 48/52 mc=${mc} f=${flips}`);
         } else if (resState === 'CONFIRMED_SWEEP') {
-            parts.push('SWEEP CONFIRMED');
+            parts.push('SWEEP');
         } else if (resState === 'CONFIRMED_CONT') {
-            parts.push('CONT CONFIRMED');
+            parts.push('CONT');
         } else if (isSweep) {
             parts.push('SWEEP');
-        }
-        if (inRange && Number.isFinite(rBot) && Number.isFinite(rTop)) {
-            parts.push(`[${fmt(rBot)} ↔ ${fmt(rTop)}]`);
         }
         if (Number.isFinite(fib50)) {
             parts.push(`50%: ${fmt(fib50)}`);
         }
-        if (Number.isFinite(extRatio) && extRatio > 0 && extZone !== 'NONE') {
-            parts.push(`Ext: ${extRatio.toFixed(2)} ${extZone}`);
+        if (Number.isFinite(extRatio) && extRatio > 0 && extZone !== 'NONE' && !inRange) {
+            parts.push(`Ext ${extRatio.toFixed(2)}`);
         }
         if (this.tradeSummary.totalTrades > 0 || this.activeTrades.length > 0) {
             const netSign = this.tradeSummary.totalNetR >= 0 ? '+' : '';
-            parts.push(`Trades: ${this.tradeSummary.totalTrades} (${netSign}${this.tradeSummary.totalNetR.toFixed(2)}R)`);
+            parts.push(`${this.tradeSummary.totalTrades}T (${netSign}${this.tradeSummary.totalNetR.toFixed(2)}R)`);
         }
 
         return {
             label: this.name,
             valueStr: parts.join(' | '),
             valueColor: isSweep || resState === 'CONFIRMED_SWEEP'
-                ? parseColor(this.getParam<string>('sweepColor', '#FF6D00'))
+                ? palette.SWEEP.color
                 : inRange
-                    ? 0xffc107
-                    : (mode ? this.getModeColor(mode) : defaultTextClr)
+                    ? palette.PENDING
+                    : (mode ? palette[mode].color : defaultTextClr)
         };
     }
 
