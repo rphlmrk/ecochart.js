@@ -119,6 +119,7 @@ export interface StrictCBCWaveActiveTrade {
     readonly isPendingEntry: boolean;
     readonly sessionTag: 'GOLDEN' | 'LDN' | 'OFF';
     readonly isGolden: boolean;
+    readonly microAligned: boolean;
     readonly vcsRatio360: number | null;
     readonly dirEff10: number | null;
     readonly microPivotCount: number;
@@ -155,6 +156,7 @@ export interface StrictCBCWaveHistoryTrade {
     readonly pnlDollars: number;
     readonly sessionTag: 'GOLDEN' | 'LDN' | 'OFF';
     readonly isGolden: boolean;
+    readonly microAligned: boolean;
     readonly vcsRatio360: number | null;
     readonly dirEff10: number | null;
     readonly microPivotCount: number;
@@ -405,6 +407,40 @@ export function passesSweepSessionFilter(
     return hr >= 7 && hr < 16;
 }
 
+export type StrictCBCGoldenHighlightRule =
+    | 'Golden 1 & 2 (Session + VCS>=0.85)'
+    | 'Golden 1 Only (10-16U + VCS)'
+    | 'Golden 2 Only (07-16U + VCS + E5a)'
+    | 'Session Time Only (10-16U)';
+
+export type StrictCBCGoldenTier = 'NONE' | 'G1' | 'G2';
+
+export function classifyStrictCBCGoldenTier(
+    trade: {
+        readonly sessionTag: 'GOLDEN' | 'LDN' | 'OFF';
+        readonly vcsRatio360: number | null;
+        readonly microAligned: boolean;
+    },
+    rule: StrictCBCGoldenHighlightRule = 'Golden 1 & 2 (Session + VCS>=0.85)'
+): StrictCBCGoldenTier {
+    if (rule === 'Session Time Only (10-16U)') {
+        return trade.sessionTag === 'GOLDEN' ? 'G1' : 'NONE';
+    }
+    const vcsPass = trade.vcsRatio360 === null ? true : trade.vcsRatio360 >= 0.85;
+    const isGolden1 = trade.sessionTag === 'GOLDEN' && vcsPass;
+    const isGolden2 = (trade.sessionTag === 'GOLDEN' || trade.sessionTag === 'LDN') && vcsPass && Boolean(trade.microAligned);
+
+    if (rule === 'Golden 1 Only (10-16U + VCS)') {
+        return isGolden1 ? 'G1' : 'NONE';
+    }
+    if (rule === 'Golden 2 Only (07-16U + VCS + E5a)') {
+        return isGolden2 ? 'G2' : 'NONE';
+    }
+    if (isGolden2) return 'G2';
+    if (isGolden1) return 'G1';
+    return 'NONE';
+}
+
 interface PendingMacroSweepSignal {
     readonly sweepId: string;
     readonly dir: 1 | -1;
@@ -414,6 +450,7 @@ interface PendingMacroSweepSignal {
     readonly atr14: number;
     readonly sessionTag: 'GOLDEN' | 'LDN' | 'OFF';
     readonly isGolden: boolean;
+    readonly microAligned: boolean;
     readonly vcsRatio360: number | null;
     readonly dirEff10: number | null;
     readonly microPivotCount: number;
@@ -442,6 +479,7 @@ interface OpenMacroSweepTrade {
     pendingInvExit: boolean;
     sessionTag: 'GOLDEN' | 'LDN' | 'OFF';
     isGolden: boolean;
+    microAligned: boolean;
     vcsRatio360: number | null;
     dirEff10: number | null;
     microPivotCount: number;
@@ -573,6 +611,7 @@ export function stepMacroSweepTrades(
             pnlDollars: realizedR * riskDollars,
             sessionTag: trade.sessionTag,
             isGolden: trade.isGolden,
+            microAligned: trade.microAligned,
             vcsRatio360: trade.vcsRatio360,
             dirEff10: trade.dirEff10,
             microPivotCount: trade.microPivotCount,
@@ -629,6 +668,7 @@ export function stepMacroSweepTrades(
                     pendingInvExit: false,
                     sessionTag: pendingSignal.sessionTag,
                     isGolden: pendingSignal.isGolden,
+                    microAligned: pendingSignal.microAligned,
                     vcsRatio360: pendingSignal.vcsRatio360,
                     dirEff10: pendingSignal.dirEff10,
                     microPivotCount: pendingSignal.microPivotCount,
@@ -763,6 +803,7 @@ export function stepMacroSweepTrades(
                     atr14: row.atr14,
                     sessionTag,
                     isGolden: sessionTag === 'GOLDEN',
+                    microAligned: Boolean(n.microAligned),
                     vcsRatio360: vcsVal,
                     dirEff10: dirEffVal,
                     microPivotCount: mc,
@@ -803,6 +844,7 @@ export function stepMacroSweepTrades(
             isPendingEntry: false,
             sessionTag: openTrade.sessionTag,
             isGolden: openTrade.isGolden,
+            microAligned: openTrade.microAligned,
             vcsRatio360: openTrade.vcsRatio360,
             dirEff10: openTrade.dirEff10,
             microPivotCount: openTrade.microPivotCount,
@@ -837,6 +879,7 @@ export function stepMacroSweepTrades(
                 isPendingEntry: true,
                 sessionTag: pendingSignal.sessionTag,
                 isGolden: pendingSignal.isGolden,
+                microAligned: pendingSignal.microAligned,
                 vcsRatio360: pendingSignal.vcsRatio360,
                 dirEff10: pendingSignal.dirEff10,
                 microPivotCount: pendingSignal.microPivotCount,
@@ -868,9 +911,14 @@ export function exportMacroSweepJournalMarkdown(
     const fmtPx = (p: number) => (Number.isFinite(p) ? (p >= 10 ? p.toFixed(2) : p.toPrecision(5)) : '—');
     const fmtTime = (ms: number) => (Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString().replace('T', ' ').slice(0, 16) + 'Z' : '—');
     const fmtOpt = (v: number | null) => (v !== null && Number.isFinite(v) ? v.toFixed(2) : 'N/A');
-    const fmtSess = (t: { isGolden: boolean; sessionTag: 'GOLDEN' | 'LDN' | 'OFF'; vcsRatio360: number | null }) => {
-        if (!t.isGolden) return t.sessionTag;
-        return t.vcsRatio360 !== null && t.vcsRatio360 >= 0.85 ? `${t.sessionTag} G★` : `${t.sessionTag} G`;
+    const fmtSess = (t: { isGolden: boolean; sessionTag: 'GOLDEN' | 'LDN' | 'OFF'; vcsRatio360: number | null; microAligned?: boolean }) => {
+        const tier = classifyStrictCBCGoldenTier(
+            { sessionTag: t.sessionTag, vcsRatio360: t.vcsRatio360, microAligned: Boolean(t.microAligned) },
+            'Golden 1 & 2 (Session + VCS>=0.85)'
+        );
+        if (tier === 'G2') return `${t.sessionTag} G2★★`;
+        if (tier === 'G1') return `${t.sessionTag} G1★`;
+        return t.sessionTag;
     };
     const minVcs = config.minVcsRatio360 ?? 0;
     const maxDe = config.maxDirEff10 ?? 0;
@@ -2020,7 +2068,20 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             { id: 'showActiveTrades', name: 'Show Active Trades', type: 'boolean', value: true },
             { id: 'showHistoryTrades', name: 'Show History Trades', type: 'boolean', value: true },
             { id: 'highlightGoldenTrades', name: 'Highlight Golden Trades (10-16U)', type: 'boolean', value: true },
-            { id: 'goldenTradeColor', name: 'Golden Trade Color', type: 'color', value: '#D97706' },
+            { id: 'goldenTradeColor', name: 'Golden 1 Trade Color (P1)', type: 'color', value: '#D97706' },
+            { id: 'goldenSniperColor', name: 'Golden 2 Sniper Color (P2/P4)', type: 'color', value: '#B45309' },
+            {
+                id: 'goldenHighlightRule',
+                name: 'Golden Highlight Rule',
+                type: 'select',
+                value: 'Golden 1 & 2 (Session + VCS>=0.85)',
+                options: [
+                    'Golden 1 & 2 (Session + VCS>=0.85)',
+                    'Golden 1 Only (10-16U + VCS)',
+                    'Golden 2 Only (07-16U + VCS + E5a)',
+                    'Session Time Only (10-16U)'
+                ]
+            },
             {
                 id: 'sweepSessionFilter',
                 name: 'Sweep Session Filter',
@@ -2072,6 +2133,18 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             minVcsRatio360: Math.max(0, this.getParam<number>('minVcsRatio360', 0.85)),
             maxDirEff10: Math.max(0, this.getParam<number>('maxDirEff10', 0.0))
         };
+    }
+
+    public getGoldenHighlightRule(): StrictCBCGoldenHighlightRule {
+        const raw = this.getParam<string>('goldenHighlightRule', 'Golden 1 & 2 (Session + VCS>=0.85)');
+        if (
+            raw === 'Golden 1 Only (10-16U + VCS)' ||
+            raw === 'Golden 2 Only (07-16U + VCS + E5a)' ||
+            raw === 'Session Time Only (10-16U)'
+        ) {
+            return raw;
+        }
+        return 'Golden 1 & 2 (Session + VCS>=0.85)';
     }
 
     public exportTradeJournalMarkdown(symbol?: string): string {
@@ -3052,24 +3125,28 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         const lastBarIdx = ds.length - 1;
         if (lastBarIdx < 0) return;
 
+        const goldenRule = this.getGoldenHighlightRule();
         for (let i = 0; i < this.activeTrades.length; i++) {
             const t = this.activeTrades[i];
             if (t.isPendingEntry || t.entryBar !== lastBarIdx) continue;
             if (this.lastAlertedSweepKeys.has(t.sweepId)) continue;
+
+            const tier = classifyStrictCBCGoldenTier(t, goldenRule);
+            const tierPrefix = tier === 'G2' ? '[G2★★ SNIPER] ' : tier === 'G1' ? '[G1★ GOLDEN] ' : '';
 
             this.recordAlertedSweepKey(t.sweepId);
             alertManager.triggerStrictCBCWaveSweepAlert({
                 sweepId: t.sweepId,
                 symbol: this.currentSymbol || 'BTCUSDT',
                 dir: t.dir,
-                waveLabel: t.waveLabel,
+                waveLabel: `${tierPrefix}${t.waveLabel}`,
                 entryPrice: t.entryPrice,
                 slPrice: t.slPrice,
                 tpPrice: t.tpPrice,
                 sessionTag: t.sessionTag,
                 microPivotCount: t.microPivotCount,
                 microFlipCount: t.microFlipCount,
-                isGolden: t.isGolden,
+                isGolden: tier !== 'NONE',
                 vcsRatio360: t.vcsRatio360
             });
         }
@@ -3126,6 +3203,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             RANGE_BEAR: this.resolveThemeColor('rangeBearColor', '#475569', '#607D8B', '#475569', '#94A3B8', isDark, 0.85),
             SWEEP: this.resolveThemeColor('sweepColor', '#C2410C', '#FF6D00', '#C2410C', '#FB923C', isDark, 1.0),
             GOLDEN: this.resolveThemeColor('goldenTradeColor', '#D97706', '#D97706', '#D97706', '#F59E0B', isDark, 1.0),
+            GOLDEN_SNIPER: this.resolveThemeColor('goldenSniperColor', '#B45309', '#B45309', '#B45309', '#FDE047', isDark, 1.0),
             TP: isDark ? 0x2dd4bf : 0x0f766e,
             SL: isDark ? 0xf87171 : 0xb91c1c,
             BE: isDark ? 0x38bdf8 : 0x0369a1,
@@ -3345,17 +3423,20 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             }
         }
 
-        // 5) Active & History MACRO_SWEEP Trade Brackets (Golden highlight + dimmer non-Golden on All 24h)
+        // 5) Active & History MACRO_SWEEP Trade Brackets (Golden 1 / Golden 2 Sniper highlight + dimmed non-qualifying)
         const showActiveTrades = this.getParam<boolean>('showActiveTrades', true);
         const showHistoryTrades = this.getParam<boolean>('showHistoryTrades', true);
         const highlightGolden = this.getParam<boolean>('highlightGoldenTrades', true);
+        const goldenRule = this.getGoldenHighlightRule();
         const rawSessionFilter = this.getParam<string>('sweepSessionFilter', 'GOLDEN (10-16 UTC)');
-        const dimNonGolden = highlightGolden && rawSessionFilter === 'All 24h';
         const tpClrHex = palette.TP;
         const slClrHex = palette.SL;
         const beClrHex = palette.BE;
         const goldenClrHex = palette.GOLDEN.color;
+        const goldenSniperClrHex = palette.GOLDEN_SNIPER.color;
         const invAmberClr = palette.INV;
+        const getEffectiveTier = (t: { sessionTag: 'GOLDEN' | 'LDN' | 'OFF'; vcsRatio360: number | null; microAligned: boolean }): StrictCBCGoldenTier =>
+            highlightGolden ? classifyStrictCBCGoldenTier(t, goldenRule) : 'NONE';
         const dsLenRender = r.dataStore.length;
         const activeRightBar = Math.max(0, dsLenRender - 1) + 6;
         const useGpu = typeof (r as any).drawGPUZoneBoxes === 'function';
@@ -3366,32 +3447,35 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             if (neededFloats > this.gpuTradeData.length) {
                 this.gpuTradeData = new Float32Array(Math.max(neededFloats, 2048));
             }
-            const key = `${this.lastSyncedLength}_${this.lastSyncedRev}_${isDark ? 1 : 0}_${showActiveTrades ? 1 : 0}_${showHistoryTrades ? 1 : 0}_${highlightGolden ? 1 : 0}_${goldenClrHex}_${rawSessionFilter}_${this.activeTrades.length}_${this.historyTrades.length}_${activeRightBar}`;
+            const key = `${this.lastSyncedLength}_${this.lastSyncedRev}_${isDark ? 1 : 0}_${showActiveTrades ? 1 : 0}_${showHistoryTrades ? 1 : 0}_${highlightGolden ? 1 : 0}_${goldenRule}_${goldenClrHex}_${goldenSniperClrHex}_${rawSessionFilter}_${this.activeTrades.length}_${this.historyTrades.length}_${activeRightBar}`;
             if (key !== this.gpuTradeKey) {
                 const toRGB = (hex: number) => [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255] as const;
                 const [bR, bG, bB] = toRGB(tpClrHex);
                 const [rR, rG, rB] = toRGB(slClrHex);
                 const [cR, cG, cB] = toRGB(beClrHex);
-                const [gR, gG, gB] = toRGB(goldenClrHex);
+                const [g1R, g1G, g1B] = toRGB(goldenClrHex);
+                const [g2R, g2G, g2B] = toRGB(goldenSniperClrHex);
                 let idx = 0;
 
                 if (showHistoryTrades) {
                     for (let i = 0; i < this.historyTrades.length; i++) {
                         const ht = this.historyTrades[i];
-                        const isGold = highlightGolden && ht.isGolden;
-                        const alphaScale = dimNonGolden && !ht.isGolden ? 0.60 : 1.0;
+                        const tier = getEffectiveTier(ht);
+                        const isG1 = tier === 'G1';
+                        const isG2 = tier === 'G2';
+                        const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
                         const tpHit = ht.status === 'TP_HIT';
                         const offTp = idx * 12;
                         this.gpuTradeData[offTp] = ht.entryBar;
                         this.gpuTradeData[offTp + 1] = ht.exitBarIndex;
                         this.gpuTradeData[offTp + 2] = Math.max(ht.entryPrice, ht.tpPrice);
                         this.gpuTradeData[offTp + 3] = Math.min(ht.entryPrice, ht.tpPrice);
-                        this.gpuTradeData[offTp + 4] = isGold ? gR : bR;
-                        this.gpuTradeData[offTp + 5] = isGold ? gG : bG;
-                        this.gpuTradeData[offTp + 6] = isGold ? gB : bB;
-                        this.gpuTradeData[offTp + 7] = (tpHit ? (isGold ? 0.11 : 0.08) : (isGold ? 0.05 : 0.03)) * alphaScale;
-                        this.gpuTradeData[offTp + 8] = (tpHit ? (isGold ? 0.55 : 0.35) : (isGold ? 0.35 : 0.20)) * alphaScale;
-                        this.gpuTradeData[offTp + 9] = 1.0;
+                        this.gpuTradeData[offTp + 4] = isG2 ? g2R : isG1 ? g1R : bR;
+                        this.gpuTradeData[offTp + 5] = isG2 ? g2G : isG1 ? g1G : bG;
+                        this.gpuTradeData[offTp + 6] = isG2 ? g2B : isG1 ? g1B : bB;
+                        this.gpuTradeData[offTp + 7] = (tpHit ? (isG2 ? 0.14 : isG1 ? 0.11 : 0.08) : (isG2 ? 0.07 : isG1 ? 0.05 : 0.03)) * alphaScale;
+                        this.gpuTradeData[offTp + 8] = (tpHit ? (isG2 ? 0.72 : isG1 ? 0.55 : 0.35) : (isG2 ? 0.52 : isG1 ? 0.35 : 0.20)) * alphaScale;
+                        this.gpuTradeData[offTp + 9] = isG2 ? 1.6 : isG1 ? 1.2 : 1.0;
                         this.gpuTradeData[offTp + 10] = 1.0;
                         this.gpuTradeData[offTp + 11] = 0;
                         idx++;
@@ -3408,8 +3492,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         this.gpuTradeData[offSl + 5] = isBe ? cG : rG;
                         this.gpuTradeData[offSl + 6] = isBe ? cB : rB;
                         this.gpuTradeData[offSl + 7] = ((slHit || isBe) ? 0.08 : 0.03) * alphaScale;
-                        this.gpuTradeData[offSl + 8] = ((slHit || isBe) ? (isGold ? 0.45 : 0.35) : 0.20) * alphaScale;
-                        this.gpuTradeData[offSl + 9] = 1.0;
+                        this.gpuTradeData[offSl + 8] = ((slHit || isBe) ? (isG2 ? 0.58 : isG1 ? 0.45 : 0.35) : (isG2 ? 0.32 : 0.20)) * alphaScale;
+                        this.gpuTradeData[offSl + 9] = isG2 ? 1.5 : 1.0;
                         this.gpuTradeData[offSl + 10] = 1.0;
                         this.gpuTradeData[offSl + 11] = 0;
                         idx++;
@@ -3419,22 +3503,25 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 if (showActiveTrades) {
                     for (let i = 0; i < this.activeTrades.length; i++) {
                         const at = this.activeTrades[i];
-                        const isGold = highlightGolden && at.isGolden;
-                        const alphaScale = dimNonGolden && !at.isGolden ? 0.60 : 1.0;
-                        const fillA = (at.isPendingEntry ? 0.06 : (isGold ? 0.13 : 0.10)) * alphaScale;
-                        const borderA = (isGold ? 0.55 : 0.35) * alphaScale;
+                        const tier = getEffectiveTier(at);
+                        const isG1 = tier === 'G1';
+                        const isG2 = tier === 'G2';
+                        const isGold = isG1 || isG2;
+                        const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
+                        const fillA = (at.isPendingEntry ? 0.06 : (isG2 ? 0.16 : isG1 ? 0.13 : 0.10)) * alphaScale;
+                        const borderA = (isG2 ? 0.72 : isG1 ? 0.55 : 0.35) * alphaScale;
                         const dashed = at.isPendingEntry ? 1.0 : 0.0;
                         const offTp = idx * 12;
                         this.gpuTradeData[offTp] = at.entryBar;
                         this.gpuTradeData[offTp + 1] = activeRightBar;
                         this.gpuTradeData[offTp + 2] = Math.max(at.entryPrice, at.tpPrice);
                         this.gpuTradeData[offTp + 3] = Math.min(at.entryPrice, at.tpPrice);
-                        this.gpuTradeData[offTp + 4] = isGold ? gR : bR;
-                        this.gpuTradeData[offTp + 5] = isGold ? gG : bG;
-                        this.gpuTradeData[offTp + 6] = isGold ? gB : bB;
+                        this.gpuTradeData[offTp + 4] = isG2 ? g2R : isG1 ? g1R : bR;
+                        this.gpuTradeData[offTp + 5] = isG2 ? g2G : isG1 ? g1G : bG;
+                        this.gpuTradeData[offTp + 6] = isG2 ? g2B : isG1 ? g1B : bB;
                         this.gpuTradeData[offTp + 7] = fillA;
                         this.gpuTradeData[offTp + 8] = borderA;
-                        this.gpuTradeData[offTp + 9] = 1.0;
+                        this.gpuTradeData[offTp + 9] = isG2 ? 1.6 : isG1 ? 1.2 : 1.0;
                         this.gpuTradeData[offTp + 10] = dashed;
                         this.gpuTradeData[offTp + 11] = 0;
                         idx++;
@@ -3449,8 +3536,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         this.gpuTradeData[offSl + 5] = at.beArmed ? cG : rG;
                         this.gpuTradeData[offSl + 6] = at.beArmed ? cB : rB;
                         this.gpuTradeData[offSl + 7] = (at.isPendingEntry ? 0.06 : 0.10) * alphaScale;
-                        this.gpuTradeData[offSl + 8] = (isGold ? 0.45 : 0.35) * alphaScale;
-                        this.gpuTradeData[offSl + 9] = 1.0;
+                        this.gpuTradeData[offSl + 8] = (isG2 ? 0.58 : isGold ? 0.45 : 0.35) * alphaScale;
+                        this.gpuTradeData[offSl + 9] = isG2 ? 1.5 : 1.0;
                         this.gpuTradeData[offSl + 10] = dashed;
                         this.gpuTradeData[offSl + 11] = 0;
                         idx++;
@@ -3472,8 +3559,12 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 if (Math.max(xEntry, xExit) < minX || Math.min(xEntry, xExit) > maxX) continue;
                 const yEntry = r.priceToY(ht.entryPrice);
                 const yExit = r.priceToY(ht.exitPrice);
-                const isGold = highlightGolden && ht.isGolden;
-                const alphaScale = dimNonGolden && !ht.isGolden ? 0.60 : 1.0;
+                const tier = getEffectiveTier(ht);
+                const isG2 = tier === 'G2';
+                const isG1 = tier === 'G1';
+                const isGold = isG1 || isG2;
+                const goldClr = isG2 ? goldenSniperClrHex : goldenClrHex;
+                const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
 
                 if (!useGpu) {
                     const yTp = r.priceToY(ht.tpPrice);
@@ -3483,22 +3574,22 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     const tpHit = ht.status === 'TP_HIT';
                     const slHit = ht.status === 'SL_HIT';
                     const isBe = ht.status === 'BE_HIT';
-                    const tpBoxClr = isGold ? goldenClrHex : tpClrHex;
+                    const tpBoxClr = isGold ? goldClr : tpClrHex;
 
                     g.beginPath();
                     g.rect(boxX, Math.min(yEntry, yTp), boxW, Math.max(1, Math.abs(yTp - yEntry)));
-                    g.fill({ color: tpBoxClr, alpha: (tpHit ? (isGold ? 0.11 : 0.08) : (isGold ? 0.05 : 0.03)) * alphaScale });
-                    g.stroke({ color: tpBoxClr, width: isGold ? 1.25 : 1.0, alpha: (tpHit ? (isGold ? 0.55 : 0.35) : (isGold ? 0.35 : 0.20)) * alphaScale });
+                    g.fill({ color: tpBoxClr, alpha: (tpHit ? (isG2 ? 0.14 : isG1 ? 0.11 : 0.08) : (isG2 ? 0.07 : isG1 ? 0.05 : 0.03)) * alphaScale });
+                    g.stroke({ color: tpBoxClr, width: isG2 ? 1.6 : isG1 ? 1.25 : 1.0, alpha: (tpHit ? (isG2 ? 0.72 : isG1 ? 0.55 : 0.35) : (isG2 ? 0.52 : isG1 ? 0.35 : 0.20)) * alphaScale });
 
                     const slBoxClr = isBe ? beClrHex : slClrHex;
                     g.beginPath();
                     g.rect(boxX, Math.min(yEntry, ySl), boxW, Math.max(1, Math.abs(ySl - yEntry)));
                     g.fill({ color: slBoxClr, alpha: ((slHit || isBe) ? 0.08 : 0.03) * alphaScale });
-                    g.stroke({ color: slBoxClr, width: 1.0, alpha: ((slHit || isBe) ? (isGold ? 0.45 : 0.35) : 0.20) * alphaScale });
+                    g.stroke({ color: slBoxClr, width: isG2 ? 1.5 : 1.0, alpha: ((slHit || isBe) ? (isG2 ? 0.58 : isG1 ? 0.45 : 0.35) : 0.20) * alphaScale });
                 }
 
                 const connClr = isGold && ht.status === 'TP_HIT'
-                    ? goldenClrHex
+                    ? goldClr
                     : ht.status === 'TP_HIT'
                         ? tpClrHex
                         : ht.status === 'SL_HIT'
@@ -3506,7 +3597,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                             : ht.status === 'BE_HIT'
                                 ? beClrHex
                                 : isGold
-                                    ? goldenClrHex
+                                    ? goldClr
                                     : ht.status === 'INV_PIVOT_EXIT'
                                         ? invAmberClr
                                         : palette.GAP;
@@ -3527,7 +3618,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                                     .lineTo(cx1 + (cx2 - cx1) * t1, cy1 + (cy2 - cy1) * t1);
                             }
                         }
-                        g.stroke({ color: connClr, width: isGold ? 1.25 : 1.0, alpha: (isGold ? 0.72 : 0.55) * alphaScale });
+                        g.stroke({ color: connClr, width: isG2 ? 1.6 : isG1 ? 1.25 : 1.0, alpha: (isG2 ? 0.85 : isG1 ? 0.72 : 0.55) * alphaScale });
                     }
                 }
             }
@@ -3543,27 +3634,31 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const yEntry = r.priceToY(at.entryPrice);
                 const yTp = r.priceToY(at.tpPrice);
                 const ySl = r.priceToY(at.beArmed ? at.bePrice : at.slPrice);
-                const isGold = highlightGolden && at.isGolden;
-                const alphaScale = dimNonGolden && !at.isGolden ? 0.60 : 1.0;
+                const tier = getEffectiveTier(at);
+                const isG2 = tier === 'G2';
+                const isG1 = tier === 'G1';
+                const isGold = isG1 || isG2;
+                const goldClr = isG2 ? goldenSniperClrHex : goldenClrHex;
+                const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
 
                 if (!useGpu) {
-                    const fillA = (at.isPendingEntry ? 0.06 : (isGold ? 0.13 : 0.10)) * alphaScale;
-                    const tpBoxClr = isGold ? goldenClrHex : tpClrHex;
+                    const fillA = (at.isPendingEntry ? 0.06 : (isG2 ? 0.16 : isG1 ? 0.13 : 0.10)) * alphaScale;
+                    const tpBoxClr = isGold ? goldClr : tpClrHex;
                     g.beginPath();
                     g.rect(x1, Math.min(yEntry, yTp), x2 - x1, Math.max(1, Math.abs(yTp - yEntry)));
                     g.fill({ color: tpBoxClr, alpha: fillA });
-                    g.stroke({ color: tpBoxClr, width: isGold ? 1.25 : 1.0, alpha: (isGold ? 0.55 : 0.35) * alphaScale });
+                    g.stroke({ color: tpBoxClr, width: isG2 ? 1.6 : isG1 ? 1.25 : 1.0, alpha: (isG2 ? 0.72 : isG1 ? 0.55 : 0.35) * alphaScale });
 
                     const slBoxClr = at.beArmed ? beClrHex : slClrHex;
                     g.beginPath();
                     g.rect(x1, Math.min(yEntry, ySl), x2 - x1, Math.max(1, Math.abs(ySl - yEntry)));
                     g.fill({ color: slBoxClr, alpha: (at.isPendingEntry ? 0.06 : 0.10) * alphaScale });
-                    g.stroke({ color: slBoxClr, width: 1.0, alpha: (isGold ? 0.45 : 0.35) * alphaScale });
+                    g.stroke({ color: slBoxClr, width: isG2 ? 1.5 : 1.0, alpha: (isG2 ? 0.58 : isG1 ? 0.45 : 0.35) * alphaScale });
                 }
 
                 g.beginPath();
                 if (drawDashedHorizontalLine(g, x1, x2, yEntry, 4, 3, chartH)) {
-                    g.stroke({ color: isGold ? goldenClrHex : palette.ENTRY_LINE, width: isGold ? 1.2 : 1.0, alpha: (isGold ? 0.85 : 0.72) * alphaScale });
+                    g.stroke({ color: isGold ? goldClr : palette.ENTRY_LINE, width: isG2 ? 1.5 : isG1 ? 1.2 : 1.0, alpha: (isG2 ? 0.92 : isG1 ? 0.85 : 0.72) * alphaScale });
                 }
                 if (at.beArmed) {
                     g.beginPath();
@@ -3791,17 +3886,19 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             }
         }
 
-        const formatGoldenPrefix = (isGolden: boolean, vcsRatio360: number | null) => {
-            if (!highlightGolden || !isGolden) return '';
-            return vcsRatio360 !== null && vcsRatio360 >= 0.85 ? 'G★ ' : 'G ';
+        const formatGoldenPrefix = (tier: StrictCBCGoldenTier) => {
+            if (!highlightGolden || tier === 'NONE') return '';
+            return tier === 'G2' ? 'G2★★ ' : 'G1★ ';
         };
 
         // 6f) Active trade badge right-aligned cleanly inside chart bounds + left-edge R:R labels
         if (showActiveTrades && this.activeTrades.length > 0) {
             for (let i = 0; i < this.activeTrades.length; i++) {
                 const at = this.activeTrades[i];
-                const isGold = highlightGolden && at.isGolden;
-                const alphaScale = dimNonGolden && !at.isGolden ? 0.60 : 1.0;
+                const tier = getEffectiveTier(at);
+                const isGold = tier !== 'NONE';
+                const goldClr = tier === 'G2' ? goldenSniperClrHex : goldenClrHex;
+                const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
                 const xEntry = r.getCandleCenterX(at.entryBar);
                 const xRightRaw = r.getCandleCenterX(activeRightBar);
                 const xRight = Math.min(screenW - 8, xRightRaw);
@@ -3809,12 +3906,12 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const yEntry = Math.max(10, Math.min(chartH - 10, yEntryRaw));
                 const side = at.dir === 1 ? 'LONG' : 'SHORT';
                 const uSign = at.unrealizedR >= 0 ? '+' : '';
-                const gPrefix = formatGoldenPrefix(at.isGolden, at.vcsRatio360);
+                const gPrefix = formatGoldenPrefix(tier);
                 const tag = at.isPendingEntry
                     ? `${gPrefix}PEND ${side}`
                     : `${gPrefix}LIVE ${side} ${uSign}${at.unrealizedR.toFixed(1)}R${at.beArmed ? ' (BE)' : ''}`;
                 const clr = isGold
-                    ? goldenClrHex
+                    ? goldClr
                     : at.beArmed
                         ? beClrHex
                         : (at.dir === 1 ? tpClrHex : slClrHex);
@@ -3829,7 +3926,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         const tpR = at.stopDist > 0 ? Math.abs(at.tpPrice - at.entryPrice) / at.stopDist : 0;
                         const tpLabel = `TP +${tpR.toFixed(1)}R`;
                         const slLabel = at.beArmed ? 'BE' : 'SL -1.0R';
-                        const tpClr = isGold ? goldenClrHex : tpClrHex;
+                        const tpClr = isGold ? goldClr : tpClrHex;
                         const slClr = at.beArmed ? beClrHex : slClrHex;
                         if (Math.abs(yTp - yEntryRaw) >= tradeFontSize + 2) {
                             const tpY = at.dir === 1 ? Math.max(2, yTp + 2) : Math.min(chartH - 2, yTp - 2);
@@ -3855,15 +3952,17 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             tryPlaceLabel(text, fib50FontSize, palette.FIB50, 0.85, finalX, fibLabelAnchor.y, anchorX, 0.5, false);
         }
 
-        // 6h) History trade left-edge R:R labels + right-edge outcome tags (zoom-culled & de-collided)
+        // 6h) History trade left-edge R:R labels (single clean label pair with G1★ / G2★★ tier prefix)
         if (showHistoryTrades && drawHistoryTags && this.historyTrades.length > 0) {
             for (let i = 0; i < this.historyTrades.length; i++) {
                 const ht = this.historyTrades[i];
                 const xEntry = r.getCandleCenterX(ht.entryBar);
                 const xExit = r.getCandleCenterX(ht.exitBarIndex);
                 if (Math.max(xEntry, xExit) < minX || Math.min(xEntry, xExit) > maxX) continue;
-                const isGold = highlightGolden && ht.isGolden;
-                const alphaScale = dimNonGolden && !ht.isGolden ? 0.60 : 1.0;
+                const tier = getEffectiveTier(ht);
+                const isGold = tier !== 'NONE';
+                const goldClr = tier === 'G2' ? goldenSniperClrHex : goldenClrHex;
+                const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
                 const yEntry = r.priceToY(ht.entryPrice);
                 const yTp = r.priceToY(ht.tpPrice);
                 const ySl = r.priceToY(ht.beArmed ? ht.bePrice : ht.slPrice);
@@ -3871,7 +3970,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 // Single clean left-edge label pair (Long: TP top-left, SL/BE bottom-left; Short: inverted)
                 const xLeft = Math.max(4, Math.min(xEntry, xExit) + 3);
                 if (xLeft < screenW - 12) {
-                    const gPrefix = formatGoldenPrefix(ht.isGolden, ht.vcsRatio360);
+                    const gPrefix = formatGoldenPrefix(tier);
                     const tpR = ht.stopDist > 0 ? Math.abs(ht.tpPrice - ht.entryPrice) / ht.stopDist : 0;
                     const sign = ht.realizedR >= 0 ? '+' : '';
                     const tpLabel = ht.status === 'TP_HIT'
@@ -3886,7 +3985,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                                 : ht.status === 'GAP_RESET'
                                     ? `${gPrefix}GAP ${sign}${ht.realizedR.toFixed(1)}R`
                                     : (ht.beArmed ? 'BE' : 'SL -1.0R');
-                    const tpClr = isGold ? goldenClrHex : tpClrHex;
+                    const tpClr = isGold ? goldClr : tpClrHex;
                     const slClr = ht.status === 'BE_HIT' || (ht.beArmed && ht.status === 'TP_HIT')
                         ? beClrHex
                         : ht.status === 'INV_PIVOT_EXIT'

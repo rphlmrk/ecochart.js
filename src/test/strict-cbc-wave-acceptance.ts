@@ -2,6 +2,7 @@ import { DataStore } from '../data/DataStore';
 import { alertManager } from '../alerts/AlertManager';
 import {
     StrictCBCWaveIndicator,
+    classifyStrictCBCGoldenTier,
     computeDirectionalEfficiency10,
     computeMacroSweepTradeSummary,
     createInitialWaveLabelerState,
@@ -482,6 +483,8 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         approxEq(ind.getParam<number>('feeCostR', 0), 0.05, 1e-9, 'feeCostR default 0.05');
         assert(ind.getParam<boolean>('highlightGoldenTrades', false) === true, 'highlightGoldenTrades default true');
         assert(ind.getParam<string>('goldenTradeColor', '') === '#D97706', 'goldenTradeColor default #D97706');
+        assert(ind.getParam<string>('goldenSniperColor', '') === '#B45309', 'goldenSniperColor default #B45309');
+        assert(ind.getParam<string>('goldenHighlightRule', '') === 'Golden 1 & 2 (Session + VCS>=0.85)', 'goldenHighlightRule default');
         assert(ind.getParam<boolean>('showConfirmDiamonds', true) === false, 'showConfirmDiamonds default false');
         assert(ind.getParam<string>('macroExtFormat', '') === 'Ratio Only', 'macroExtFormat default Ratio Only');
         assert(ind.getParam<boolean>('enableSweepAlerts', true) === false, 'enableSweepAlerts default false');
@@ -562,7 +565,7 @@ export function runStrictCBCWaveAcceptanceTests(): void {
             signalBar: 18, signalTime: rangeBars[18][0], entryBar: 19, entryTime: rangeBars[19][0],
             entryPrice: 100, slPrice: 95, tpPrice: 115, bePrice: 100.25, stopDist: 5, atr14: 3.33,
             beArmed: false, beArmedBar: -1, isPendingEntry: false, sessionTag: 'GOLDEN',
-            isGolden: true, vcsRatio360: 1.1, dirEff10: 0.3, microPivotCount: 1, microFlipCount: 0,
+            isGolden: true, microAligned: true, vcsRatio360: 1.1, dirEff10: 0.3, microPivotCount: 1, microFlipCount: 0,
             extRatio: 0.5, extZone: 'DEEP', unrealizedR: 0, mfeR: 0, maeR: 0
         }];
         ind.calculate(dsRange);
@@ -572,5 +575,100 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         ind.destroy();
     }
 
-    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (9/9 suites)');
+    // 10. Golden Rule 1 (G1★) vs Golden Rule 2 Sniper (G2★★) classification & microAligned propagation
+    {
+        const defaultRule = 'Golden 1 & 2 (Session + VCS>=0.85)' as const;
+
+        // G1★: 10-16U (GOLDEN) + VCS >= 0.85, unaligned
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'GOLDEN', vcsRatio360: 0.90, microAligned: false }, defaultRule) === 'G1',
+            '10-16U + VCS>=0.85 (unaligned) must be G1★'
+        );
+        // G2★★: 10-16U (GOLDEN) + VCS >= 0.85 + E5a micro-aligned
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'GOLDEN', vcsRatio360: 0.90, microAligned: true }, defaultRule) === 'G2',
+            '10-16U + VCS>=0.85 + E5a must be G2★★'
+        );
+        // G2★★: 07-10U (LDN) + VCS >= 0.85 + E5a micro-aligned
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'LDN', vcsRatio360: 0.85, microAligned: true }, defaultRule) === 'G2',
+            '07-10U + VCS>=0.85 + E5a must be G2★★'
+        );
+        // LDN without E5a is NOT Golden
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'LDN', vcsRatio360: 1.20, microAligned: false }, defaultRule) === 'NONE',
+            '07-10U without E5a must be NONE'
+        );
+        // 10-16U with VCS = 0.50 on 1m MUST NOT be Golden under default rule
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'GOLDEN', vcsRatio360: 0.50, microAligned: false }, defaultRule) === 'NONE',
+            '10-16U with VCS=0.50 on 1m must NOT be Golden (unaligned)'
+        );
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'GOLDEN', vcsRatio360: 0.50, microAligned: true }, defaultRule) === 'NONE',
+            '10-16U with VCS=0.50 on 1m must NOT be Golden (aligned)'
+        );
+        // Non-1m (vcsRatio360 === null) treats vcsPass = true
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'GOLDEN', vcsRatio360: null, microAligned: false }, defaultRule) === 'G1',
+            'Non-1m null VCS in 10-16U (unaligned) highlights as G1★'
+        );
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'LDN', vcsRatio360: null, microAligned: true }, defaultRule) === 'G2',
+            'Non-1m null VCS in 07-10U (aligned) highlights as G2★★'
+        );
+        // OFF session is never Golden even with high VCS + E5a
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'OFF', vcsRatio360: 2.0, microAligned: true }, defaultRule) === 'NONE',
+            'OFF session is always NONE'
+        );
+        // Alternate rules
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'GOLDEN', vcsRatio360: 0.90, microAligned: true }, 'Golden 1 Only (10-16U + VCS)') === 'G1',
+            'Golden 1 Only maps aligned 10-16U + VCS to G1'
+        );
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'LDN', vcsRatio360: 0.90, microAligned: true }, 'Golden 1 Only (10-16U + VCS)') === 'NONE',
+            'Golden 1 Only excludes LDN'
+        );
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'GOLDEN', vcsRatio360: 0.90, microAligned: false }, 'Golden 2 Only (07-16U + VCS + E5a)') === 'NONE',
+            'Golden 2 Only excludes unaligned GOLDEN'
+        );
+        assert(
+            classifyStrictCBCGoldenTier({ sessionTag: 'GOLDEN', vcsRatio360: 0.50, microAligned: false }, 'Session Time Only (10-16U)') === 'G1',
+            'Session Time Only highlights 10-16U regardless of VCS'
+        );
+
+        // Verify microAligned propagates from StrictCBCWaveNode -> ActiveTrade & HistoryTrade & journal markdown
+        const barsProp = packOhlc([
+            [tGolden, 100, 101, 99, 100],          // 0: aligned signal -> G2★★
+            [tGolden + baseMs, 100, 150, 99, 148], // 1: TP hit closes trade 1
+            [tLdn, 100, 101, 99, 100],             // 2: unaligned LDN signal -> NONE
+            [tLdn + baseMs, 100, 102, 99, 101]     // 3: active trade 2
+        ]);
+        const telemProp = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [makeMacroSweepNode(1, 0, tGolden, 101, 1, 1, 0, true)] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+            makeTelemetry({ barIndex: 2, timestamp: tLdn, vcsRatio360: 1.0, waveNodesOnBar: [makeMacroSweepNode(2, 2, tLdn, 101, 1, 1, 0, false)] }),
+            makeTelemetry({ barIndex: 3, timestamp: tLdn + baseMs, vcsRatio360: 1.0 })
+        ];
+        const propRes = stepMacroSweepTrades(barsProp, telemProp, baseMs, {
+            ...DEFAULT_CFG,
+            sweepSessionFilter: 'All 24h',
+            onlyMicroAligned: false,
+            minVcsRatio360: 0
+        });
+        assert(propRes.historyTrades.length === 1 && propRes.historyTrades[0].microAligned === true, 'historyTrades[0].microAligned must be true');
+        assert(propRes.activeTrades.length === 1 && propRes.activeTrades[0].microAligned === false, 'activeTrades[0].microAligned must be false');
+        const mdProp = exportMacroSweepJournalMarkdown('BTCUSDT', propRes.activeTrades, propRes.historyTrades, propRes.summary, {
+            ...DEFAULT_CFG,
+            sweepSessionFilter: 'All 24h',
+            onlyMicroAligned: false,
+            minVcsRatio360: 0
+        });
+        assert(mdProp.includes('GOLDEN G2★★'), 'Journal markdown marks aligned GOLDEN VCS>=0.85 trade as GOLDEN G2★★');
+    }
+
+    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (10/10 suites)');
 }
