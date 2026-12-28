@@ -1829,20 +1829,74 @@ export function stepStrictCBCWaveLabeler(
     return { nextState, node, macroRef };
 }
 
+function clipSegmentToViewport(
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    minX: number,
+    minY: number,
+    maxX: number,
+    maxY: number
+): [number, number, number, number] | null {
+    if (
+        !Number.isFinite(x1) || !Number.isFinite(y1) ||
+        !Number.isFinite(x2) || !Number.isFinite(y2) ||
+        !Number.isFinite(minX) || !Number.isFinite(minY) ||
+        !Number.isFinite(maxX) || !Number.isFinite(maxY)
+    ) {
+        return null;
+    }
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    let t0 = 0;
+    let t1 = 1;
+    const checks: Array<[number, number]> = [
+        [-dx, x1 - minX],
+        [dx, maxX - x1],
+        [-dy, y1 - minY],
+        [dy, maxY - y1]
+    ];
+    for (let i = 0; i < 4; i++) {
+        const [p, q] = checks[i];
+        if (p === 0) {
+            if (q < 0) return null;
+        } else {
+            const r = q / p;
+            if (p < 0) {
+                if (r > t1) return null;
+                if (r > t0) t0 = r;
+            } else {
+                if (r < t0) return null;
+                if (r < t1) t1 = r;
+            }
+        }
+    }
+    return [x1 + t0 * dx, y1 + t0 * dy, x1 + t1 * dx, y1 + t1 * dy];
+}
+
 function drawDashedHorizontalLine(
     g: Graphics,
     x1: number,
     x2: number,
     y: number,
     dash = 6,
-    gap = 4
+    gap = 4,
+    chartH?: number
 ): boolean {
     const start = Math.min(x1, x2);
     const end = Math.max(x1, x2);
     if (!Number.isFinite(start) || !Number.isFinite(end) || !Number.isFinite(y) || end <= start) {
         return false;
     }
+    if (chartH !== undefined && (y < -20 || y > chartH + 20)) {
+        return false;
+    }
     const step = dash + gap;
+    if (!Number.isFinite(step) || step <= 0 || dash <= 0 || (end - start) / step > 1000) {
+        g.moveTo(start, y).lineTo(end, y);
+        return true;
+    }
     let drawn = false;
     for (let x = start; x < end; x += step) {
         const segEnd = Math.min(end, x + dash);
@@ -3213,8 +3267,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const x1 = Math.max(minX, r.getCandleCenterX(seg.startBar));
                 const x2 = Math.min(maxX, r.getCandleCenterX(seg.endBar));
                 if (x2 <= x1) continue;
-                hasHist = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeTop), 5, 4) || hasHist;
-                hasHist = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeBot), 5, 4) || hasHist;
+                hasHist = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeTop), 5, 4, chartH) || hasHist;
+                hasHist = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeBot), 5, 4, chartH) || hasHist;
             }
             if (hasHist) {
                 g.stroke({ color: palette.RANGE_LINE, width: 1.0, alpha: 0.28 });
@@ -3229,8 +3283,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const x1 = Math.max(minX, r.getCandleCenterX(seg.startBar));
                 const x2 = Math.min(screenW - 8, r.getCandleCenterX(Math.max(seg.endBar, activeRangeEndBar)));
                 if (x2 <= x1) continue;
-                hasActive = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeTop), 5, 4) || hasActive;
-                hasActive = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeBot), 5, 4) || hasActive;
+                hasActive = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeTop), 5, 4, chartH) || hasActive;
+                hasActive = drawDashedHorizontalLine(g, x1, x2, r.priceToY(seg.rangeBot), 5, 4, chartH) || hasActive;
             }
             if (hasActive) {
                 g.stroke({ color: palette.RANGE_LINE, width: 1.2, alpha: 0.65 });
@@ -3247,7 +3301,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             const y50 = r.priceToY(fib50);
             if (x2 > x1) {
                 g.beginPath();
-                if (drawDashedHorizontalLine(g, x1, x2, y50, 4, 3)) {
+                if (drawDashedHorizontalLine(g, x1, x2, y50, 4, 3, chartH)) {
                     g.stroke({ color: palette.FIB50, width: 1.0, alpha: 0.72 });
                 }
                 fibLabelAnchor = { x: x2, y: y50, price: fib50, text: this.activeFib50.label };
@@ -3456,16 +3510,26 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                                     : ht.status === 'INV_PIVOT_EXIT'
                                         ? invAmberClr
                                         : palette.GAP;
-                const dist = Math.hypot(xExit - xEntry, yExit - yEntry);
-                const steps = Math.max(1, Math.floor(dist / 6));
-                g.beginPath();
-                for (let s = 0; s < steps; s += 2) {
-                    const t0 = s / steps;
-                    const t1 = Math.min(1, (s + 1) / steps);
-                    g.moveTo(xEntry + (xExit - xEntry) * t0, yEntry + (yExit - yEntry) * t0)
-                        .lineTo(xEntry + (xExit - xEntry) * t1, yEntry + (yExit - yEntry) * t1);
+                const clipped = clipSegmentToViewport(xEntry, yEntry, xExit, yExit, minX, -40, maxX, chartH + 40);
+                if (clipped) {
+                    const [cx1, cy1, cx2, cy2] = clipped;
+                    const dist = Math.hypot(cx2 - cx1, cy2 - cy1);
+                    if (Number.isFinite(dist) && dist > 0) {
+                        const rawSteps = Math.max(1, Math.floor(dist / 6));
+                        g.beginPath();
+                        if (rawSteps > 400) {
+                            g.moveTo(cx1, cy1).lineTo(cx2, cy2);
+                        } else {
+                            for (let s = 0; s < rawSteps; s += 2) {
+                                const t0 = s / rawSteps;
+                                const t1 = Math.min(1, (s + 1) / rawSteps);
+                                g.moveTo(cx1 + (cx2 - cx1) * t0, cy1 + (cy2 - cy1) * t0)
+                                    .lineTo(cx1 + (cx2 - cx1) * t1, cy1 + (cy2 - cy1) * t1);
+                            }
+                        }
+                        g.stroke({ color: connClr, width: isGold ? 1.25 : 1.0, alpha: (isGold ? 0.72 : 0.55) * alphaScale });
+                    }
                 }
-                g.stroke({ color: connClr, width: isGold ? 1.25 : 1.0, alpha: (isGold ? 0.72 : 0.55) * alphaScale });
             }
         }
 
@@ -3498,12 +3562,12 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 }
 
                 g.beginPath();
-                if (drawDashedHorizontalLine(g, x1, x2, yEntry, 4, 3)) {
+                if (drawDashedHorizontalLine(g, x1, x2, yEntry, 4, 3, chartH)) {
                     g.stroke({ color: isGold ? goldenClrHex : palette.ENTRY_LINE, width: isGold ? 1.2 : 1.0, alpha: (isGold ? 0.85 : 0.72) * alphaScale });
                 }
                 if (at.beArmed) {
                     g.beginPath();
-                    if (drawDashedHorizontalLine(g, x1, x2, ySl, 4, 2)) {
+                    if (drawDashedHorizontalLine(g, x1, x2, ySl, 4, 2, chartH)) {
                         g.stroke({ color: beClrHex, width: 1.25, alpha: 0.85 * alphaScale });
                     }
                 }

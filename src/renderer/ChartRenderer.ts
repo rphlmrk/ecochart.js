@@ -431,10 +431,16 @@ export class ChartRenderer {
                 if (h > maxP) maxP = h;
                 if (l < minP) minP = l;
             }
-            const range = maxP - minP || 1;
-            this.currentMaxPrice = maxP + (range * 0.1);
-            this.currentMinPrice = minP - (range * 0.1);
-            this.cameraY = 0;
+            if (visEnd > visStart && Number.isFinite(minP) && Number.isFinite(maxP) && maxP > minP) {
+                const range = maxP - minP;
+                this.currentMaxPrice = maxP + (range * 0.1);
+                this.currentMinPrice = minP - (range * 0.1);
+                this.cameraY = 0;
+            } else if (visEnd > visStart && Number.isFinite(minP) && Number.isFinite(maxP) && maxP === minP) {
+                this.currentMaxPrice = maxP + 0.5;
+                this.currentMinPrice = minP - 0.5;
+                this.cameraY = 0;
+            }
         }
 
         // Check if the live forming candle is visible on screen

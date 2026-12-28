@@ -89,6 +89,8 @@ export interface SavedPaneState {
     timeframe: string;
     chartMode: string;
     isAutoScale: boolean;
+    minPrice?: number;
+    maxPrice?: number;
     candleHtfTimeframe?: string;
     candleHtfCustomMins?: number;
     autoPeekOnClose?: boolean;
@@ -2128,11 +2130,19 @@ export class EcoChart {
     }
 
     public serialize(): SavedPaneState {
+        const hasValidManualScale =
+            !this.renderer.isAutoScale &&
+            Number.isFinite(this.renderer.currentMinPrice) &&
+            Number.isFinite(this.renderer.currentMaxPrice) &&
+            this.renderer.currentMaxPrice > this.renderer.currentMinPrice;
         return {
             symbol: this.currentSymbol,
             timeframe: this.currentInterval,
             chartMode: this.renderer.chartMode,
             isAutoScale: this.renderer.isAutoScale,
+            ...(hasValidManualScale
+                ? { minPrice: this.renderer.currentMinPrice, maxPrice: this.renderer.currentMaxPrice }
+                : {}),
             candleHtfTimeframe: this.candleHtfTimeframe,
             candleHtfCustomMins: this.candleHtfCustomMins,
             autoPeekOnClose: this.autoPeekCadence !== 'off',
@@ -2167,7 +2177,20 @@ export class EcoChart {
         await this.drawingManager.loadDrawings(this.currentSymbol);
 
         this.renderer.chartMode = (state.chartMode as any) || 'candles';
-        this.renderer.isAutoScale = state.isAutoScale ?? true;
+        const savedAutoScale = state.isAutoScale ?? true;
+        const hasValidSavedBounds =
+            typeof state.minPrice === 'number' &&
+            typeof state.maxPrice === 'number' &&
+            Number.isFinite(state.minPrice) &&
+            Number.isFinite(state.maxPrice) &&
+            state.maxPrice > state.minPrice;
+        if (!savedAutoScale && hasValidSavedBounds) {
+            this.renderer.isAutoScale = false;
+            this.renderer.currentMinPrice = state.minPrice!;
+            this.renderer.currentMaxPrice = state.maxPrice!;
+        } else {
+            this.renderer.isAutoScale = true;
+        }
 
         this.indicatorManager.activeIndicators = [];
         if (state.indicators) {

@@ -676,6 +676,7 @@ export class MarketSessionsIndicator extends BaseIndicator {
 
                 const yHigh = r.priceToY(box.high);
                 const yLow = r.priceToY(box.low);
+                if (!Number.isFinite(yHigh) || !Number.isFinite(yLow) || yLow < -40 || yHigh > mainH + 40) continue;
                 const boxW = Math.max(2, x2 - x1);
                 const boxH = Math.max(2, yLow - yHigh);
                 const yMean = r.priceToY((box.high + box.low) * 0.5);
@@ -712,14 +713,21 @@ export class MarketSessionsIndicator extends BaseIndicator {
                     g.fill({ color: 0xFFA726, alpha: 0.14 });
                 }
 
+                const clipBounds = { minX: -40, minY: -40, maxX: screenW + 40, maxY: mainH + 40 };
                 // Dotted vertical line separating pre-open
+                let hasPreLine = false;
                 for (let i = 0; i < visibleBoxes.length; i++) {
                     const vb = visibleBoxes[i];
                     if (vb.hasPreOpen) {
-                        StrokeEngine.addDashedLinePath(g, vb.xPre1, vb.yHigh, vb.xPre1, vb.yLow, 'dotted', 2, 3);
+                        const cyHigh = Math.max(-40, Math.min(mainH + 40, vb.yHigh));
+                        const cyLow = Math.max(-40, Math.min(mainH + 40, vb.yLow));
+                        if (cyLow > cyHigh) {
+                            StrokeEngine.addDashedLinePath(g, vb.xPre1, cyHigh, vb.xPre1, cyLow, 'dotted', 2, 3, clipBounds);
+                            hasPreLine = true;
+                        }
                     }
                 }
-                g.stroke({ color: 0xFFA726, width: 1, alpha: 0.65 });
+                if (hasPreLine) g.stroke({ color: 0xFFA726, width: 1, alpha: 0.65 });
             }
 
             // 2. Batch Fill Core Session Range Boxes
@@ -758,21 +766,30 @@ export class MarketSessionsIndicator extends BaseIndicator {
                 g.fill({ color: parsedColor.color, alpha: boxFillAlpha * 1.6 });
             }
 
+            const clipBounds = { minX: -40, minY: -40, maxX: screenW + 40, maxY: mainH + 40 };
             // 5. Batch Range Outlines (Entire session box extends to x2 when next pre-market starts)
             if (rangeOutline) {
                 for (let i = 0; i < visibleBoxes.length; i++) {
                     const vb = visibleBoxes[i];
                     const outlineRight = vb.x2;
+                    const cyHigh = Math.max(-40, Math.min(mainH + 40, vb.yHigh));
+                    const cyLow = Math.max(-40, Math.min(mainH + 40, vb.yLow));
 
-                    // Continuous box boundary from x1 to x2
-                    StrokeEngine.addDashedLinePath(g, vb.x1, vb.yHigh, outlineRight, vb.yHigh, 'dotted', 2, 3);
-                    StrokeEngine.addDashedLinePath(g, outlineRight, vb.yHigh, outlineRight, vb.yLow, 'dotted', 2, 3);
-                    StrokeEngine.addDashedLinePath(g, outlineRight, vb.yLow, vb.x1, vb.yLow, 'dotted', 2, 3);
-                    StrokeEngine.addDashedLinePath(g, vb.x1, vb.yLow, vb.x1, vb.yHigh, 'dotted', 2, 3);
+                    // Continuous box boundary from x1 to x2 (only draw horizontal edges if within viewport Y)
+                    if (vb.yHigh >= -40 && vb.yHigh <= mainH + 40) {
+                        StrokeEngine.addDashedLinePath(g, vb.x1, vb.yHigh, outlineRight, vb.yHigh, 'dotted', 2, 3, clipBounds);
+                    }
+                    if (cyLow > cyHigh) {
+                        StrokeEngine.addDashedLinePath(g, outlineRight, cyHigh, outlineRight, cyLow, 'dotted', 2, 3, clipBounds);
+                        StrokeEngine.addDashedLinePath(g, vb.x1, cyLow, vb.x1, cyHigh, 'dotted', 2, 3, clipBounds);
+                    }
+                    if (vb.yLow >= -40 && vb.yLow <= mainH + 40) {
+                        StrokeEngine.addDashedLinePath(g, outlineRight, vb.yLow, vb.x1, vb.yLow, 'dotted', 2, 3, clipBounds);
+                    }
 
                     // Subtly mark core market close if session was extended to next pre-market
-                    if (vb.box.endIdx > vb.box.coreEndIdx && vb.xCoreEnd > vb.x1 && vb.xCoreEnd < vb.x2) {
-                        StrokeEngine.addDashedLinePath(g, vb.xCoreEnd, vb.yHigh, vb.xCoreEnd, vb.yLow, 'dotted', 2, 4);
+                    if (vb.box.endIdx > vb.box.coreEndIdx && vb.xCoreEnd > vb.x1 && vb.xCoreEnd < vb.x2 && cyLow > cyHigh) {
+                        StrokeEngine.addDashedLinePath(g, vb.xCoreEnd, cyHigh, vb.xCoreEnd, cyLow, 'dotted', 2, 4, clipBounds);
                     }
                 }
                 g.stroke({
@@ -785,16 +802,22 @@ export class MarketSessionsIndicator extends BaseIndicator {
 
             // 6. Batch Mean / Midpoint lines
             if (showMean) {
+                let hasMean = false;
                 for (let i = 0; i < visibleBoxes.length; i++) {
                     const vb = visibleBoxes[i];
-                    StrokeEngine.addDashedLinePath(g, vb.x1, vb.yMean, vb.x2, vb.yMean, 'dashed', 6, 4);
+                    if (vb.yMean >= -40 && vb.yMean <= mainH + 40) {
+                        StrokeEngine.addDashedLinePath(g, vb.x1, vb.yMean, vb.x2, vb.yMean, 'dashed', 6, 4, clipBounds);
+                        hasMean = true;
+                    }
                 }
-                g.stroke({
-                    color: parsedColor.color,
-                    width: 1,
-                    alpha: Math.min(1.0, boxFillAlpha * 2.5 + 0.4),
-                    cap: 'butt'
-                });
+                if (hasMean) {
+                    g.stroke({
+                        color: parsedColor.color,
+                        width: 1,
+                        alpha: Math.min(1.0, boxFillAlpha * 2.5 + 0.4),
+                        cap: 'butt'
+                    });
+                }
             }
 
             // 7. Opening Bell Vertical Line & Diamond Pip (Phase 2 Open)
@@ -835,10 +858,10 @@ export class MarketSessionsIndicator extends BaseIndicator {
                 let hasOrb = false;
                 for (let i = 0; i < visibleBoxes.length; i++) {
                     const vb = visibleBoxes[i];
-                    if (vb.box.orbHigh > -Infinity && vb.box.orbLow < Infinity && vb.x2 > vb.xOrb2) {
+                    if (vb.box.orbHigh > -Infinity && vb.box.orbLow < Infinity && vb.x2 > vb.xOrb2 && vb.yOrbHigh >= -40 && vb.yOrbHigh <= mainH + 40) {
                         const startX = Math.max(0, vb.xOrb2);
                         if (vb.x2 > startX) {
-                            StrokeEngine.addDashedLinePath(g, startX, vb.yOrbHigh, vb.x2, vb.yOrbHigh, 'dashed', 5, 3);
+                            StrokeEngine.addDashedLinePath(g, startX, vb.yOrbHigh, vb.x2, vb.yOrbHigh, 'dashed', 5, 3, clipBounds);
                             hasOrb = true;
                         }
                     }
@@ -850,10 +873,10 @@ export class MarketSessionsIndicator extends BaseIndicator {
                 let hasOrbLow = false;
                 for (let i = 0; i < visibleBoxes.length; i++) {
                     const vb = visibleBoxes[i];
-                    if (vb.box.orbHigh > -Infinity && vb.box.orbLow < Infinity && vb.x2 > vb.xOrb2) {
+                    if (vb.box.orbHigh > -Infinity && vb.box.orbLow < Infinity && vb.x2 > vb.xOrb2 && vb.yOrbLow >= -40 && vb.yOrbLow <= mainH + 40) {
                         const startX = Math.max(0, vb.xOrb2);
                         if (vb.x2 > startX) {
-                            StrokeEngine.addDashedLinePath(g, startX, vb.yOrbLow, vb.x2, vb.yOrbLow, 'dashed', 5, 3);
+                            StrokeEngine.addDashedLinePath(g, startX, vb.yOrbLow, vb.x2, vb.yOrbLow, 'dashed', 5, 3, clipBounds);
                             hasOrbLow = true;
                         }
                     }

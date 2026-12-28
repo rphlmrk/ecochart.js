@@ -72,24 +72,30 @@ export class PriceAxisRenderer {
 
         const visibleMax = this.renderer.yToPrice(0);
         const visibleMin = this.renderer.yToPrice(mainChartHeight);
-        const firstPrice = Math.ceil(Math.min(visibleMin, visibleMax) / step) * step;
+        const maxVisible = Math.max(visibleMin, visibleMax);
+        const minVisible = Math.min(visibleMin, visibleMax);
+        if (Number.isFinite(step) && step > 0 && Number.isFinite(minVisible) && Number.isFinite(maxVisible)) {
+            const firstPrice = Math.ceil(minVisible / step) * step;
+            if (Number.isFinite(firstPrice)) {
+                this.ctx.font = '11px sans-serif';
+                this.ctx.textAlign = 'center'; // Center text horizontally
+                this.ctx.textBaseline = 'middle';
+                this.ctx.fillStyle = this.hexToCSS(this.renderer.axisTextColor);
+                this.ctx.strokeStyle = this.hexToCSS(this.renderer.gridColor);
 
-        this.ctx.font = '11px sans-serif';
-        this.ctx.textAlign = 'center'; // Center text horizontally
-        this.ctx.textBaseline = 'middle';
-        this.ctx.fillStyle = this.hexToCSS(this.renderer.axisTextColor);
-        this.ctx.strokeStyle = this.hexToCSS(this.renderer.gridColor);
+                let tickCount = 0;
+                for (let p = firstPrice; p <= maxVisible && tickCount < 100; p += step, tickCount++) {
+                    const y = Math.round(this.renderer.priceToY(p)) + 0.5;
+                    if (!Number.isFinite(y) || y < 0 || y > mainChartHeight) continue;
 
-        for (let p = firstPrice; p <= Math.max(visibleMin, visibleMax); p += step) {
-            const y = Math.round(this.renderer.priceToY(p)) + 0.5;
-            if (y < 0 || y > mainChartHeight) continue;
+                    this.ctx.beginPath();
+                    this.ctx.moveTo(0, y);
+                    this.ctx.lineTo(4, y);
+                    this.ctx.stroke();
 
-            this.ctx.beginPath();
-            this.ctx.moveTo(0, y);
-            this.ctx.lineTo(4, y);
-            this.ctx.stroke();
-
-            this.ctx.fillText(p.toFixed(2), w / 2, y);
+                    this.ctx.fillText(p.toFixed(2), w / 2, y);
+                }
+            }
         }
 
         // 4. Oscillator Scale (Sub-panel ticks)
