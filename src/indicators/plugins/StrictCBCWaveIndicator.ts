@@ -3804,60 +3804,41 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const yTp = r.priceToY(ht.tpPrice);
                 const ySl = r.priceToY(ht.beArmed ? ht.bePrice : ht.slPrice);
 
-                // Left-edge R:R labels
+                // Single clean left-edge label pair (Long: TP top-left, SL/BE bottom-left; Short: inverted)
                 const xLeft = Math.max(4, Math.min(xEntry, xExit) + 3);
                 if (xLeft < screenW - 12) {
+                    const gPrefix = formatGoldenPrefix(ht.isGolden, ht.vcsRatio360);
                     const tpR = ht.stopDist > 0 ? Math.abs(ht.tpPrice - ht.entryPrice) / ht.stopDist : 0;
+                    const sign = ht.realizedR >= 0 ? '+' : '';
                     const tpLabel = ht.status === 'TP_HIT'
-                        ? `TP +${ht.realizedR.toFixed(2)}R`
+                        ? `${gPrefix}TP ${sign}${ht.realizedR.toFixed(2)}R`
                         : `TP +${tpR.toFixed(1)}R`;
-                    const slLabel = ht.beArmed ? 'BE' : 'SL -1.0R';
+                    const slLabel = ht.status === 'BE_HIT'
+                        ? (Math.abs(ht.realizedR) < 0.005 ? `${gPrefix}BE` : `${gPrefix}BE ${sign}${ht.realizedR.toFixed(2)}R`)
+                        : ht.status === 'SL_HIT'
+                            ? `${gPrefix}SL ${sign}${ht.realizedR.toFixed(2)}R`
+                            : ht.status === 'INV_PIVOT_EXIT'
+                                ? `${gPrefix}INV ${sign}${ht.realizedR.toFixed(1)}R`
+                                : ht.status === 'GAP_RESET'
+                                    ? `${gPrefix}GAP ${sign}${ht.realizedR.toFixed(1)}R`
+                                    : (ht.beArmed ? 'BE' : 'SL -1.0R');
                     const tpClr = isGold ? goldenClrHex : tpClrHex;
-                    const slClr = ht.beArmed ? beClrHex : slClrHex;
+                    const slClr = ht.status === 'BE_HIT' || (ht.beArmed && ht.status === 'TP_HIT')
+                        ? beClrHex
+                        : ht.status === 'INV_PIVOT_EXIT'
+                            ? invAmberClr
+                            : ht.status === 'GAP_RESET'
+                                ? palette.GAP
+                                : slClrHex;
                     if (Math.abs(yTp - yEntry) >= tradeFontSize + 2) {
                         const tpY = ht.dir === 1 ? Math.max(2, yTp + 2) : Math.min(chartH - 2, yTp - 2);
-                        tryPlaceLabel(tpLabel, tradeFontSize, tpClr, 0.88 * alphaScale, xLeft, tpY, 0, ht.dir === 1 ? 0 : 1, false);
+                        tryPlaceLabel(tpLabel, tradeFontSize, tpClr, 0.92 * alphaScale, xLeft, tpY, 0, ht.dir === 1 ? 0 : 1, false);
                     }
                     if (Math.abs(ySl - yEntry) >= tradeFontSize + 2) {
                         const slY = ht.dir === 1 ? Math.min(chartH - 2, ySl - 2) : Math.max(2, ySl + 2);
-                        tryPlaceLabel(slLabel, tradeFontSize, slClr, 0.88 * alphaScale, xLeft, slY, 0, ht.dir === 1 ? 1 : 0, false);
+                        tryPlaceLabel(slLabel, tradeFontSize, slClr, 0.92 * alphaScale, xLeft, slY, 0, ht.dir === 1 ? 1 : 0, false);
                     }
                 }
-
-                // Right-edge concise hit outcome tag inside hit box
-                if (xExit < minX || xExit > maxX) continue;
-                const yTarget = ht.status === 'TP_HIT' ? yTp : ySl;
-                const boxTop = Math.min(yEntry, yTarget);
-                const boxBot = Math.max(yEntry, yTarget);
-                const yCenter = boxBot - boxTop >= 16
-                    ? Math.max(boxTop + 8, Math.min(boxBot - 8, (boxTop + boxBot) * 0.5))
-                    : (boxTop + boxBot) * 0.5;
-                const yClamped = Math.max(10, Math.min(chartH - 10, yCenter));
-
-                const sign = ht.realizedR >= 0 ? '+' : '';
-                const gPrefix = formatGoldenPrefix(ht.isGolden, ht.vcsRatio360);
-                const outcomeText = ht.status === 'TP_HIT'
-                    ? `${gPrefix}${sign}${ht.realizedR.toFixed(2)}R`
-                    : ht.status === 'BE_HIT'
-                        ? (Math.abs(ht.realizedR) < 0.005 ? `${gPrefix}BE` : `${gPrefix}BE ${sign}${ht.realizedR.toFixed(2)}R`)
-                        : ht.status === 'SL_HIT'
-                            ? `${gPrefix}${sign}${ht.realizedR.toFixed(2)}R`
-                            : ht.status === 'INV_PIVOT_EXIT'
-                                ? `${gPrefix}INV ${sign}${ht.realizedR.toFixed(1)}R`
-                                : `${gPrefix}GAP ${sign}${ht.realizedR.toFixed(1)}R`;
-                const connClr = isGold
-                    ? goldenClrHex
-                    : ht.status === 'TP_HIT'
-                        ? tpClrHex
-                        : ht.status === 'SL_HIT'
-                            ? slClrHex
-                            : ht.status === 'BE_HIT'
-                                ? beClrHex
-                                : ht.status === 'INV_PIVOT_EXIT'
-                                    ? invAmberClr
-                                    : palette.GAP;
-                const xTag = Math.max(24, Math.min(screenW - 8, xExit - 4));
-                tryPlaceLabel(outcomeText, tradeFontSize, connClr, 0.92 * alphaScale, xTag, yClamped, 1, 0.5, false);
             }
         }
 
