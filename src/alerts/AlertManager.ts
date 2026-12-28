@@ -10,6 +10,7 @@ export class AlertManager {
     private history: TriggerEvent[] = [];
     private lastPrices = new Map<string, number>();
     private triggeredChronosFlipIds = new Set<string>();
+    private triggeredWaveSweepIds = new Set<string>();
     private subscribers = new Set<() => void>();
 
     private constructor() {
@@ -627,6 +628,98 @@ export class AlertManager {
             ForegroundServiceManager.updateServiceStatus(
                 normSymbol,
                 `CHRONOS V5.2: ${sideLabel} S${params.swingCount} @ $${params.entryPrice.toLocaleString()}`
+            );
+
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('ecochart-alert-triggered', { detail: triggerEvent }));
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Strict CBC Wave Confirmed Macro Sweep Alert (deduplicated per symbol + sweepId).
+     * Returns true if the alert fired, false if deduplicated.
+     */
+    public triggerStrictCBCWaveSweepAlert(params: {
+        readonly sweepId: string;
+        readonly symbol: string;
+        readonly dir: 1 | -1;
+        readonly waveLabel: string;
+        readonly entryPrice: number;
+        readonly slPrice: number;
+        readonly tpPrice: number;
+        readonly sessionTag: string;
+        readonly microPivotCount: number;
+        readonly microFlipCount: number;
+        readonly soundEnabled?: boolean;
+        readonly silent?: boolean;
+    }): boolean {
+        const normSymbol = (params.symbol || 'BTCUSDT').toUpperCase();
+        const dedupKey = `${normSymbol}::${params.sweepId}`;
+        if (this.triggeredWaveSweepIds.has(dedupKey)) {
+            return false;
+        }
+        this.triggeredWaveSweepIds.add(dedupKey);
+        if (this.triggeredWaveSweepIds.size > 500) {
+            const oldest = this.triggeredWaveSweepIds.values().next().value;
+            if (oldest !== undefined) this.triggeredWaveSweepIds.delete(oldest);
+        }
+
+        const now = Date.now();
+        const isBull = params.dir === 1;
+        const direction: 'bull' | 'bear' = isBull ? 'bull' : 'bear';
+        const condition: AlertCondition = isBull ? 'strict_cbc_wave_bull_sweep' : 'strict_cbc_wave_bear_sweep';
+        const sideLabel = isBull ? 'LONG ▲' : 'SHORT ▼';
+
+        const triggerEvent: TriggerEvent = {
+            id: 'trig_' + now + '_' + Math.random().toString(36).substring(2, 6),
+            alertId: `strict_cbc_wave_${params.sweepId}`,
+            symbol: normSymbol,
+            targetPrice: params.entryPrice,
+            triggeredPrice: params.entryPrice,
+            timestamp: now,
+            condition,
+            name: `Strict CBC Wave SWEEP ${sideLabel} (${params.waveLabel})`,
+            note: `${params.sessionTag} | mc=${params.microPivotCount} flips=${params.microFlipCount} | SL: ${params.slPrice.toFixed(4)} | TP: ${params.tpPrice.toFixed(4)}`,
+            waveSweepDetails: {
+                sweepId: params.sweepId,
+                direction,
+                waveLabel: params.waveLabel,
+                sessionTag: params.sessionTag,
+                microPivotCount: params.microPivotCount,
+                microFlipCount: params.microFlipCount,
+                slPrice: params.slPrice,
+                tpPrice: params.tpPrice
+            }
+        };
+
+        this.history.unshift(triggerEvent);
+        if (this.history.length > 200) {
+            this.history = this.history.slice(0, 200);
+        }
+        this.save();
+
+        if (!params.silent) {
+            const soundEnabled = params.soundEnabled ?? true;
+            if (soundEnabled) {
+                AlarmOverlay.triggerAlarm(triggerEvent);
+            } else {
+                AlertToastManager.show(triggerEvent, (sym) => {
+                    window.dispatchEvent(new CustomEvent('ecochart-switch-symbol', { detail: sym }));
+                });
+            }
+
+            CapacitorNotificationService.send(
+                `⚡ ${normSymbol} Macro Sweep ${sideLabel}`,
+                `${params.waveLabel} ${params.sessionTag} (mc=${params.microPivotCount} flips=${params.microFlipCount}) @ $${params.entryPrice.toLocaleString()}`,
+                { symbol: normSymbol, sweepId: params.sweepId, direction, entryPrice: params.entryPrice }
+            );
+
+            ForegroundServiceManager.updateServiceStatus(
+                normSymbol,
+                `MACRO SWEEP: ${sideLabel} ${params.waveLabel} @ $${params.entryPrice.toLocaleString()}`
             );
 
             if (typeof window !== 'undefined') {

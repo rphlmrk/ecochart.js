@@ -15,7 +15,9 @@ export type AlertCondition =
     | 'ema_sma_bull_cross'
     | 'ema_sma_bear_cross'
     | 'chronos_v52_bull_flip'
-    | 'chronos_v52_bear_flip';
+    | 'chronos_v52_bear_flip'
+    | 'strict_cbc_wave_bull_sweep'
+    | 'strict_cbc_wave_bear_sweep';
 
 export type AlertFrequency = 'once' | 'every_time';
 
@@ -89,5 +91,15 @@ export interface TriggerEvent {
         slPrice: number;
         tpPrice: number;
         antiPatternFlags: readonly string[];
+    };
+    waveSweepDetails?: {
+        sweepId: string;
+        direction: 'bull' | 'bear';
+        waveLabel: string;
+        sessionTag: string;
+        microPivotCount: number;
+        microFlipCount: number;
+        slPrice: number;
+        tpPrice: number;
     };
 }
