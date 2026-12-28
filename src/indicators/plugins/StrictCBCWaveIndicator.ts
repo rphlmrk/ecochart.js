@@ -426,7 +426,7 @@ export function computeMacroSweepTradeSummary(
     for (let i = 0; i < historyTrades.length; i++) {
         const t = historyTrades[i];
         totalNetR += t.realizedR;
-        if (t.realizedR > peakR) peakR = t.realizedR;
+        if (totalNetR > peakR) peakR = totalNetR;
         const dd = peakR - totalNetR;
         if (dd > maxDrawdownR) maxDrawdownR = dd;
 
@@ -573,7 +573,7 @@ export function stepMacroSweepTrades(
                     entryPrice: openPx,
                     slPrice: dir === 1 ? openPx - stopDist : openPx + stopDist,
                     tpPrice: dir === 1 ? openPx + stopDist * tpRMult : openPx - stopDist * tpRMult,
-                    bePrice: openPx,
+                    bePrice: dir === 1 ? openPx + stopDist * feeCostR : openPx - stopDist * feeCostR,
                     stopDist,
                     atr14: pendingSignal.atr14,
                     beArmed: false,
@@ -765,7 +765,7 @@ export function stepMacroSweepTrades(
                 entryPrice: lastClose,
                 slPrice: dir === 1 ? lastClose - stopDist : lastClose + stopDist,
                 tpPrice: dir === 1 ? lastClose + stopDist * tpRMult : lastClose - stopDist * tpRMult,
-                bePrice: lastClose,
+                bePrice: dir === 1 ? lastClose + stopDist * feeCostR : lastClose - stopDist * feeCostR,
                 stopDist,
                 atr14: pendingSignal.atr14,
                 beArmed: false,
@@ -3325,10 +3325,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 } else {
                     lbl.text = n.label;
                 }
-                if (n.isMacroSweep) {
-                    lbl.text = `${lbl.text} [SWEEP]`;
-                }
-                lbl.tint = (sweepRep || n.isMacroSweep) ? sweepClr.color : modeColorMap[n.mode].color;
+                lbl.tint = sweepRep ? sweepClr.color : modeColorMap[n.mode].color;
                 lbl.x = px;
                 lbl.y = isHigh ? py - 8 : py + 8;
             }

@@ -2,6 +2,7 @@ import { DataStore } from '../data/DataStore';
 import { alertManager } from '../alerts/AlertManager';
 import {
     StrictCBCWaveIndicator,
+    computeMacroSweepTradeSummary,
     createInitialWaveLabelerState,
     exportMacroSweepJournalMarkdown,
     getUtcSessionTag,
@@ -252,8 +253,18 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         const rClose = stepMacroSweepTrades(barsClose, telemWick, baseMs, DEFAULT_CFG);
         assert(rClose.historyTrades.length === 1, 'Close-BE test should close 1 trade');
         assert(rClose.historyTrades[0].status === 'BE_HIT', `Close-confirmed should exit BE_HIT; got ${rClose.historyTrades[0].status}`);
-        approxEq(rClose.historyTrades[0].exitPrice, 100, 1e-9, 'BE exits at entry price');
-        approxEq(rClose.historyTrades[0].realizedR, -0.05, 1e-9, 'BE net R reflects feeCostR');
+        approxEq(rClose.historyTrades[0].exitPrice, 100.75, 1e-9, 'BE exits at fee-adjusted breakeven price');
+        approxEq(rClose.historyTrades[0].realizedR, 0, 1e-9, 'BE net R is true 0.00R after feeCostR');
+
+        // Verify cumulative peakR in maxDrawdownR (e.g. +2R, +2R -> peak=4R, then -1R -> dd=1R, -1R -> dd=2R)
+        const baseT = rClose.historyTrades[0];
+        const ddSummary = computeMacroSweepTradeSummary([], [
+            { ...baseT, status: 'TP_HIT', realizedR: 2 },
+            { ...baseT, status: 'TP_HIT', realizedR: 2 },
+            { ...baseT, status: 'SL_HIT', realizedR: -1 },
+            { ...baseT, status: 'SL_HIT', realizedR: -1 }
+        ]);
+        approxEq(ddSummary.maxDrawdownR, 2, 1e-9, 'maxDrawdownR uses cumulative equity peak');
     }
 
     // 5. Open-gap precedence + intrabar SL-before-TP
