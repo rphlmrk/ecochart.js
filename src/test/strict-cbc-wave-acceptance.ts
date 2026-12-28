@@ -465,8 +465,26 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         const rejectHighDe = stepMacroSweepTrades(barsF, telemHighDe, baseMs, { ...DEFAULT_CFG, maxDirEff10: 0.50 });
         assert(rejectHighDe.activeTrades.length === 0 && rejectHighDe.historyTrades.length === 0, 'dirEff10 > maxDirEff10 must be rejected');
 
-        // 1m vs 5m VCS_360 guard directly via stepBar()
+        // 1m vs 5m VCS_360 guard directly via stepBar() + locked production defaults check
         const ind = new StrictCBCWaveIndicator();
+        assert(ind.getParam<string>('timeframe', '') === '5m', 'timeframe default 5m');
+        assert(ind.getParam<string>('largeCandleSplit', '') === '0.40% (Synth3)', 'largeCandleSplit default');
+        assert(ind.getParam<string>('sweepLabelMode', '') === 'Continue + Prefix (U, S V, W)', 'sweepLabelMode default');
+        assert(ind.getParam<string>('sweepSessionFilter', '') === 'GOLDEN (10-16 UTC)', 'sweepSessionFilter default GOLDEN');
+        assert(ind.getParam<boolean>('onlyMicroAligned', true) === false, 'onlyMicroAligned default false (E3_ALL)');
+        assert(ind.getParam<boolean>('onlyZeroMicroFlips', true) === false, 'onlyZeroMicroFlips default false');
+        approxEq(ind.getParam<number>('minVcsRatio360', 0), 0.85, 1e-9, 'minVcsRatio360 default 0.85');
+        approxEq(ind.getParam<number>('maxDirEff10', 1), 0.0, 1e-9, 'maxDirEff10 default 0.0');
+        assert(ind.getParam<string>('exitMode', '') === 'Fixed 3.0R + BE@1.25R', 'exitMode default');
+        approxEq(ind.getParam<number>('slAtrMult', 0), 1.5, 1e-9, 'slAtrMult default 1.5');
+        approxEq(ind.getParam<number>('tpRMult', 0), 3.0, 1e-9, 'tpRMult default 3.0');
+        approxEq(ind.getParam<number>('beTriggerR', 0), 1.25, 1e-9, 'beTriggerR default 1.25');
+        approxEq(ind.getParam<number>('feeCostR', 0), 0.05, 1e-9, 'feeCostR default 0.05');
+        assert(ind.getParam<boolean>('highlightGoldenTrades', false) === true, 'highlightGoldenTrades default true');
+        assert(ind.getParam<string>('goldenTradeColor', '') === '#D97706', 'goldenTradeColor default #D97706');
+        assert(ind.getParam<boolean>('showConfirmDiamonds', true) === false, 'showConfirmDiamonds default false');
+        assert(ind.getParam<string>('macroExtFormat', '') === 'Ratio Only', 'macroExtFormat default Ratio Only');
+        assert(ind.getParam<boolean>('enableSweepAlerts', true) === false, 'enableSweepAlerts default false');
         assert(ind.getParam<number>('macroFontSize', 0) === 13, 'macroFontSize default 13');
         assert(ind.getParam<number>('microFontSize', 0) === 11, 'microFontSize default 11');
         assert(ind.getParam<number>('fib50FontSize', 0) === 10, 'fib50FontSize default 10');

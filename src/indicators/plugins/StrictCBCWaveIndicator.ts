@@ -1906,7 +1906,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
     private waveLabelsByBar: string[] = [];
 
     constructor() {
-        super('STRICT_CBC_WAVE', 'Strict CBC Wave');
+        super('STRICT_CBC_WAVE', 'Strict CBC Wave [5m]');
         this.currentSymbol = 'BTCUSDT';
         this.isOscillator = false;
         this.layerType = 'main';
@@ -1916,7 +1916,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 id: 'timeframe',
                 name: 'Timeframe',
                 type: 'select',
-                value: 'Current',
+                value: '5m',
                 options: ['Current', '1m', '3m', '5m', '15m', '1h', 'Custom HTF']
             },
             { id: 'customTfMins', name: 'Custom HTF Minutes', type: 'number', value: 60, min: 1, max: 43200, step: 1 },
@@ -1971,12 +1971,12 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 id: 'sweepSessionFilter',
                 name: 'Sweep Session Filter',
                 type: 'select',
-                value: 'LDN+OVLP (07-16 UTC)',
+                value: 'GOLDEN (10-16 UTC)',
                 options: ['GOLDEN (10-16 UTC)', 'LDN+OVLP (07-16 UTC)', 'All 24h']
             },
             { id: 'onlyZeroMicroFlips', name: 'Only 0 Micro Flips', type: 'boolean', value: false },
-            { id: 'onlyMicroAligned', name: 'Only Micro-Aligned Sweeps (E5a)', type: 'boolean', value: true },
-            { id: 'minVcsRatio360', name: 'Min VCS Ratio 360 (1m, 0=Off)', type: 'number', value: 0.0, min: 0, max: 10, step: 0.05 },
+            { id: 'onlyMicroAligned', name: 'Only Micro-Aligned Sweeps (E5a)', type: 'boolean', value: false },
+            { id: 'minVcsRatio360', name: 'Min VCS Ratio 360 (1m, 0=Off)', type: 'number', value: 0.85, min: 0, max: 10, step: 0.05 },
             { id: 'maxDirEff10', name: 'Max DirEff 10 (0=Off)', type: 'number', value: 0.0, min: 0, max: 1, step: 0.05 },
             {
                 id: 'exitMode',
@@ -1996,10 +1996,10 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
     }
 
     public getTradeConfig(): StrictCBCWaveTradeConfig {
-        const rawSession = this.getParam<string>('sweepSessionFilter', 'LDN+OVLP (07-16 UTC)');
-        const sweepSessionFilter: StrictCBCWaveSessionFilter = rawSession === 'GOLDEN (10-16 UTC)' || rawSession === 'All 24h'
+        const rawSession = this.getParam<string>('sweepSessionFilter', 'GOLDEN (10-16 UTC)');
+        const sweepSessionFilter: StrictCBCWaveSessionFilter = rawSession === 'LDN+OVLP (07-16 UTC)' || rawSession === 'All 24h'
             ? rawSession
-            : 'LDN+OVLP (07-16 UTC)';
+            : 'GOLDEN (10-16 UTC)';
         const rawExit = this.getParam<string>('exitMode', 'Fixed 3.0R + BE@1.25R');
         const exitMode: StrictCBCWaveExitMode = rawExit === 'Inverse Pivot + 1.5xATR SL'
             ? 'Inverse Pivot + 1.5xATR SL'
@@ -2014,8 +2014,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             riskPct: this.getParam<number>('riskPct', 1.0),
             sweepSessionFilter,
             onlyZeroMicroFlips: this.getParam<boolean>('onlyZeroMicroFlips', false),
-            onlyMicroAligned: this.getParam<boolean>('onlyMicroAligned', true),
-            minVcsRatio360: Math.max(0, this.getParam<number>('minVcsRatio360', 0.0)),
+            onlyMicroAligned: this.getParam<boolean>('onlyMicroAligned', false),
+            minVcsRatio360: Math.max(0, this.getParam<number>('minVcsRatio360', 0.85)),
             maxDirEff10: Math.max(0, this.getParam<number>('maxDirEff10', 0.0))
         };
     }
@@ -2065,7 +2065,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
     }
 
     public getEffectiveTfMs(chartTfMs: number): number {
-        const mode = this.getParam<string>('timeframe', 'Current');
+        const mode = this.getParam<string>('timeframe', '5m');
         if (mode === 'Current') return chartTfMs;
         if (mode === 'Custom' || mode === 'Custom HTF') {
             const mins = Math.max(1, this.getParam<number>('customTfMins', 60));
@@ -2092,7 +2092,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.gpuTradeKey = '';
         this.lastSyncedLength = -1;
         this.lastSyncedRev = -1;
-        const tf = this.getParam<string>('timeframe', 'Current');
+        const tf = this.getParam<string>('timeframe', '5m');
         this.name = tf === 'Current'
             ? 'Strict CBC Wave'
             : `Strict CBC Wave [${tf}]`;
@@ -2107,7 +2107,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
     }
 
     public override createConfig(): StrictCBCWaveConfig {
-        const tf = this.getParam<string>('timeframe', 'Current');
+        const tf = this.getParam<string>('timeframe', '5m');
         const baseIntervalMs = this.runtimeBaseIntervalMs ?? 60_000;
         const zoneIntervalMs = this.getEffectiveTfMs(baseIntervalMs);
         const isHTF = zoneIntervalMs > baseIntervalMs;
@@ -3295,7 +3295,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         const showActiveTrades = this.getParam<boolean>('showActiveTrades', true);
         const showHistoryTrades = this.getParam<boolean>('showHistoryTrades', true);
         const highlightGolden = this.getParam<boolean>('highlightGoldenTrades', true);
-        const rawSessionFilter = this.getParam<string>('sweepSessionFilter', 'LDN+OVLP (07-16 UTC)');
+        const rawSessionFilter = this.getParam<string>('sweepSessionFilter', 'GOLDEN (10-16 UTC)');
         const dimNonGolden = highlightGolden && rawSessionFilter === 'All 24h';
         const tpClrHex = palette.TP;
         const slClrHex = palette.SL;
