@@ -739,6 +739,66 @@ export class AlertManager {
     }
 
     /**
+     * Non-blocking warning-only toast when a same-direction MAC_BRK / MIC_BRK wick rejection
+     * prints while a Strict CBC Wave trade is open (deduplicated per symbol + nodeId).
+     */
+    public triggerStrictCBCWaveWickWarning(params: {
+        readonly nodeId: number;
+        readonly symbol: string;
+        readonly dir: 1 | -1;
+        readonly waveLabel: string;
+        readonly evKind: string;
+        readonly wickRevPct: number;
+        readonly price: number;
+        readonly silent?: boolean;
+    }): boolean {
+        const normSymbol = (params.symbol || 'BTCUSDT').toUpperCase();
+        const dedupKey = `${normSymbol}::wick_warn_${params.nodeId}`;
+        if (this.triggeredWaveSweepIds.has(dedupKey)) {
+            return false;
+        }
+        this.triggeredWaveSweepIds.add(dedupKey);
+        if (this.triggeredWaveSweepIds.size > 500) {
+            const oldest = this.triggeredWaveSweepIds.values().next().value;
+            if (oldest !== undefined) this.triggeredWaveSweepIds.delete(oldest);
+        }
+
+        const now = Date.now();
+        const isBull = params.dir === 1;
+        const condition: AlertCondition = isBull ? 'strict_cbc_wave_bull_sweep' : 'strict_cbc_wave_bear_sweep';
+        const sideLabel = isBull ? 'LONG' : 'SHORT';
+
+        const triggerEvent: TriggerEvent = {
+            id: 'trig_' + now + '_' + Math.random().toString(36).substring(2, 6),
+            alertId: `strict_cbc_wave_wick_${params.nodeId}`,
+            symbol: normSymbol,
+            targetPrice: params.price,
+            triggeredPrice: params.price,
+            timestamp: now,
+            condition,
+            name: `Strict CBC Wave ⚠ WICK REJ (~${params.wickRevPct}% REV) ${sideLabel} (${params.waveLabel})`,
+            note: `WARNING ONLY (${params.evKind}) on open ${sideLabel} @ ${params.price.toFixed(4)} — no auto-exit`
+        };
+
+        this.history.unshift(triggerEvent);
+        if (this.history.length > 200) {
+            this.history = this.history.slice(0, 200);
+        }
+        this.save();
+
+        if (!params.silent) {
+            AlertToastManager.show(triggerEvent, (sym) => {
+                window.dispatchEvent(new CustomEvent('ecochart-switch-symbol', { detail: sym }));
+            });
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('ecochart-alert-triggered', { detail: triggerEvent }));
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * Retrieves currently active pullback structure ranges from active chart indicator.
      */
     public getPullbackStatus(symbol?: string): {

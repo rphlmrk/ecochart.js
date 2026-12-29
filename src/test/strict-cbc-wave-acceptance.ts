@@ -670,5 +670,117 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         assert(mdProp.includes('GOLDEN G2★★'), 'Journal markdown marks aligned GOLDEN VCS>=0.85 trade as GOLDEN G2★★');
     }
 
-    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (10/10 suites)');
+    // 11. Warning-only wick-rejection classification (56-77% REV), MAC_SWEEP exclusion, legend display & zero trade impact
+    {
+        // a) Bearish MAC_BRK (-C < -A) WICK_ONLY: pivotClose >= -A -> evKind='MAC_BRK', bodyClosedPastRef=false, isWickRejection=true, wickRevPct=66
+        let stBear = createInitialWaveLabelerState();
+        stBear = stepStrictCBCWaveLabeler(stBear, makePivot(1, 0, 'high', 120), undefined, 118).nextState; // -A = 120
+        stBear = stepStrictCBCWaveLabeler(stBear, makePivot(2, 2, 'low', 100), undefined, 102).nextState;  // -B = 100 (Wait: first low sets lastMacroLow = 100)
+        stBear = stepStrictCBCWaveLabeler(stBear, makePivot(3, 4, 'high', 115), undefined, 112).nextState; // -B = 115
+        const bearWickRes = stepStrictCBCWaveLabeler(stBear, makePivot(4, 6, 'low', 95), undefined, 100);  // -C = 95 < 100, close=100 >= 100
+        assert(bearWickRes.node.evKind === 'MAC_BRK', `Expected MAC_BRK on -C break, got ${bearWickRes.node.evKind}`);
+        assert(bearWickRes.node.bodyClosedPastRef === false, '-C with close=100 >= 100 must set bodyClosedPastRef=false');
+        assert(bearWickRes.node.isWickRejection === true, '-C WICK_ONLY must set isWickRejection=true');
+        assert(bearWickRes.node.wickRevPct === 66, `Expected wickRevPct=66 for MAC_BRK, got ${bearWickRes.node.wickRevPct}`);
+
+        // b) Bullish MAC_BRK (C > A) BODY_CLOSE: pivotClose > A -> bodyClosedPastRef=true, isWickRejection=false, wickRevPct=null
+        let stBull = createInitialWaveLabelerState();
+        stBull = stepStrictCBCWaveLabeler(stBull, makePivot(1, 0, 'low', 100), undefined, 102).nextState;  // A = 100
+        stBull = stepStrictCBCWaveLabeler(stBull, makePivot(2, 2, 'high', 120), undefined, 118).nextState; // B = 120
+        stBull = stepStrictCBCWaveLabeler(stBull, makePivot(3, 4, 'low', 110), undefined, 112).nextState;  // C = 110 (pullback)
+        const bullBodyRes = stepStrictCBCWaveLabeler(stBull, makePivot(4, 6, 'high', 128), undefined, 125);// D = 128 > 120, close=125 > 120
+        assert(bullBodyRes.node.evKind === 'MAC_BRK', `Expected MAC_BRK on bull break, got ${bullBodyRes.node.evKind}`);
+        assert(bullBodyRes.node.bodyClosedPastRef === true, 'Bull break with close=125 > 120 must set bodyClosedPastRef=true');
+        assert(bullBodyRes.node.isWickRejection === false, 'BODY_CLOSE must set isWickRejection=false');
+        assert(bullBodyRes.node.wickRevPct === null, 'BODY_CLOSE must set wickRevPct=null');
+
+        // c) MAC_MSS WICK_ONLY -> 65%
+        const mssWickRes = stepStrictCBCWaveLabeler(bullBodyRes.nextState, makePivot(5, 8, 'low', 104), undefined, 112); // -A = 104 < 110, close=112 >= 110
+        assert(mssWickRes.node.evKind === 'MAC_MSS', `Expected MAC_MSS, got ${mssWickRes.node.evKind}`);
+        assert(mssWickRes.node.bodyClosedPastRef === false, 'MAC_MSS WICK_ONLY bodyClosedPastRef=false');
+        assert(mssWickRes.node.isWickRejection === true && mssWickRes.node.wickRevPct === 65, 'MAC_MSS WICK_ONLY must be 65%');
+
+        // d) MIC_BRK WICK_ONLY -> 77%, MIC_FLIP WICK_ONLY -> 60%, MIC_SWEEP WICK_ONLY -> 62%
+        let stMic = mssWickRes.nextState;
+        stMic = stepStrictCBCWaveLabeler(stMic, makePivot(6, 10, 'high', 120), undefined, 119).nextState; // a = 120
+        stMic = stepStrictCBCWaveLabeler(stMic, makePivot(7, 12, 'low', 112), undefined, 113).nextState;  // b = 112
+        const micBrkRes = stepStrictCBCWaveLabeler(stMic, makePivot(8, 14, 'high', 125), undefined, 119); // c = 125 > 120, close=119 <= 120
+        assert(micBrkRes.node.evKind === 'MIC_BRK', `Expected MIC_BRK, got ${micBrkRes.node.evKind}`);
+        assert(micBrkRes.node.isWickRejection === true && micBrkRes.node.wickRevPct === 77, 'MIC_BRK WICK_ONLY must be 77%');
+
+        const micFlipRes = stepStrictCBCWaveLabeler(micBrkRes.nextState, makePivot(9, 16, 'low', 109), undefined, 114); // flip < 112, close=114 >= 112
+        assert(micFlipRes.node.evKind === 'MIC_FLIP', `Expected MIC_FLIP, got ${micFlipRes.node.evKind}`);
+        assert(micFlipRes.node.isWickRejection === true && micFlipRes.node.wickRevPct === 60, 'MIC_FLIP WICK_ONLY must be 60%');
+
+        const micSweepRes = stepStrictCBCWaveLabeler(micFlipRes.nextState, makePivot(10, 18, 'high', 127), undefined, 123); // s a > 125, close=123 <= 125
+        assert(micSweepRes.node.evKind === 'MIC_SWEEP', `Expected MIC_SWEEP, got ${micSweepRes.node.evKind}`);
+        assert(micSweepRes.node.isWickRejection === true && micSweepRes.node.wickRevPct === 62, 'MIC_SWEEP WICK_ONLY must be 62%');
+
+        // e) MAC_SWEEP WICK_ONLY -> bodyClosedPastRef=false, isWickRejection=false, wickRevPct=null (NEVER warned!)
+        const macSweepWickRes = stepStrictCBCWaveLabeler(micSweepRes.nextState, makePivot(11, 20, 'high', 135), undefined, 126); // > rangeTop(128), close=126 <= 128
+        assert(macSweepWickRes.node.evKind === 'MAC_SWEEP', `Expected MAC_SWEEP, got ${macSweepWickRes.node.evKind}`);
+        assert(macSweepWickRes.node.bodyClosedPastRef === false, 'MAC_SWEEP WICK_ONLY must set bodyClosedPastRef=false');
+        assert(macSweepWickRes.node.isWickRejection === false, 'MAC_SWEEP must NEVER set isWickRejection=true');
+        assert(macSweepWickRes.node.wickRevPct === null, 'MAC_SWEEP must NEVER set wickRevPct');
+
+        // f) Params defaults, getValueAt() legend warning, and zero impact on trade outcomes & Golden tiers
+        const ind = new StrictCBCWaveIndicator();
+        assert(ind.getParam<boolean>('showWickRevWarnings', false) === true, 'showWickRevWarnings default true');
+        assert(ind.getParam<number>('wickWarningMinPct', 0) === 60, 'wickWarningMinPct default 60');
+
+        const dsWarn = new DataStore();
+        const warnBars: Array<[number, number, number, number, number, number]> = [];
+        for (let i = 0; i < 20; i++) {
+            warnBars.push([tGolden + i * baseMs, 100, 102, 98, 100, 100]);
+        }
+        dsWarn.interval = '1m';
+        dsWarn.setAll(warnBars);
+        ind.calculate(dsWarn);
+        (ind as any).isWickRejectionFlags[19] = 1;
+        (ind as any).wickRevPcts[19] = 66;
+        const valWarn = ind.getValueAt(19, dsWarn, false, 0x334155);
+        assert(valWarn.valueStr.includes('⚠ WICK REJ (~66% REV)'), `Legend missing wick warning; got ${valWarn.valueStr}`);
+        ind.setParam('wickWarningMinPct', 70);
+        const valSuppressed = ind.getValueAt(19, dsWarn, false, 0x334155);
+        assert(!valSuppressed.valueStr.includes('WICK REJ'), 'wickWarningMinPct=70 suppresses 66% warning');
+
+        // Trade outputs & Golden (G1★ / G2★★) counts are identical with or without wick rejection metadata
+        const barsSame = packOhlc([
+            [tGolden, 100, 101, 99, 100],
+            [tGolden + baseMs, 100, 150, 99, 148],
+            [tLdn, 100, 101, 99, 100],
+            [tLdn + baseMs, 100, 102, 99, 101]
+        ]);
+        const nodeBaseA = makeMacroSweepNode(1, 0, tGolden, 101, 1, 1, 0, true);
+        const nodeBaseB = makeMacroSweepNode(2, 2, tLdn, 101, 1, 1, 0, false);
+        const telemPlain = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [nodeBaseA] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+            makeTelemetry({ barIndex: 2, timestamp: tLdn, vcsRatio360: 1.0, waveNodesOnBar: [nodeBaseB] }),
+            makeTelemetry({ barIndex: 3, timestamp: tLdn + baseMs, vcsRatio360: 1.0 })
+        ];
+        const telemWithWick = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [{ ...nodeBaseA, evKind: 'MAC_SWEEP', bodyClosedPastRef: false, isWickRejection: false, wickRevPct: null }] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+            makeTelemetry({ barIndex: 2, timestamp: tLdn, vcsRatio360: 1.0, waveNodesOnBar: [{ ...nodeBaseB, evKind: 'MAC_SWEEP', bodyClosedPastRef: false, isWickRejection: true, wickRevPct: 77 }] }),
+            makeTelemetry({ barIndex: 3, timestamp: tLdn + baseMs, vcsRatio360: 1.0 })
+        ];
+        const tradeCfgAll = { ...DEFAULT_CFG, sweepSessionFilter: 'All 24h' as const, onlyMicroAligned: false, minVcsRatio360: 0 };
+        const resPlain = stepMacroSweepTrades(barsSame, telemPlain, baseMs, tradeCfgAll);
+        const resWick = stepMacroSweepTrades(barsSame, telemWithWick, baseMs, tradeCfgAll);
+        assert(JSON.stringify(resPlain) === JSON.stringify(resWick), 'Trade outputs and Golden classifications must be 100% identical regardless of wick-rejection fields');
+
+        // Verify non-blocking AlertManager warning dedup (silent=true so tests don't spawn toasts)
+        const warnId = 900000 + Math.floor(Math.random() * 10000);
+        const w1 = alertManager.triggerStrictCBCWaveWickWarning({
+            nodeId: warnId, symbol: 'BTCUSDT', dir: 1, waveLabel: 'C', evKind: 'MAC_BRK', wickRevPct: 66, price: 50000, silent: true
+        });
+        const w2 = alertManager.triggerStrictCBCWaveWickWarning({
+            nodeId: warnId, symbol: 'BTCUSDT', dir: 1, waveLabel: 'C', evKind: 'MAC_BRK', wickRevPct: 66, price: 50000, silent: true
+        });
+        assert(w1 === true && w2 === false, 'triggerStrictCBCWaveWickWarning deduplicates per nodeId');
+        ind.destroy();
+    }
+
+    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (11/11 suites)');
 }
