@@ -750,6 +750,7 @@ export class AlertManager {
         readonly evKind: string;
         readonly wickRevPct: number;
         readonly price: number;
+        readonly pivotType?: 'high' | 'low';
         readonly silent?: boolean;
     }): boolean {
         const normSymbol = (params.symbol || 'BTCUSDT').toUpperCase();
@@ -767,6 +768,7 @@ export class AlertManager {
         const isBull = params.dir === 1;
         const condition: AlertCondition = isBull ? 'strict_cbc_wave_bull_sweep' : 'strict_cbc_wave_bear_sweep';
         const sideLabel = isBull ? 'LONG' : 'SHORT';
+        const dirArrow = params.pivotType === 'low' ? '▲' : params.pivotType === 'high' ? '▼' : (isBull ? '▼' : '▲');
 
         const triggerEvent: TriggerEvent = {
             id: 'trig_' + now + '_' + Math.random().toString(36).substring(2, 6),
@@ -776,8 +778,74 @@ export class AlertManager {
             triggeredPrice: params.price,
             timestamp: now,
             condition,
-            name: `Strict CBC Wave ⚠ WICK REJ (~${params.wickRevPct}% REV) ${sideLabel} (${params.waveLabel})`,
+            name: `Strict CBC Wave ${dirArrow} ⚠ WICK REJ (~${params.wickRevPct}% REV) ${sideLabel} (${params.waveLabel})`,
             note: `WARNING ONLY (${params.evKind}) on open ${sideLabel} @ ${params.price.toFixed(4)} — no auto-exit`
+        };
+
+        this.history.unshift(triggerEvent);
+        if (this.history.length > 200) {
+            this.history = this.history.slice(0, 200);
+        }
+        this.save();
+
+        if (!params.silent) {
+            AlertToastManager.show(triggerEvent, (sym) => {
+                window.dispatchEvent(new CustomEvent('ecochart-switch-symbol', { detail: sym }));
+            });
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('ecochart-alert-triggered', { detail: triggerEvent }));
+            }
+        }
+
+        return true;
+    }
+
+    /**
+     * Non-blocking warning-only toast when a macro failed-extreme pivot (MAC_HL / MAC_LH)
+     * confirms (deduplicated per symbol + nodeId, never triggers AlarmOverlay).
+     */
+    public triggerStrictCBCWaveFailedExtremeWarning(params: {
+        readonly nodeId: number;
+        readonly symbol: string;
+        readonly kind: 'MAC_HL' | 'MAC_LH';
+        readonly waveLabel: string;
+        readonly bouncePct: number;
+        readonly targetPx: number | null;
+        readonly price: number;
+        readonly silent?: boolean;
+    }): boolean {
+        const normSymbol = (params.symbol || 'BTCUSDT').toUpperCase();
+        const dedupKey = `${normSymbol}::failed_ext_${params.nodeId}`;
+        if (this.triggeredWaveSweepIds.has(dedupKey)) {
+            return false;
+        }
+        this.triggeredWaveSweepIds.add(dedupKey);
+        if (this.triggeredWaveSweepIds.size > 500) {
+            const oldest = this.triggeredWaveSweepIds.values().next().value;
+            if (oldest !== undefined) this.triggeredWaveSweepIds.delete(oldest);
+        }
+
+        const now = Date.now();
+        const isHL = params.kind === 'MAC_HL';
+        const condition: AlertCondition = isHL ? 'strict_cbc_wave_bull_sweep' : 'strict_cbc_wave_bear_sweep';
+        const dirArrow = isHL ? '▲' : '▼';
+        const kindLabel = isHL ? 'HL' : 'LH';
+        const targetLabel = isHL ? '-D' : 'D';
+        const sweepPct = isHL ? 54 : 53;
+        const targetStr = params.targetPx !== null && Number.isFinite(params.targetPx)
+            ? params.targetPx.toFixed(4)
+            : 'N/A';
+
+        const triggerEvent: TriggerEvent = {
+            id: 'trig_' + now + '_' + Math.random().toString(36).substring(2, 6),
+            alertId: `strict_cbc_wave_failed_ext_${params.nodeId}`,
+            symbol: normSymbol,
+            targetPrice: params.targetPx ?? params.price,
+            triggeredPrice: params.price,
+            timestamp: now,
+            condition,
+            name: `Strict CBC Wave ${dirArrow} ⚠ ${kindLabel} ${params.bouncePct}%→${targetLabel} (${sweepPct}% S)`,
+            note: `WARNING ONLY (${params.waveLabel} @ ${params.price.toFixed(4)}) -> target ${targetLabel} (${targetStr}), ${sweepPct}% sweep risk (watch for MACRO_SWEEP)`
         };
 
         this.history.unshift(triggerEvent);

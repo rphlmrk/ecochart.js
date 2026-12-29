@@ -739,7 +739,11 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         (ind as any).isWickRejectionFlags[19] = 1;
         (ind as any).wickRevPcts[19] = 66;
         const valWarn = ind.getValueAt(19, dsWarn, false, 0x334155);
-        assert(valWarn.valueStr.includes('⚠ WICK REJ (~66% REV)'), `Legend missing wick warning; got ${valWarn.valueStr}`);
+        assert(valWarn.valueStr.includes('▼ ⚠ WICK REJ (~66% REV)'), `Legend missing high wick warning arrow; got ${valWarn.valueStr}`);
+        (ind as any).isWickRejectionFlags[19] = -1;
+        const valWarnLow = ind.getValueAt(19, dsWarn, false, 0x334155);
+        assert(valWarnLow.valueStr.includes('▲ ⚠ WICK REJ (~66% REV)'), `Legend missing low wick warning arrow; got ${valWarnLow.valueStr}`);
+        (ind as any).isWickRejectionFlags[19] = 1;
         ind.setParam('wickWarningMinPct', 70);
         const valSuppressed = ind.getValueAt(19, dsWarn, false, 0x334155);
         assert(!valSuppressed.valueStr.includes('WICK REJ'), 'wickWarningMinPct=70 suppresses 66% warning');
@@ -782,5 +786,160 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         ind.destroy();
     }
 
-    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (11/11 suites)');
+    // 12. Warning-only Failed-Extreme pivots (MAC_HL 64%/54% S, MAC_LH 67%/53% S, MIC_HL 84%, MIC_LH 80%), ▲/▼ arrows, Sweep-Watch line & zero trade impact
+    {
+        // a) TREND_BEAR MAC_HL (-E >= -C): bounce=64, target=lastMacroHigh (-D), isWickRejection=false, failedTargetBar/Px/Kind set & cleared
+        let stBearFe = createInitialWaveLabelerState();
+        stBearFe = stepStrictCBCWaveLabeler(stBearFe, makePivot(1, 0, 'high', 120), undefined, 118).nextState; // -A = 120
+        stBearFe = stepStrictCBCWaveLabeler(stBearFe, makePivot(2, 2, 'low', 100), undefined, 102).nextState;  // -B = 100
+        stBearFe = stepStrictCBCWaveLabeler(stBearFe, makePivot(3, 4, 'high', 115), undefined, 112).nextState; // -C = 115
+        stBearFe = stepStrictCBCWaveLabeler(stBearFe, makePivot(4, 6, 'low', 95), undefined, 94).nextState;    // -D = 95 (< 100)
+        stBearFe = stepStrictCBCWaveLabeler(stBearFe, makePivot(5, 8, 'high', 110), undefined, 108).nextState; // -D high = 110 (bar 8, lastMacroHigh = 110)
+        const macHlRes = stepStrictCBCWaveLabeler(stBearFe, makePivot(6, 10, 'low', 98), undefined, 99);       // -E = 98 >= 95
+        assert(macHlRes.node.failedExtremeKind === 'MAC_HL', `Expected MAC_HL, got ${macHlRes.node.failedExtremeKind}`);
+        assert(macHlRes.node.failedExtremeBouncePct === 64, `Expected bouncePct=64, got ${macHlRes.node.failedExtremeBouncePct}`);
+        assert(macHlRes.node.failedExtremeTargetPx === 110, `Expected targetPx=110 (-D), got ${macHlRes.node.failedExtremeTargetPx}`);
+        assert(macHlRes.node.isWickRejection === false, 'MAC_HL must leave isWickRejection=false');
+        assert(
+            macHlRes.nextState.failedSweepKind === 'MAC_HL' &&
+            macHlRes.nextState.failedTargetBar === 8 &&
+            macHlRes.nextState.failedTargetPx === 110,
+            'MAC_HL must arm failedSweepKind/failedTargetBar/failedTargetPx on -D'
+        );
+        // Clearing test 1: breaking -D (Bullish MSS opens inRange) clears activeFailedWatch
+        const clearOnD = stepStrictCBCWaveLabeler(macHlRes.nextState, makePivot(7, 12, 'high', 114), undefined, 115);
+        assert(
+            clearOnD.nextState.failedSweepKind === null && clearOnD.nextState.failedTargetBar === null && clearOnD.nextState.failedTargetPx === null,
+            'Breaking -D (MSS) must clear failedTargetBar/Px/Kind'
+        );
+        // Clearing test 2: breaking below -E (MAC_BRK continuation) clears activeFailedWatch
+        const clearOnE = stepStrictCBCWaveLabeler(macHlRes.nextState, makePivot(8, 12, 'low', 92), undefined, 91);
+        assert(
+            clearOnE.nextState.failedSweepKind === null && clearOnE.nextState.failedTargetBar === null && clearOnE.nextState.failedTargetPx === null,
+            'Breaking below -E (MAC_BRK) must clear failedTargetBar/Px/Kind'
+        );
+
+        // b) TREND_BULL MAC_LH (E <= C): bounce=67, target=lastMacroLow (D), isWickRejection=false
+        let stBullFe = createInitialWaveLabelerState();
+        stBullFe = stepStrictCBCWaveLabeler(stBullFe, makePivot(1, 0, 'low', 100), undefined, 102).nextState;  // A = 100
+        stBullFe = stepStrictCBCWaveLabeler(stBullFe, makePivot(2, 2, 'high', 120), undefined, 118).nextState; // B = 120
+        stBullFe = stepStrictCBCWaveLabeler(stBullFe, makePivot(3, 4, 'low', 110), undefined, 112).nextState;  // C = 110
+        stBullFe = stepStrictCBCWaveLabeler(stBullFe, makePivot(4, 6, 'high', 128), undefined, 129).nextState; // D = 128 (> 120)
+        stBullFe = stepStrictCBCWaveLabeler(stBullFe, makePivot(5, 8, 'low', 116), undefined, 118).nextState;  // lastMacroLow = 116 (bar 8)
+        const macLhRes = stepStrictCBCWaveLabeler(stBullFe, makePivot(6, 10, 'high', 124), undefined, 122);    // E = 124 <= 128
+        assert(macLhRes.node.failedExtremeKind === 'MAC_LH', `Expected MAC_LH, got ${macLhRes.node.failedExtremeKind}`);
+        assert(macLhRes.node.failedExtremeBouncePct === 67, `Expected bouncePct=67, got ${macLhRes.node.failedExtremeBouncePct}`);
+        assert(macLhRes.node.failedExtremeTargetPx === 116, `Expected targetPx=116 (D), got ${macLhRes.node.failedExtremeTargetPx}`);
+        assert(macLhRes.node.isWickRejection === false, 'MAC_LH must leave isWickRejection=false');
+        assert(
+            macLhRes.nextState.failedSweepKind === 'MAC_LH' &&
+            macLhRes.nextState.failedTargetBar === 8 &&
+            macLhRes.nextState.failedTargetPx === 116,
+            'MAC_LH must arm failedSweepKind/failedTargetBar/failedTargetPx on D'
+        );
+
+        // c) RANGE_BULL MIC_LH (e <= c): bounce=80, target=lastRangeLow
+        let stRangeBull = stepStrictCBCWaveLabeler(stBullFe, makePivot(7, 12, 'low', 105), undefined, 104).nextState; // Bearish MSS (-A < 110) -> inRange [105, 128]
+        stRangeBull = stepStrictCBCWaveLabeler(stRangeBull, makePivot(8, 14, 'high', 120), undefined, 119).nextState; // a = 120 (RANGE_BULL)
+        stRangeBull = stepStrictCBCWaveLabeler(stRangeBull, makePivot(9, 16, 'low', 112), undefined, 113).nextState;  // b = 112 (lastRangeLow = 112)
+        stRangeBull = stepStrictCBCWaveLabeler(stRangeBull, makePivot(10, 18, 'high', 124), undefined, 125).nextState;// c = 124 (> 120, lastRangeHigh = 124)
+        stRangeBull = stepStrictCBCWaveLabeler(stRangeBull, makePivot(11, 20, 'low', 115), undefined, 116).nextState; // d = 115 (lastRangeLow = 115)
+        const micLhRes = stepStrictCBCWaveLabeler(stRangeBull, makePivot(12, 22, 'high', 122), undefined, 121);       // e = 122 <= 124
+        assert(micLhRes.node.failedExtremeKind === 'MIC_LH', `Expected MIC_LH, got ${micLhRes.node.failedExtremeKind}`);
+        assert(micLhRes.node.failedExtremeBouncePct === 80, `Expected bouncePct=80, got ${micLhRes.node.failedExtremeBouncePct}`);
+        assert(micLhRes.node.failedExtremeTargetPx === 115, `Expected targetPx=115, got ${micLhRes.node.failedExtremeTargetPx}`);
+        assert(micLhRes.node.isWickRejection === false, 'MIC_LH must leave isWickRejection=false');
+
+        // d) RANGE_BEAR MIC_HL (-e >= -c): bounce=84, target=lastRangeHigh
+        let stRangeBear = stepStrictCBCWaveLabeler(micLhRes.nextState, makePivot(13, 24, 'low', 110), undefined, 109).nextState; // flip < 115 -> RANGE_BEAR (lastRangeLow = 110, lastRangeHigh = 122)
+        stRangeBear = stepStrictCBCWaveLabeler(stRangeBear, makePivot(14, 26, 'high', 119), undefined, 118).nextState;           // lastRangeHigh = 119
+        const micHlRes = stepStrictCBCWaveLabeler(stRangeBear, makePivot(15, 28, 'low', 113), undefined, 114);                   // -e = 113 >= 110
+        assert(micHlRes.node.failedExtremeKind === 'MIC_HL', `Expected MIC_HL, got ${micHlRes.node.failedExtremeKind}`);
+        assert(micHlRes.node.failedExtremeBouncePct === 84, `Expected bouncePct=84, got ${micHlRes.node.failedExtremeBouncePct}`);
+        assert(micHlRes.node.failedExtremeTargetPx === 119, `Expected targetPx=119, got ${micHlRes.node.failedExtremeTargetPx}`);
+        assert(micHlRes.node.isWickRejection === false, 'MIC_HL must leave isWickRejection=false');
+
+        // e) Param defaults, getValueAt() legend strings with ▲/▼ arrows & toggle suppression
+        const indFe = new StrictCBCWaveIndicator();
+        assert(indFe.getParam<boolean>('showFailedExtremeWarnings', false) === true, 'showFailedExtremeWarnings default true');
+        assert(indFe.getParam<boolean>('showSweepWatchLine', false) === true, 'showSweepWatchLine default true');
+        const dsFe = new DataStore();
+        const feBars: Array<[number, number, number, number, number, number]> = [];
+        for (let i = 0; i < 10; i++) {
+            feBars.push([tGolden + i * baseMs, 100, 102, 98, 100, 100]);
+        }
+        dsFe.interval = '1m';
+        dsFe.setAll(feBars);
+        indFe.calculate(dsFe);
+        (indFe as any).failedExtremeKindCodes[9] = 1; // MAC_HL
+        (indFe as any).failedExtremeBouncePcts[9] = 64;
+        assert(indFe.getValueAt(9, dsFe, false, 0x334155).valueStr.includes('▲ ⚠ HL 64%→-D (54% S)'), 'Legend missing MAC_HL warning');
+        (indFe as any).failedExtremeKindCodes[9] = 2; // MAC_LH
+        (indFe as any).failedExtremeBouncePcts[9] = 67;
+        assert(indFe.getValueAt(9, dsFe, false, 0x334155).valueStr.includes('▼ ⚠ LH 67%→D (53% S)'), 'Legend missing MAC_LH warning');
+        (indFe as any).failedExtremeKindCodes[9] = 3; // MIC_HL
+        (indFe as any).failedExtremeBouncePcts[9] = 84;
+        assert(indFe.getValueAt(9, dsFe, false, 0x334155).valueStr.includes('▲ ⚠ mHL 84%→-d (~50% S)'), 'Legend missing MIC_HL warning');
+        (indFe as any).failedExtremeKindCodes[9] = 4; // MIC_LH
+        (indFe as any).failedExtremeBouncePcts[9] = 80;
+        assert(indFe.getValueAt(9, dsFe, false, 0x334155).valueStr.includes('▼ ⚠ mLH 80%→d (~50% S)'), 'Legend missing MIC_LH warning');
+        indFe.setParam('showFailedExtremeWarnings', false);
+        assert(!indFe.getValueAt(9, dsFe, false, 0x334155).valueStr.includes('S)'), 'showFailedExtremeWarnings=false suppresses legend');
+
+        // activeFailedWatch populated from telemetry and cleared on reset()
+        (indFe as any).getCachedTelemetry = () => [
+            makeTelemetry({ barIndex: 9, timestamp: tGolden + 9 * baseMs, failedSweepKind: 'MAC_HL', failedTargetSnapshot: { barIndex: 6 }, failedTargetPx: 110 })
+        ];
+        (indFe as any).syncChartArraysFromTelemetry(dsFe);
+        assert(
+            indFe.activeFailedWatch !== null &&
+            indFe.activeFailedWatch.kind === 'MAC_HL' &&
+            indFe.activeFailedWatch.targetBar === 6 &&
+            indFe.activeFailedWatch.targetPx === 110 &&
+            indFe.activeFailedWatch.breakPct === 64 &&
+            indFe.activeFailedWatch.sweepPct === 54,
+            'activeFailedWatch must expose 64%/54% MAC_HL watch metadata'
+        );
+        indFe.reset();
+        assert(indFe.activeFailedWatch === null, 'reset() must clear activeFailedWatch');
+
+        // f) Zero impact on trade outcomes & G1★ / G2★★ Golden tiers
+        const barsFe = packOhlc([
+            [tGolden, 100, 101, 99, 100],
+            [tGolden + baseMs, 100, 150, 99, 148],
+            [tLdn, 100, 101, 99, 100],
+            [tLdn + baseMs, 100, 102, 99, 101]
+        ]);
+        const nodeFeA = makeMacroSweepNode(1, 0, tGolden, 101, 1, 1, 0, true);
+        const nodeFeB = makeMacroSweepNode(2, 2, tLdn, 101, 1, 1, 0, false);
+        const telemFePlain = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [nodeFeA] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+            makeTelemetry({ barIndex: 2, timestamp: tLdn, vcsRatio360: 1.0, waveNodesOnBar: [nodeFeB] }),
+            makeTelemetry({ barIndex: 3, timestamp: tLdn + baseMs, vcsRatio360: 1.0 })
+        ];
+        const telemFeAnnotated = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [{ ...nodeFeA, failedExtremeKind: 'MAC_HL', failedExtremeBouncePct: 64, failedExtremeTargetPx: 110 }] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+            makeTelemetry({ barIndex: 2, timestamp: tLdn, vcsRatio360: 1.0, waveNodesOnBar: [{ ...nodeFeB, failedExtremeKind: 'MAC_LH', failedExtremeBouncePct: 67, failedExtremeTargetPx: 95 }] }),
+            makeTelemetry({ barIndex: 3, timestamp: tLdn + baseMs, vcsRatio360: 1.0 })
+        ];
+        const cfgFe = { ...DEFAULT_CFG, sweepSessionFilter: 'All 24h' as const, onlyMicroAligned: false, minVcsRatio360: 0 };
+        const resFePlain = stepMacroSweepTrades(barsFe, telemFePlain, baseMs, cfgFe);
+        const resFeAnnotated = stepMacroSweepTrades(barsFe, telemFeAnnotated, baseMs, cfgFe);
+        assert(JSON.stringify(resFePlain) === JSON.stringify(resFeAnnotated), 'Trade outputs and Golden tiers must be 100% identical with failed-extreme fields');
+
+        // g) Non-blocking AlertManager warning dedup (silent=true)
+        const feWarnId = 950000 + Math.floor(Math.random() * 10000);
+        const fe1 = alertManager.triggerStrictCBCWaveFailedExtremeWarning({
+            nodeId: feWarnId, symbol: 'BTCUSDT', kind: 'MAC_HL', waveLabel: '-E', bouncePct: 64, targetPx: 51000, price: 49500, silent: true
+        });
+        const fe2 = alertManager.triggerStrictCBCWaveFailedExtremeWarning({
+            nodeId: feWarnId, symbol: 'BTCUSDT', kind: 'MAC_HL', waveLabel: '-E', bouncePct: 64, targetPx: 51000, price: 49500, silent: true
+        });
+        assert(fe1 === true && fe2 === false, 'triggerStrictCBCWaveFailedExtremeWarning deduplicates per nodeId');
+        indFe.destroy();
+    }
+
+    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (12/12 suites)');
 }
