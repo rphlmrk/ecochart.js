@@ -941,5 +941,293 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         indFe.destroy();
     }
 
-    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (12/12 suites)');
+    // =========================================================================
+    // 13. Instant Causal -E / E Candle-Close Break Badge, Watch Line & Alert
+    // =========================================================================
+    {
+        const tCb0 = Date.UTC(2026, 10, 10, 12, 0, 0);
+        const indCb = new StrictCBCWaveIndicator();
+        indCb.setParam('timeframe', '5m');
+        indCb.setParam('largeCandleSplit', 'Off');
+
+        // Helper: verify export column exists
+        const exportCols = indCb.getExportSpec().columns;
+        const cbCol = exportCols.find(c => c.name === 'failed_close_break_kind');
+        assert(Boolean(cbCol && cbCol.nullable === true), 'Export spec must include nullable failed_close_break_kind column');
+        assert(indCb.getParam<boolean>('showFailedCloseBreakBadges', false) === true, 'showFailedCloseBreakBadges default must be true');
+
+        // a) MAC_HL (-E >= -C): first 5m bucket closing < -E fires CLOSE_BELOW_HL (82%/73%) BEFORE -G confirms, strictly once
+        let stBearCb = createInitialWaveLabelerState();
+        stBearCb = stepStrictCBCWaveLabeler(stBearCb, makePivot(1, 0, 'high', 120), undefined, 119).nextState; // -A
+        stBearCb = stepStrictCBCWaveLabeler(stBearCb, makePivot(2, 2, 'low', 100), undefined, 99).nextState;   // -B (-C_prev = 100)
+        stBearCb = stepStrictCBCWaveLabeler(stBearCb, makePivot(3, 4, 'high', 110), undefined, 109).nextState; // -C_high
+        stBearCb = stepStrictCBCWaveLabeler(stBearCb, makePivot(4, 6, 'low', 90), undefined, 89).nextState;    // -C = 90
+        stBearCb = stepStrictCBCWaveLabeler(stBearCb, makePivot(5, 8, 'high', 102), undefined, 101).nextState; // -D = 102
+        const macHlCb = stepStrictCBCWaveLabeler(stBearCb, makePivot(6, 10, 'low', 94), undefined, 95);        // -E = 94 >= 90
+        assert(macHlCb.node.failedExtremeKind === 'MAC_HL', 'Expected MAC_HL arming');
+        assert(
+            macHlCb.nextState.failedExtremeBar === 10 &&
+            macHlCb.nextState.failedExtremePx === 94 &&
+            macHlCb.nextState.failedPriorExtremePx === 90 &&
+            macHlCb.nextState.failedCloseAlerted === false,
+            'MAC_HL must save -E bar/px, -C priorExtremePx, and failedCloseAlerted=false'
+        );
+
+        const cfg5m = {
+            symbol: 'BTCUSDT',
+            timeframe: '5m',
+            baseIntervalMs: 60_000,
+            zoneIntervalMs: 5 * 60_000,
+            expectedBarsPerBucket: 5,
+            isHTF: true,
+            largeCandleSplit: 'Off' as const,
+            sweepLabelMode: 'Continue + Prefix (U, S V, W)' as const
+        };
+        const mkSeedState = (ws: typeof macHlCb.nextState) => ({
+            cbcState: {
+                isBullish: true,
+                phaseHigh: 102,
+                phaseHighIdx: 1,
+                phaseHighTime: tCb0,
+                phaseLow: 94,
+                phaseLowIdx: 0,
+                phaseLowTime: tCb0,
+                lastConfirmedHigh: 102,
+                lastConfirmedLow: 94,
+                pivotSeq: 6
+            },
+            prevPivot: makePivot(6, 10, 'low', 94),
+            subIdx: 2,
+            resetPending: false,
+            phaseHighChartBar: 8,
+            phaseLowChartBar: 10,
+            phaseHighTime: tCb0 + 8 * 60_000,
+            phaseLowTime: tCb0 + 10 * 60_000,
+            phaseHighClose: 101,
+            phaseLowClose: 95,
+            prevTimestamp: tCb0 + 9 * 60_000,
+            formingBucket: null,
+            eventSeq: 6,
+            waveState: ws,
+            atrState: null,
+            vcsState: null,
+            closeHistory: [],
+            prevClose: 96
+        });
+
+        // Feed 5 x 1m bars (12:10..12:14) forming a 5m bucket closing at 93.5 (< -E = 94) WITHOUT forming a new -G low pivot
+        let curState: any = mkSeedState(macHlCb.nextState);
+        const htfCloses: Array<number> = [95.0, 94.8, 94.4, 94.1, 93.5];
+        let firedOnBar: number | null = null;
+        let firedBreak: any = null;
+        for (let i = 0; i < 5; i++) {
+            const c = htfCloses[i];
+            const res = (indCb as any).stepBar(
+                { time: tCb0 + (10 + i) * 60_000, open: 95, high: 95.5, low: 93.4, close: c, volume: 100 },
+                10 + i,
+                curState,
+                cfg5m
+            );
+            curState = res.nextState;
+            if (i < 4) {
+                assert(res.telemetry.failedCloseBreakOnBar === null, `Forming bar ${i} must NOT fire HTF close-break`);
+            } else {
+                firedOnBar = 10 + i;
+                firedBreak = res.telemetry.failedCloseBreakOnBar;
+                assert(res.telemetry.failedCloseAlerted === true, 'failedCloseAlerted must flip to true on close-break bar');
+                assert(cbCol!.extract(res.telemetry) === 'CLOSE_BELOW_HL', 'Export column must emit CLOSE_BELOW_HL');
+            }
+        }
+        assert(firedBreak !== null && firedOnBar === 14, 'First 5m bucket closing < -E must fire immediately on bucket close');
+        assert(
+            firedBreak.kind === 'CLOSE_BELOW_HL' &&
+            firedBreak.pctGolden === 82 &&
+            firedBreak.pct24h === 73 &&
+            firedBreak.brokenExtremePx === 94 &&
+            firedBreak.targetExtremePx === 90 &&
+            firedBreak.closePrice === 93.5 &&
+            !firedBreak.id.includes('_14_'),
+            'CLOSE_BELOW_HL metadata must match spec and avoid barIndex in id'
+        );
+
+        // Second 5m bucket (12:15..12:19) staying < -E (close 93.0) must NOT fire again
+        for (let i = 0; i < 5; i++) {
+            const res2 = (indCb as any).stepBar(
+                { time: tCb0 + (15 + i) * 60_000, open: 93.5, high: 93.8, low: 92.8, close: 93.0, volume: 100 },
+                15 + i,
+                curState,
+                cfg5m
+            );
+            curState = res2.nextState;
+            assert(res2.telemetry.failedCloseBreakOnBar === null, 'Second 5m bucket staying < -E must NOT re-fire close-break');
+        }
+
+        // b) Mirror MAC_LH (E <= C): first 5m bucket closing > E fires CLOSE_ABOVE_LH (79%/72%) strictly once
+        let stBullCb = createInitialWaveLabelerState();
+        stBullCb = stepStrictCBCWaveLabeler(stBullCb, makePivot(1, 0, 'low', 100), undefined, 101).nextState;  // A
+        stBullCb = stepStrictCBCWaveLabeler(stBullCb, makePivot(2, 2, 'high', 120), undefined, 121).nextState; // B
+        stBullCb = stepStrictCBCWaveLabeler(stBullCb, makePivot(3, 4, 'low', 110), undefined, 109).nextState;  // C_low
+        stBullCb = stepStrictCBCWaveLabeler(stBullCb, makePivot(4, 6, 'high', 130), undefined, 131).nextState; // C = 130
+        stBullCb = stepStrictCBCWaveLabeler(stBullCb, makePivot(5, 8, 'low', 118), undefined, 117).nextState;  // D = 118
+        const macLhCb = stepStrictCBCWaveLabeler(stBullCb, makePivot(6, 10, 'high', 125), undefined, 124);     // E = 125 <= 130
+        assert(macLhCb.node.failedExtremeKind === 'MAC_LH', 'Expected MAC_LH arming');
+        assert(
+            macLhCb.nextState.failedExtremeBar === 10 &&
+            macLhCb.nextState.failedExtremePx === 125 &&
+            macLhCb.nextState.failedPriorExtremePx === 130 &&
+            macLhCb.nextState.failedCloseAlerted === false,
+            'MAC_LH must save E bar/px, C priorExtremePx, and failedCloseAlerted=false'
+        );
+
+        let curBullState: any = mkSeedState(macLhCb.nextState);
+        curBullState.cbcState = { ...curBullState.cbcState, isBullish: false, phaseHigh: 125, phaseLow: 118 };
+        curBullState.prevPivot = makePivot(6, 10, 'high', 125);
+        let bullFired: any = null;
+        for (let i = 0; i < 5; i++) {
+            const c = i < 4 ? 124.2 : 126.0; // > E = 125 on close
+            const res = (indCb as any).stepBar(
+                { time: tCb0 + (10 + i) * 60_000, open: 124, high: 126.2, low: 123.8, close: c, volume: 100 },
+                10 + i,
+                curBullState,
+                cfg5m
+            );
+            curBullState = res.nextState;
+            if (i === 4) bullFired = res.telemetry.failedCloseBreakOnBar;
+        }
+        assert(
+            bullFired !== null &&
+            bullFired.kind === 'CLOSE_ABOVE_LH' &&
+            bullFired.pctGolden === 79 &&
+            bullFired.pct24h === 72 &&
+            bullFired.brokenExtremePx === 125 &&
+            bullFired.targetExtremePx === 130 &&
+            bullFired.closePrice === 126.0,
+            'First 5m bucket closing > E must emit CLOSE_ABOVE_LH (79%/72%)'
+        );
+        for (let i = 0; i < 5; i++) {
+            const res2 = (indCb as any).stepBar(
+                { time: tCb0 + (15 + i) * 60_000, open: 126, high: 127, low: 125.5, close: 126.5, volume: 100 },
+                15 + i,
+                curBullState,
+                cfg5m
+            );
+            curBullState = res2.nextState;
+            assert(res2.telemetry.failedCloseBreakOnBar === null, 'Second 5m bucket staying > E must NOT re-fire close-break');
+        }
+
+        // c) Legend, activeFailedExtremeLine, calculate() seeding, reset(), and AlertManager dedup
+        const dsCb = new DataStore();
+        const cbBars: Array<[number, number, number, number, number, number]> = [];
+        for (let i = 0; i < 12; i++) {
+            cbBars.push([tCb0 + i * 60_000, 100, 102, 98, 100, 100]);
+        }
+        dsCb.interval = '1m';
+        dsCb.setAll(cbBars);
+        indCb.calculate(dsCb);
+        (indCb as any).failedCloseBreakCodes[11] = 1;
+        assert(
+            indCb.getValueAt(11, dsCb, false, 0x334155).valueStr.includes('▼ 5m Cls<-E 73%/82%→-C'),
+            'Legend missing CLOSE_BELOW_HL text'
+        );
+        (indCb as any).failedCloseBreakCodes[11] = 2;
+        assert(
+            indCb.getValueAt(11, dsCb, false, 0x334155).valueStr.includes('▲ 5m Cls>E 72%/79%→C (C_TGT)'),
+            'Legend missing CLOSE_ABOVE_LH text'
+        );
+        indCb.setParam('showFailedCloseBreakBadges', false);
+        assert(
+            !indCb.getValueAt(11, dsCb, false, 0x334155).valueStr.includes('Cls>E'),
+            'showFailedCloseBreakBadges=false must suppress legend'
+        );
+        indCb.setParam('showFailedCloseBreakBadges', true);
+
+        // Seeding via calculate() records historical cb.id so live refresh won't re-alert
+        (indCb as any).getCachedTelemetry = () => [
+            makeTelemetry({
+                barIndex: 11,
+                timestamp: tCb0 + 11 * 60_000,
+                failedSweepKind: 'MAC_HL',
+                failedTargetSnapshot: { barIndex: 8 },
+                failedTargetPx: 102,
+                failedExtremeSnapshot: { barIndex: 10 },
+                failedExtremePx: 94,
+                failedPriorExtremePx: 90,
+                failedCloseAlerted: true,
+                failedCloseBreakOnBar: firedBreak
+            })
+        ];
+        (indCb as any).syncChartArraysFromTelemetry(dsCb);
+        assert(indCb.cachedFailedCloseBreaks.length === 1, 'cachedFailedCloseBreaks must populate from telemetry');
+        assert(
+            indCb.activeFailedExtremeLine !== null &&
+            indCb.activeFailedExtremeLine.failedPx === 94 &&
+            indCb.activeFailedExtremeLine.alerted === true,
+            'activeFailedExtremeLine must track -E price and alerted flag'
+        );
+        // Simulate calculate() seeding
+        for (const cb of indCb.cachedFailedCloseBreaks) {
+            (indCb as any).recordAlertedCloseBreakId(cb.id);
+        }
+        assert((indCb as any).lastAlertedCloseBreakIds.has(firedBreak.id), 'calculate() seeding must record historical close-break id');
+
+        // AlertManager non-blocking dedup (silent=true)
+        const testCbId = `CLOSE_BELOW_HL_${Date.now()}_94.000000`;
+        const a1 = alertManager.triggerStrictCBCWaveCloseBreakAlert({
+            id: testCbId,
+            symbol: 'BTCUSDT',
+            kind: 'CLOSE_BELOW_HL',
+            closePrice: 93.5,
+            brokenExtremePx: 94,
+            targetExtremePx: 90,
+            pctGolden: 82,
+            pct24h: 73,
+            silent: true
+        });
+        const a2 = alertManager.triggerStrictCBCWaveCloseBreakAlert({
+            id: testCbId,
+            symbol: 'BTCUSDT',
+            kind: 'CLOSE_BELOW_HL',
+            closePrice: 93.2,
+            brokenExtremePx: 94,
+            targetExtremePx: 90,
+            pctGolden: 82,
+            pct24h: 73,
+            silent: true
+        });
+        assert(a1 === true && a2 === false, 'triggerStrictCBCWaveCloseBreakAlert must deduplicate per symbol+id');
+
+        // d) Zero impact on trade outcomes & G1★ / G2★★ Golden tiers
+        const barsCb = packOhlc([
+            [tGolden, 100, 101, 99, 100],
+            [tGolden + baseMs, 100, 150, 99, 148],
+            [tLdn, 100, 101, 99, 100],
+            [tLdn + baseMs, 100, 102, 99, 101]
+        ]);
+        const nodeCbA = makeMacroSweepNode(1, 0, tGolden, 101, 1, 1, 0, true);
+        const nodeCbB = makeMacroSweepNode(2, 2, tLdn, 101, 1, 1, 0, false);
+        const telemCbPlain = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [nodeCbA] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+            makeTelemetry({ barIndex: 2, timestamp: tLdn, vcsRatio360: 1.0, waveNodesOnBar: [nodeCbB] }),
+            makeTelemetry({ barIndex: 3, timestamp: tLdn + baseMs, vcsRatio360: 1.0 })
+        ];
+        const telemCbWithBreak = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [nodeCbA], failedCloseBreakOnBar: firedBreak }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+            makeTelemetry({ barIndex: 2, timestamp: tLdn, vcsRatio360: 1.0, waveNodesOnBar: [nodeCbB], failedCloseBreakOnBar: bullFired }),
+            makeTelemetry({ barIndex: 3, timestamp: tLdn + baseMs, vcsRatio360: 1.0 })
+        ];
+        const cfgCb = { ...DEFAULT_CFG, sweepSessionFilter: 'All 24h' as const, onlyMicroAligned: false, minVcsRatio360: 0 };
+        assert(
+            JSON.stringify(stepMacroSweepTrades(barsCb, telemCbPlain, baseMs, cfgCb)) ===
+            JSON.stringify(stepMacroSweepTrades(barsCb, telemCbWithBreak, baseMs, cfgCb)),
+            'G1★/G2★★ and stepMacroSweepTrades() outputs must be 100% unchanged with failedCloseBreakOnBar'
+        );
+
+        indCb.reset();
+        assert(indCb.cachedFailedCloseBreaks.length === 0 && indCb.activeFailedExtremeLine === null, 'reset() must clear close-break caches');
+        indCb.destroy();
+    }
+
+    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (13/13 suites)');
 }

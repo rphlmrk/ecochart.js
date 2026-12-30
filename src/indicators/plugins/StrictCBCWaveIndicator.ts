@@ -277,6 +277,22 @@ export interface StrictCBCWaveLabelerState {
     readonly failedTargetBar: number | null;
     readonly failedTargetPx: number | null;
     readonly failedSweepKind: 'MAC_HL' | 'MAC_LH' | null;
+    readonly failedExtremeBar: number | null;
+    readonly failedExtremePx: number | null;
+    readonly failedPriorExtremePx: number | null;
+    readonly failedCloseAlerted: boolean;
+}
+
+export interface StrictCBCFailedCloseBreak {
+    readonly id: string;
+    readonly kind: 'CLOSE_BELOW_HL' | 'CLOSE_ABOVE_LH';
+    readonly barIndex: number;
+    readonly timestamp: number;
+    readonly closePrice: number;
+    readonly brokenExtremePx: number;
+    readonly targetExtremePx: number | null;
+    readonly pctGolden: number; // 82 for HL_DOWN, 79 for LH_UP
+    readonly pct24h: number;    // 73 for HL_DOWN, 72 for LH_UP
 }
 
 export interface StrictCBCWaveConfig {
@@ -353,6 +369,11 @@ export interface StrictCBCWaveTelemetry {
     readonly failedTargetSnapshot?: { readonly barIndex: number } | null;
     readonly failedTargetPx?: number | null;
     readonly failedSweepKind?: 'MAC_HL' | 'MAC_LH' | null;
+    readonly failedCloseBreakOnBar?: StrictCBCFailedCloseBreak | null;
+    readonly failedExtremeSnapshot?: { readonly barIndex: number } | null;
+    readonly failedExtremePx?: number | null;
+    readonly failedPriorExtremePx?: number | null;
+    readonly failedCloseAlerted?: boolean;
     readonly confirmedWaveEvent: string;
     readonly isSweepEvent: boolean;
     readonly confirmedPivotsOnBar: readonly StrictZigZagPivot[];
@@ -386,6 +407,10 @@ const FAILED_EXT_MAC_HL = 1;
 const FAILED_EXT_MAC_LH = 2;
 const FAILED_EXT_MIC_HL = 3;
 const FAILED_EXT_MIC_LH = 4;
+
+const CLOSE_BREAK_NONE = 0;
+const CLOSE_BREAK_BELOW_HL = 1;
+const CLOSE_BREAK_ABOVE_LH = 2;
 
 function encodeFailedExtremeKind(kind: StrictCBCFailedExtremeKind | null | undefined): number {
     switch (kind) {
@@ -1163,7 +1188,11 @@ export function createInitialWaveLabelerState(): StrictCBCWaveLabelerState {
         microFlipCount: 0,
         failedTargetBar: null,
         failedTargetPx: null,
-        failedSweepKind: null
+        failedSweepKind: null,
+        failedExtremeBar: null,
+        failedExtremePx: null,
+        failedPriorExtremePx: null,
+        failedCloseAlerted: false
     };
 }
 
@@ -1182,6 +1211,50 @@ function getWickRevPct(evKind: StrictCBCWaveEvKind): number | null {
         default:
             return null;
     }
+}
+
+function evalFailedCloseBreak(
+    waveState: StrictCBCWaveLabelerState,
+    barIndex: number,
+    timestamp: number,
+    closePx: number
+): StrictCBCFailedCloseBreak | null {
+    if (
+        waveState.failedSweepKind === null ||
+        waveState.failedExtremePx === null ||
+        waveState.failedCloseAlerted ||
+        !Number.isFinite(closePx) ||
+        !Number.isFinite(waveState.failedExtremePx)
+    ) {
+        return null;
+    }
+    if (waveState.failedSweepKind === 'MAC_HL' && closePx < waveState.failedExtremePx) {
+        return {
+            id: `CLOSE_BELOW_HL_${timestamp}_${waveState.failedExtremePx.toFixed(6)}`,
+            kind: 'CLOSE_BELOW_HL',
+            barIndex,
+            timestamp,
+            closePrice: closePx,
+            brokenExtremePx: waveState.failedExtremePx,
+            targetExtremePx: waveState.failedPriorExtremePx,
+            pctGolden: 82,
+            pct24h: 73
+        };
+    }
+    if (waveState.failedSweepKind === 'MAC_LH' && closePx > waveState.failedExtremePx) {
+        return {
+            id: `CLOSE_ABOVE_LH_${timestamp}_${waveState.failedExtremePx.toFixed(6)}`,
+            kind: 'CLOSE_ABOVE_LH',
+            barIndex,
+            timestamp,
+            closePrice: closePx,
+            brokenExtremePx: waveState.failedExtremePx,
+            targetExtremePx: waveState.failedPriorExtremePx,
+            pctGolden: 79,
+            pct24h: 72
+        };
+    }
+    return null;
 }
 
 export function stepStrictCBCWaveLabeler(
@@ -1268,6 +1341,10 @@ export function stepStrictCBCWaveLabeler(
     let failedTargetBar: number | null = prev.failedTargetBar;
     let failedTargetPx: number | null = prev.failedTargetPx;
     let failedSweepKind: 'MAC_HL' | 'MAC_LH' | null = prev.failedSweepKind;
+    let failedExtremeBar: number | null = prev.failedExtremeBar;
+    let failedExtremePx: number | null = prev.failedExtremePx;
+    let failedPriorExtremePx: number | null = prev.failedPriorExtremePx;
+    let failedCloseAlerted: boolean = prev.failedCloseAlerted;
 
     const clearRangeState = () => {
         rangeTop = null;
@@ -1307,6 +1384,10 @@ export function stepStrictCBCWaveLabeler(
         failedSweepKind = null;
         failedTargetBar = null;
         failedTargetPx = null;
+        failedExtremeBar = null;
+        failedExtremePx = null;
+        failedPriorExtremePx = null;
+        failedCloseAlerted = false;
         // 4) Range Breakout -> Genuine Continuation OR Macro Sweep (Rule A)
         if (piv.type === 'low' && piv.price < rangeBot) {
             const wasBullOriginSweep = rangeOriginBreakDir === 'bull';
@@ -1781,6 +1862,10 @@ export function stepStrictCBCWaveLabeler(
                 failedSweepKind = null;
                 failedTargetBar = null;
                 failedTargetPx = null;
+                failedExtremeBar = null;
+                failedExtremePx = null;
+                failedPriorExtremePx = null;
+                failedCloseAlerted = false;
             } else if (lastMacroHigh !== null && piv.price <= lastMacroHigh && lastMacroLow !== null) {
                 failedExtremeKind = 'MAC_LH';
                 failedExtremeBouncePct = 67;
@@ -1788,6 +1873,10 @@ export function stepStrictCBCWaveLabeler(
                 failedSweepKind = 'MAC_LH';
                 failedTargetBar = lastSwingLowNode?.barIndex ?? null;
                 failedTargetPx = lastMacroLow;
+                failedExtremeBar = piv.barIndex;
+                failedExtremePx = piv.price;
+                failedPriorExtremePx = lastMacroHigh;
+                failedCloseAlerted = false;
             }
             lastSwingHigh = piv.price;
             lastSwingHighNode = nodeRef;
@@ -1800,6 +1889,10 @@ export function stepStrictCBCWaveLabeler(
                 failedSweepKind = null;
                 failedTargetBar = null;
                 failedTargetPx = null;
+                failedExtremeBar = null;
+                failedExtremePx = null;
+                failedPriorExtremePx = null;
+                failedCloseAlerted = false;
                 preSweepBullIdx = bullLetterIdx;
                 rangeOriginNode = nodeRef;
 
@@ -1879,6 +1972,10 @@ export function stepStrictCBCWaveLabeler(
                 failedSweepKind = null;
                 failedTargetBar = null;
                 failedTargetPx = null;
+                failedExtremeBar = null;
+                failedExtremePx = null;
+                failedPriorExtremePx = null;
+                failedCloseAlerted = false;
             } else if (lastMacroLow !== null && piv.price >= lastMacroLow && lastMacroHigh !== null) {
                 failedExtremeKind = 'MAC_HL';
                 failedExtremeBouncePct = 64;
@@ -1886,6 +1983,10 @@ export function stepStrictCBCWaveLabeler(
                 failedSweepKind = 'MAC_HL';
                 failedTargetBar = lastSwingHighNode?.barIndex ?? null;
                 failedTargetPx = lastMacroHigh;
+                failedExtremeBar = piv.barIndex;
+                failedExtremePx = piv.price;
+                failedPriorExtremePx = lastMacroLow;
+                failedCloseAlerted = false;
             }
             lastSwingLow = piv.price;
             lastSwingLowNode = nodeRef;
@@ -1898,6 +1999,10 @@ export function stepStrictCBCWaveLabeler(
                 failedSweepKind = null;
                 failedTargetBar = null;
                 failedTargetPx = null;
+                failedExtremeBar = null;
+                failedExtremePx = null;
+                failedPriorExtremePx = null;
+                failedCloseAlerted = false;
                 preSweepBearIdx = bearLetterIdx;
                 rangeOriginNode = nodeRef;
 
@@ -2052,7 +2157,11 @@ export function stepStrictCBCWaveLabeler(
         microFlipCount,
         failedTargetBar,
         failedTargetPx,
-        failedSweepKind
+        failedSweepKind,
+        failedExtremeBar,
+        failedExtremePx,
+        failedPriorExtremePx,
+        failedCloseAlerted
     };
 
     return { nextState, node, macroRef };
@@ -2153,12 +2262,20 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
     public activeTrades: StrictCBCWaveActiveTrade[] = [];
     public historyTrades: StrictCBCWaveHistoryTrade[] = [];
     public tradeSummary: StrictCBCWaveTradeSummary = computeMacroSweepTradeSummary([], []);
+    public cachedFailedCloseBreaks: StrictCBCFailedCloseBreak[] = [];
     public activeFailedWatch: {
         kind: 'MAC_HL' | 'MAC_LH';
         targetBar: number;
         targetPx: number;
         breakPct: number;
         sweepPct: number;
+    } | null = null;
+    public activeFailedExtremeLine: {
+        kind: 'MAC_HL' | 'MAC_LH';
+        failedBar: number;
+        failedPx: number;
+        priorExtremePx: number | null;
+        alerted: boolean;
     } | null = null;
     private activeFib50: { price: number; startBar: number; label: string } | null = null;
     private activeRangeMeta: { startBar: number; endBar: number; rangeTop: number; rangeBot: number; microPivotCount: number; microFlipCount: number } | null = null;
@@ -2176,6 +2293,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
     private lastAlertedSweepKeys = new Set<string>();
     private lastAlertedWickWarnIds = new Set<number>();
     private lastAlertedFailedExtIds = new Set<number>();
+    private lastAlertedCloseBreakIds = new Set<string>();
 
     private runtimeBaseIntervalMs: number | null = null;
     private lastSyncedLength = -1;
@@ -2200,6 +2318,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
     private failedExtremeKindCodes: Int8Array = new Int8Array(0);
     private failedExtremeBouncePcts: Int16Array = new Int16Array(0);
     private failedExtremeTargetPrices: Float64Array = new Float64Array(0);
+    private failedCloseBreakCodes: Int8Array = new Int8Array(0);
     private waveLabelsByBar: string[] = [];
 
     constructor() {
@@ -2305,6 +2424,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             { id: 'wickWarningMinPct', name: 'Wick Warning Min %', type: 'number', value: 60, min: 50, max: 90, step: 1 },
             { id: 'showFailedExtremeWarnings', name: 'Show Failed-Extreme Warnings (HL/LH)', type: 'boolean', value: true },
             { id: 'showSweepWatchLine', name: 'Show -D/D Sweep Watch Line', type: 'boolean', value: true },
+            { id: 'showFailedCloseBreakBadges', name: 'Show Instant -E/E Close-Break Badges', type: 'boolean', value: true },
             { id: 'enableSweepAlerts', name: 'Enable Live Sweep Alerts', type: 'boolean', value: false }
         ];
     }
@@ -2384,6 +2504,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 { name: 'is_wick_rejection', type: 'boolean', extract: t => Boolean(t.isWickRejection) },
                 { name: 'failed_extreme_kind', type: 'string', nullable: true, extract: t => t.failedExtremeKind ?? null },
                 { name: 'failed_extreme_bounce_pct', type: 'number', nullable: true, extract: t => t.failedExtremeBouncePct ?? null },
+                { name: 'failed_close_break_kind', type: 'string', nullable: true, extract: t => t.failedCloseBreakOnBar?.kind ?? null },
                 { name: 'vcs_ratio_360', type: 'number', nullable: true, extract: t => t.vcsRatio360 ?? null },
                 { name: 'dir_eff_10', type: 'number', nullable: true, extract: t => t.dirEff10 ?? null },
                 { name: 'is_sweep_event', type: 'boolean', extract: t => t.isSweepEvent },
@@ -2413,8 +2534,10 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.cachedWaveNodes = [];
         this.cachedMacroRefAnnotations = [];
         this.cachedRanges = [];
+        this.cachedFailedCloseBreaks = [];
         this.activePivot = null;
         this.activeFailedWatch = null;
+        this.activeFailedExtremeLine = null;
         this.activeFib50 = null;
         this.activeRangeMeta = null;
         this.activeTrades = [];
@@ -2626,6 +2749,12 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const macroRefAnnotationsOnBar: StrictCBCMacroRefAnnotation[] = [];
 
                 const candleClose = Number.isFinite(candle.close) ? candle.close : NaN;
+                const failedCloseBreakOnBar = !useReset
+                    ? evalFailedCloseBreak(nextWaveState, barIndex, candle.time, candleClose)
+                    : null;
+                if (failedCloseBreakOnBar) {
+                    nextWaveState = { ...nextWaveState, failedCloseAlerted: true };
+                }
                 const preFlipHighClose = (!useReset && prevState.cbcState!.isBullish && candle.high > prevState.cbcState!.phaseHigh)
                     ? candleClose
                     : (useReset ? candleClose : prevState.phaseHighClose);
@@ -2641,7 +2770,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
 
                 if (confirmedPivot) {
                     const pivotClose = confirmedPivot.type === 'high' ? preFlipHighClose : preFlipLowClose;
-                    const waveRes = stepStrictCBCWaveLabeler(baseWaveState, confirmedPivot, config.sweepLabelMode, pivotClose);
+                    const waveRes = stepStrictCBCWaveLabeler(nextWaveState, confirmedPivot, config.sweepLabelMode, pivotClose);
                     nextWaveState = waveRes.nextState;
                     waveNodesOnBar.push(waveRes.node);
                     if (waveRes.macroRef) macroRefAnnotationsOnBar.push(waveRes.macroRef);
@@ -2708,6 +2837,13 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                             : null,
                         failedTargetPx: nextWaveState.failedTargetPx,
                         failedSweepKind: nextWaveState.failedSweepKind,
+                        failedCloseBreakOnBar,
+                        failedExtremeSnapshot: nextWaveState.failedExtremeBar !== null
+                            ? { barIndex: nextWaveState.failedExtremeBar }
+                            : null,
+                        failedExtremePx: nextWaveState.failedExtremePx,
+                        failedPriorExtremePx: nextWaveState.failedPriorExtremePx,
+                        failedCloseAlerted: nextWaveState.failedCloseAlerted,
                         confirmedWaveEvent: lastNode ? lastNode.label : '',
                         isSweepEvent: waveNodesOnBar.some(n => Boolean(n.isSweepEvent)),
                         confirmedPivotsOnBar: confirmedPivot ? [confirmedPivot] : [],
@@ -2745,6 +2881,13 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             let waveState = (resetActive || prevState.resetPending)
                 ? createInitialWaveLabelerState()
                 : prevState.waveState;
+
+            const failedCloseBreakOnBar = (!resetActive && !prevState.resetPending)
+                ? evalFailedCloseBreak(waveState, barIndex, candle.time, candleClose)
+                : null;
+            if (failedCloseBreakOnBar) {
+                waveState = { ...waveState, failedCloseAlerted: true };
+            }
 
             const confirmedPivotsOnBar: StrictZigZagPivot[] = [];
             const waveNodesOnBar: StrictCBCWaveNode[] = [];
@@ -2881,6 +3024,13 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         : null,
                     failedTargetPx: waveState.failedTargetPx,
                     failedSweepKind: waveState.failedSweepKind,
+                    failedCloseBreakOnBar,
+                    failedExtremeSnapshot: waveState.failedExtremeBar !== null
+                        ? { barIndex: waveState.failedExtremeBar }
+                        : null,
+                    failedExtremePx: waveState.failedExtremePx,
+                    failedPriorExtremePx: waveState.failedPriorExtremePx,
+                    failedCloseAlerted: waveState.failedCloseAlerted,
                     confirmedWaveEvent: lastNode ? lastNode.label : '',
                     isSweepEvent: waveNodesOnBar.some(n => Boolean(n.isSweepEvent)),
                     confirmedPivotsOnBar,
@@ -3017,6 +3167,13 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         : null,
                     failedTargetPx: waveState.failedTargetPx,
                     failedSweepKind: waveState.failedSweepKind,
+                    failedCloseBreakOnBar: null,
+                    failedExtremeSnapshot: waveState.failedExtremeBar !== null
+                        ? { barIndex: waveState.failedExtremeBar }
+                        : null,
+                    failedExtremePx: waveState.failedExtremePx,
+                    failedPriorExtremePx: waveState.failedPriorExtremePx,
+                    failedCloseAlerted: waveState.failedCloseAlerted,
                     confirmedWaveEvent: '',
                     isSweepEvent: false,
                     confirmedPivotsOnBar: [],
@@ -3039,6 +3196,14 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             troughChartBar: completed.troughChartBar,
             splitMode: config.largeCandleSplit
         });
+
+        const completedCloseForBreak = Number.isFinite(completed.close) ? completed.close : NaN;
+        const failedCloseBreakOnBar = !resetPending
+            ? evalFailedCloseBreak(waveState, barIndex, candle.time, completedCloseForBreak)
+            : null;
+        if (failedCloseBreakOnBar) {
+            waveState = { ...waveState, failedCloseAlerted: true };
+        }
 
         const confirmedPivotsOnBar: StrictZigZagPivot[] = [];
         const waveNodesOnBar: StrictCBCWaveNode[] = [];
@@ -3177,6 +3342,13 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     : null,
                 failedTargetPx: waveState.failedTargetPx,
                 failedSweepKind: waveState.failedSweepKind,
+                failedCloseBreakOnBar,
+                failedExtremeSnapshot: waveState.failedExtremeBar !== null
+                    ? { barIndex: waveState.failedExtremeBar }
+                    : null,
+                failedExtremePx: waveState.failedExtremePx,
+                failedPriorExtremePx: waveState.failedPriorExtremePx,
+                failedCloseAlerted: waveState.failedCloseAlerted,
                 confirmedWaveEvent: lastNode ? lastNode.label : '',
                 isSweepEvent: waveNodesOnBar.some(n => Boolean(n.isSweepEvent)),
                 confirmedPivotsOnBar,
@@ -3231,6 +3403,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.failedExtremeKindCodes = resize(this.failedExtremeKindCodes, Int8Array);
         this.failedExtremeBouncePcts = resize(this.failedExtremeBouncePcts, Int16Array);
         this.failedExtremeTargetPrices = resize(this.failedExtremeTargetPrices, Float64Array);
+        this.failedCloseBreakCodes = resize(this.failedCloseBreakCodes, Int8Array);
     }
 
     private syncChartArraysFromTelemetry(ds: DataStore): void {
@@ -3256,12 +3429,14 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.failedExtremeKindCodes.fill(FAILED_EXT_NONE);
         this.failedExtremeBouncePcts.fill(0);
         this.failedExtremeTargetPrices.fill(NaN);
+        this.failedCloseBreakCodes.fill(CLOSE_BREAK_NONE);
         this.waveLabelsByBar = new Array(len).fill('');
 
         const pivots: StrictZigZagPivot[] = [];
         const waveNodes: StrictCBCWaveNode[] = [];
         const macroRefs: StrictCBCMacroRefAnnotation[] = [];
         const ranges: StrictCBCRangeSegment[] = [];
+        const closeBreaks: StrictCBCFailedCloseBreak[] = [];
 
         let openRange: { startBar: number; rangeTop: number; rangeBot: number } | null = null;
         let lastHighBar = 0;
@@ -3319,6 +3494,12 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             this.failedExtremeKindCodes[i] = barFailedExtCode;
             this.failedExtremeBouncePcts[i] = barFailedExtPct;
             this.failedExtremeTargetPrices[i] = barFailedExtTarget;
+            if (r.failedCloseBreakOnBar) {
+                closeBreaks.push(r.failedCloseBreakOnBar);
+                this.failedCloseBreakCodes[i] = r.failedCloseBreakOnBar.kind === 'CLOSE_BELOW_HL'
+                    ? CLOSE_BREAK_BELOW_HL
+                    : CLOSE_BREAK_ABOVE_LH;
+            }
             for (let m = 0; m < r.macroRefAnnotationsOnBar.length; m++) {
                 macroRefs.push(r.macroRefAnnotationsOnBar[m]);
             }
@@ -3388,6 +3569,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.cachedWaveNodes = waveNodes;
         this.cachedMacroRefAnnotations = macroRefs;
         this.cachedRanges = ranges;
+        this.cachedFailedCloseBreaks = closeBreaks;
 
         const lastRow = rows.length > 0 ? rows[rows.length - 1] : null;
         this.activePivot = lastRow?.activePivotSnapshot && len > 0
@@ -3431,6 +3613,23 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     sweepPct: lastRow.failedSweepKind === 'MAC_HL' ? 54 : 53
                 }
                 : null;
+        this.activeFailedExtremeLine =
+            lastRow &&
+            (lastRow.failedSweepKind === 'MAC_HL' || lastRow.failedSweepKind === 'MAC_LH') &&
+            lastRow.failedExtremeSnapshot !== undefined &&
+            lastRow.failedExtremeSnapshot !== null &&
+            lastRow.failedExtremePx !== undefined &&
+            lastRow.failedExtremePx !== null &&
+            Number.isFinite(lastRow.failedExtremePx) &&
+            len > 0
+                ? {
+                    kind: lastRow.failedSweepKind,
+                    failedBar: Math.min(len - 1, Math.max(0, lastRow.failedExtremeSnapshot.barIndex)),
+                    failedPx: lastRow.failedExtremePx,
+                    priorExtremePx: lastRow.failedPriorExtremePx ?? null,
+                    alerted: Boolean(lastRow.failedCloseAlerted)
+                }
+                : null;
 
         // Recompute causal MACRO_SWEEP Active/History trades purely from OHLC + telemetry
         const baseIntervalMs = this.runtimeBaseIntervalMs ?? this.detectDataStoreIntervalMs(ds);
@@ -3469,6 +3668,14 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         }
     }
 
+    private recordAlertedCloseBreakId(id: string): void {
+        this.lastAlertedCloseBreakIds.add(id);
+        if (this.lastAlertedCloseBreakIds.size > 500) {
+            const oldest = this.lastAlertedCloseBreakIds.values().next().value;
+            if (oldest !== undefined) this.lastAlertedCloseBreakIds.delete(oldest);
+        }
+    }
+
     public override calculate(ds: DataStore): void {
         if (ds.length > 0) {
             this.runtimeBaseIntervalMs = this.detectDataStoreIntervalMs(ds);
@@ -3491,6 +3698,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             if (wn.failedExtremeKind === 'MAC_HL' || wn.failedExtremeKind === 'MAC_LH') {
                 this.recordAlertedFailedExtId(wn.id);
             }
+        }
+        for (let i = 0; i < this.cachedFailedCloseBreaks.length; i++) {
+            this.recordAlertedCloseBreakId(this.cachedFailedCloseBreaks[i].id);
         }
     }
 
@@ -3551,6 +3761,29 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     bouncePct: n.failedExtremeBouncePct ?? (n.failedExtremeKind === 'MAC_HL' ? 64 : 67),
                     targetPx: n.failedExtremeTargetPx ?? null,
                     price: n.price
+                });
+            }
+        }
+
+        // Non-blocking warning-only toast when a candle closes below -E or above E on the live bar
+        const showFailedCloseBreakBadges = this.getParam<boolean>('showFailedCloseBreakBadges', true);
+        if (showFailedCloseBreakBadges) {
+            for (let i = this.cachedFailedCloseBreaks.length - 1; i >= 0; i--) {
+                const cb = this.cachedFailedCloseBreaks[i];
+                if (cb.barIndex < lastBarIdx) break;
+                if (cb.barIndex !== lastBarIdx) continue;
+                if (this.lastAlertedCloseBreakIds.has(cb.id)) continue;
+
+                this.recordAlertedCloseBreakId(cb.id);
+                alertManager.triggerStrictCBCWaveCloseBreakAlert({
+                    id: cb.id,
+                    symbol: this.currentSymbol || 'BTCUSDT',
+                    kind: cb.kind,
+                    closePrice: cb.closePrice,
+                    brokenExtremePx: cb.brokenExtremePx,
+                    targetExtremePx: cb.targetExtremePx,
+                    pctGolden: cb.pctGolden,
+                    pct24h: cb.pct24h
                 });
             }
         }
@@ -3691,6 +3924,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         const wickWarningMinPct = this.getParam<number>('wickWarningMinPct', 60);
         const showFailedExtremeWarnings = this.getParam<boolean>('showFailedExtremeWarnings', true);
         const showSweepWatchLine = this.getParam<boolean>('showSweepWatchLine', true);
+        const showFailedCloseBreakBadges = this.getParam<boolean>('showFailedCloseBreakBadges', true);
         const macroExtFormat = this.getParam<string>('macroExtFormat', 'Ratio Only');
         const rawRenderSweep = this.getParam<string>('sweepLabelMode', 'Continue + Prefix (U, S V, W)');
         const sweepLabelMode: StrictCBCSweepLabelMode = rawRenderSweep === 'Off'
@@ -3844,6 +4078,34 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         ? `▲ S ${fw.breakPct}% (${fw.sweepPct}% swp)`
                         : `▼ S ${fw.breakPct}% (${fw.sweepPct}% swp)`;
                     sweepWatchAnchor = { x: x2, y: ySw, text: watchText };
+                }
+            }
+        }
+
+        // 3c) Subtle dashed instant close-break watch line at -E / E until a candle closes past it
+        let closeBreakWatchAnchor: { x: number; y: number; text: string } | null = null;
+        if (
+            showFailedExtremeWarnings &&
+            showSweepWatchLine &&
+            this.activeFailedWatch &&
+            this.activeFailedExtremeLine &&
+            !this.activeFailedExtremeLine.alerted
+        ) {
+            const el = this.activeFailedExtremeLine;
+            const yEl = r.priceToY(el.failedPx);
+            if (Number.isFinite(yEl) && yEl >= -20 && yEl <= chartH + 20) {
+                const x1 = Math.max(minX, r.getCandleCenterX(el.failedBar));
+                const endBar = Math.max(el.failedBar, r.dataStore.length - 1 + 8);
+                const x2 = Math.min(screenW - 8, r.getCandleCenterX(endBar));
+                if (x2 > x1) {
+                    g.beginPath();
+                    if (drawDashedHorizontalLine(g, x1, x2, yEl, 3, 3, chartH)) {
+                        g.stroke({ color: palette.PENDING, width: 1.0, alpha: 0.65 });
+                    }
+                    const watchText = el.kind === 'MAC_HL'
+                        ? '▼ Cls<-E 73%/82%→-C'
+                        : '▲ Cls>E 72%/79%→C';
+                    closeBreakWatchAnchor = { x: x2, y: yEl, text: watchText };
                 }
             }
         }
@@ -4138,8 +4400,10 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             sweepLabelMode !== 'Off' ||
             (showWickRevWarnings && barSpacing >= 5 && this.cachedWaveNodes.some(n => Boolean(n.isWickRejection))) ||
             (showFailedExtremeWarnings && barSpacing >= 5 && this.cachedWaveNodes.some(n => Boolean(n.failedExtremeKind))) ||
+            (showFailedCloseBreakBadges && barSpacing >= 5 && this.cachedFailedCloseBreaks.length > 0) ||
             fibLabelAnchor !== null ||
             sweepWatchAnchor !== null ||
+            closeBreakWatchAnchor !== null ||
             this.activeRangeMeta !== null ||
             (showActiveTrades && this.activeTrades.length > 0) ||
             (showHistoryTrades && this.historyTrades.length > 0);
@@ -4474,6 +4738,35 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             tryPlaceLabel(text, fib50FontSize, palette.SWEEP.color, 0.92, finalX, sweepWatchAnchor.y, anchorX, 0.5, false);
         }
 
+        // 6g-ter) Active -E/E instant close-break watch label
+        if (closeBreakWatchAnchor) {
+            const text = closeBreakWatchAnchor.text;
+            const estW = text.length * fib50FontSize * 0.58;
+            const x = Math.min(screenW - 8, closeBreakWatchAnchor.x);
+            const anchorX = x + estW > screenW - 6 ? 1 : 0;
+            const finalX = anchorX === 1 ? screenW - 8 : x;
+            tryPlaceLabel(text, fib50FontSize, palette.PENDING, 0.88, finalX, closeBreakWatchAnchor.y, anchorX, 0.5, false);
+        }
+
+        // 6g-quater) Instant -E/E close-break badges (barSpacing >= 5, Y-culled, de-collided)
+        if (showFailedCloseBreakBadges && barSpacing >= 5 && this.cachedFailedCloseBreaks.length > 0) {
+            const dsLen = r.dataStore.length;
+            const dsData = r.dataStore.data;
+            for (let i = 0; i < this.cachedFailedCloseBreaks.length; i++) {
+                const cb = this.cachedFailedCloseBreaks[i];
+                if (cb.barIndex < 0 || cb.barIndex >= dsLen) continue;
+                const cx = r.getCandleCenterX(cb.barIndex);
+                if (cx < minX || cx > maxX) continue;
+                const isDown = cb.kind === 'CLOSE_BELOW_HL';
+                const anchorPx = isDown ? dsData[cb.barIndex * 6 + 3] : dsData[cb.barIndex * 6 + 2];
+                const yRaw = r.priceToY(anchorPx);
+                if (!Number.isFinite(yRaw) || yRaw < -20 || yRaw > chartH + 20) continue;
+                const y = isDown ? yRaw + 16 : yRaw - 16;
+                const badgeText = isDown ? `▼ Cls<-E ${cb.pctGolden}%` : `▲ Cls>E ${cb.pctGolden}%`;
+                tryPlaceLabel(badgeText, microFontSize, isDown ? slClrHex : tpClrHex, 0.96, cx, y, 0.5, isDown ? 0 : 1, false);
+            }
+        }
+
         // 6h) History trade left-edge R:R labels (single clean label pair with G1★ / G2★★ tier prefix)
         if (showHistoryTrades && drawHistoryTags && this.historyTrades.length > 0) {
             for (let i = 0; i < this.historyTrades.length; i++) {
@@ -4616,6 +4909,16 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 parts.push(`▼ ⚠ mLH ${failedExtPct}%→d (~50% S)`);
             }
         }
+        const showFailedCloseBreakBadges = this.getParam<boolean>('showFailedCloseBreakBadges', true);
+        const closeBreakCode = this.failedCloseBreakCodes[idx] || CLOSE_BREAK_NONE;
+        const showCloseBreakLegend = showFailedCloseBreakBadges && closeBreakCode !== CLOSE_BREAK_NONE;
+        if (showCloseBreakLegend) {
+            if (closeBreakCode === CLOSE_BREAK_BELOW_HL) {
+                parts.push('▼ 5m Cls<-E 73%/82%→-C');
+            } else if (closeBreakCode === CLOSE_BREAK_ABOVE_LH) {
+                parts.push('▲ 5m Cls>E 72%/79%→C (C_TGT)');
+            }
+        }
         if (this.tradeSummary.totalTrades > 0 || this.activeTrades.length > 0) {
             const netSign = this.tradeSummary.totalNetR >= 0 ? '+' : '';
             parts.push(`${this.tradeSummary.totalTrades}T (${netSign}${this.tradeSummary.totalNetR.toFixed(2)}R)`);
@@ -4626,7 +4929,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             valueStr: parts.join(' | '),
             valueColor: isSweep || resState === 'CONFIRMED_SWEEP'
                 ? palette.SWEEP.color
-                : (inRange || showWickLegend || showFailedExtLegend)
+                : (inRange || showWickLegend || showFailedExtLegend || showCloseBreakLegend)
                     ? palette.PENDING
                     : (mode ? palette[mode].color : defaultTextClr)
         };
@@ -4638,8 +4941,10 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.cachedWaveNodes = [];
         this.cachedMacroRefAnnotations = [];
         this.cachedRanges = [];
+        this.cachedFailedCloseBreaks = [];
         this.activePivot = null;
         this.activeFailedWatch = null;
+        this.activeFailedExtremeLine = null;
         this.activeFib50 = null;
         this.activeRangeMeta = null;
         this.activeTrades = [];
@@ -4667,6 +4972,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.failedExtremeKindCodes.fill(FAILED_EXT_NONE);
         this.failedExtremeBouncePcts.fill(0);
         this.failedExtremeTargetPrices.fill(NaN);
+        this.failedCloseBreakCodes.fill(CLOSE_BREAK_NONE);
         this.waveLabelsByBar = [];
         this.hideLabels();
         super.reset();
@@ -4678,8 +4984,10 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.cachedWaveNodes = [];
         this.cachedMacroRefAnnotations = [];
         this.cachedRanges = [];
+        this.cachedFailedCloseBreaks = [];
         this.activePivot = null;
         this.activeFailedWatch = null;
+        this.activeFailedExtremeLine = null;
         this.activeFib50 = null;
         this.activeRangeMeta = null;
         this.activeTrades = [];
@@ -4691,6 +4999,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.lastAlertedSweepKeys.clear();
         this.lastAlertedWickWarnIds.clear();
         this.lastAlertedFailedExtIds.clear();
+        this.lastAlertedCloseBreakIds.clear();
         this.waveModeCodes = new Int8Array(0);
         this.inRangeFlags = new Int8Array(0);
         this.isSweepFlags = new Int8Array(0);
@@ -4709,6 +5018,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.failedExtremeKindCodes = new Int8Array(0);
         this.failedExtremeBouncePcts = new Int16Array(0);
         this.failedExtremeTargetPrices = new Float64Array(0);
+        this.failedCloseBreakCodes = new Int8Array(0);
         this.waveLabelsByBar = [];
         if (this.labelContainer) {
             if (this.labelContainer.parent) {

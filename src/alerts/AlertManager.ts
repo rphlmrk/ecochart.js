@@ -867,6 +867,73 @@ export class AlertManager {
     }
 
     /**
+     * Non-blocking warning-only toast when a candle closes below a bearish Higher Low (-E)
+     * or above a bullish Lower High (E) (deduplicated per symbol + break id, never triggers AlarmOverlay).
+     */
+    public triggerStrictCBCWaveCloseBreakAlert(params: {
+        readonly id: string;
+        readonly symbol: string;
+        readonly kind: 'CLOSE_BELOW_HL' | 'CLOSE_ABOVE_LH';
+        readonly closePrice: number;
+        readonly brokenExtremePx: number;
+        readonly targetExtremePx: number | null;
+        readonly pctGolden: number;
+        readonly pct24h: number;
+        readonly silent?: boolean;
+    }): boolean {
+        const normSymbol = (params.symbol || 'BTCUSDT').toUpperCase();
+        const dedupKey = `${normSymbol}::close_brk_${params.id}`;
+        if (this.triggeredWaveSweepIds.has(dedupKey)) {
+            return false;
+        }
+        this.triggeredWaveSweepIds.add(dedupKey);
+        if (this.triggeredWaveSweepIds.size > 500) {
+            const oldest = this.triggeredWaveSweepIds.values().next().value;
+            if (oldest !== undefined) this.triggeredWaveSweepIds.delete(oldest);
+        }
+
+        const now = Date.now();
+        const isDown = params.kind === 'CLOSE_BELOW_HL';
+        const condition: AlertCondition = isDown ? 'strict_cbc_wave_bear_sweep' : 'strict_cbc_wave_bull_sweep';
+        const dirArrow = isDown ? '▼' : '▲';
+        const shortLabel = isDown ? 'Cls<-E' : 'Cls>E';
+        const brokenLabel = isDown ? '-E' : 'E';
+        const targetLabel = isDown ? '-C' : 'C';
+        const targetStr = params.targetExtremePx !== null && Number.isFinite(params.targetExtremePx)
+            ? params.targetExtremePx.toFixed(4)
+            : 'N/A';
+
+        const triggerEvent: TriggerEvent = {
+            id: 'trig_' + now + '_' + Math.random().toString(36).substring(2, 6),
+            alertId: `strict_cbc_wave_close_brk_${params.id}`,
+            symbol: normSymbol,
+            targetPrice: params.targetExtremePx ?? params.brokenExtremePx,
+            triggeredPrice: params.closePrice,
+            timestamp: now,
+            condition,
+            name: `${normSymbol} ${dirArrow} ${shortLabel} ${params.pct24h}%/${params.pctGolden}%→${targetLabel}`,
+            note: `Instant close break (${dirArrow} ${params.closePrice.toFixed(4)} vs ${brokenLabel} ${params.brokenExtremePx.toFixed(4)}) -> target ${targetLabel} (${targetStr})`
+        };
+
+        this.history.unshift(triggerEvent);
+        if (this.history.length > 200) {
+            this.history = this.history.slice(0, 200);
+        }
+        this.save();
+
+        if (!params.silent) {
+            AlertToastManager.show(triggerEvent, (sym) => {
+                window.dispatchEvent(new CustomEvent('ecochart-switch-symbol', { detail: sym }));
+            });
+            if (typeof window !== 'undefined') {
+                window.dispatchEvent(new CustomEvent('ecochart-alert-triggered', { detail: triggerEvent }));
+            }
+        }
+
+        return true;
+    }
+
+    /**
      * Retrieves currently active pullback structure ranges from active chart indicator.
      */
     public getPullbackStatus(symbol?: string): {
