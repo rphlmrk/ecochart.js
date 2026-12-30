@@ -101,6 +101,8 @@ export interface StrictCBCWaveNode {
     readonly failedExtremeTargetPx?: number | null;
 }
 
+export type StrictCBCWaveSetupKind = 'MACRO_SWEEP' | 'E_PLUS_WICK_FADE' | 'MIC_FLIP_BODY';
+
 export interface StrictCBCWaveTradeConfig {
     readonly exitMode: StrictCBCWaveExitMode;
     readonly slAtrMult: number;
@@ -114,11 +116,14 @@ export interface StrictCBCWaveTradeConfig {
     readonly onlyMicroAligned: boolean;
     readonly minVcsRatio360?: number;
     readonly maxDirEff10?: number;
+    readonly enableEPlusWickFade?: boolean;
+    readonly enableMicFlipBody?: boolean;
 }
 
 export interface StrictCBCWaveActiveTrade {
     readonly id: string;
     readonly sweepId: string;
+    readonly setupKind: StrictCBCWaveSetupKind;
     readonly dir: 1 | -1;
     readonly waveLabel: string;
     readonly signalBar: number;
@@ -151,6 +156,7 @@ export interface StrictCBCWaveActiveTrade {
 export interface StrictCBCWaveHistoryTrade {
     readonly id: string;
     readonly sweepId: string;
+    readonly setupKind: StrictCBCWaveSetupKind;
     readonly dir: 1 | -1;
     readonly waveLabel: string;
     readonly signalBar: number;
@@ -526,6 +532,7 @@ export function classifyStrictCBCGoldenTier(
 
 interface PendingMacroSweepSignal {
     readonly sweepId: string;
+    readonly setupKind: StrictCBCWaveSetupKind;
     readonly dir: 1 | -1;
     readonly waveLabel: string;
     readonly signalBar: number;
@@ -545,6 +552,7 @@ interface PendingMacroSweepSignal {
 interface OpenMacroSweepTrade {
     id: string;
     sweepId: string;
+    setupKind: StrictCBCWaveSetupKind;
     dir: 1 | -1;
     waveLabel: string;
     signalBar: number;
@@ -672,6 +680,7 @@ export function stepMacroSweepTrades(
         historyTrades.push({
             id: trade.id,
             sweepId: trade.sweepId,
+            setupKind: trade.setupKind,
             dir: trade.dir,
             waveLabel: trade.waveLabel,
             signalBar: trade.signalBar,
@@ -734,6 +743,7 @@ export function stepMacroSweepTrades(
                 openTrade = {
                     id: `msw_${tradeSeq}_${pendingSignal.signalBar}`,
                     sweepId: pendingSignal.sweepId,
+                    setupKind: pendingSignal.setupKind,
                     dir,
                     waveLabel: pendingSignal.waveLabel,
                     signalBar: pendingSignal.signalBar,
@@ -859,17 +869,29 @@ export function stepMacroSweepTrades(
             }
         }
 
-        // Queue new confirmed MACRO_SWEEP signal if flat and no signal pending
+        // Queue new confirmed Portfolio #3 signal if flat and no signal pending
         if (openTrade === null && pendingSignal === null && row.waveNodesOnBar.length > 0) {
+            const enableEPlusWickFade = Boolean(config.enableEPlusWickFade);
+            const enableMicFlipBody = Boolean(config.enableMicFlipBody);
             for (let w = row.waveNodesOnBar.length - 1; w >= 0; w--) {
                 const n = row.waveNodesOnBar[w];
-                if (!n.isMacroSweep || (n.macroSweepDir !== 1 && n.macroSweepDir !== -1)) continue;
+                const isMacroSweep = Boolean(n.isMacroSweep && (n.macroSweepDir === 1 || n.macroSweepDir === -1));
+                const isEPlusWickFade =
+                    enableEPlusWickFade &&
+                    n.evKind === 'MAC_BRK' &&
+                    n.bodyClosedPastRef === false &&
+                    n.label.replace(/^-/, '').toUpperCase() !== 'C';
+                const isMicFlipBody =
+                    enableMicFlipBody &&
+                    n.evKind === 'MIC_FLIP' &&
+                    n.bodyClosedPastRef === true;
+
+                if (!isMacroSweep && !isEPlusWickFade && !isMicFlipBody) continue;
+
                 const flips = n.microFlipCount ?? row.microFlipCount;
                 const mc = n.microPivotCount ?? row.microPivotCount;
                 if (row.atr14 <= 0 || !Number.isFinite(row.atr14)) break;
                 if (!passesSweepSessionFilter(row.timestamp, config.sweepSessionFilter)) break;
-                if (config.onlyZeroMicroFlips && flips !== 0) break;
-                if (config.onlyMicroAligned && !n.microAligned) break;
                 const vcsVal = row.vcsRatio360 ?? null;
                 const dirEffVal = row.dirEff10 ?? null;
                 // Do NOT silently reject trades on non-1m charts where vcsRatio360 is null
@@ -877,9 +899,28 @@ export function stepMacroSweepTrades(
                 if (maxDirEff10 > 0 && dirEffVal !== null && dirEffVal > maxDirEff10) break;
                 const sessionTag = getUtcSessionTag(row.timestamp);
 
+                let setupKind: StrictCBCWaveSetupKind | null = null;
+                let dir: 1 | -1 | null = null;
+
+                if (isMacroSweep) {
+                    if (config.onlyZeroMicroFlips && flips !== 0) break;
+                    if (config.onlyMicroAligned && !n.microAligned) break;
+                    setupKind = 'MACRO_SWEEP';
+                    dir = n.macroSweepDir as 1 | -1;
+                } else if (isEPlusWickFade) {
+                    setupKind = 'E_PLUS_WICK_FADE';
+                    dir = n.type === 'low' ? 1 : -1;
+                } else if (isMicFlipBody) {
+                    setupKind = 'MIC_FLIP_BODY';
+                    dir = n.type === 'high' ? 1 : -1;
+                }
+
+                if (setupKind === null || dir === null) continue;
+
                 pendingSignal = {
-                    sweepId: `${row.timestamp}_${n.id}_${n.macroSweepDir}`,
-                    dir: n.macroSweepDir,
+                    sweepId: `${setupKind}_${row.timestamp}_${n.id}_${dir}`,
+                    setupKind,
+                    dir,
                     waveLabel: n.label,
                     signalBar: i,
                     signalTime: row.timestamp,
@@ -910,6 +951,7 @@ export function stepMacroSweepTrades(
         activeTrades.push({
             id: openTrade.id,
             sweepId: openTrade.sweepId,
+            setupKind: openTrade.setupKind,
             dir: openTrade.dir,
             waveLabel: openTrade.waveLabel,
             signalBar: openTrade.signalBar,
@@ -945,6 +987,7 @@ export function stepMacroSweepTrades(
             activeTrades.push({
                 id: `pending_${pendingSignal.signalBar}`,
                 sweepId: pendingSignal.sweepId,
+                setupKind: pendingSignal.setupKind,
                 dir,
                 waveLabel: pendingSignal.waveLabel,
                 signalBar: pendingSignal.signalBar,
@@ -994,7 +1037,9 @@ export function exportMacroSweepJournalMarkdown(
     const fmtPx = (p: number) => (Number.isFinite(p) ? (p >= 10 ? p.toFixed(2) : p.toPrecision(5)) : '—');
     const fmtTime = (ms: number) => (Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString().replace('T', ' ').slice(0, 16) + 'Z' : '—');
     const fmtOpt = (v: number | null) => (v !== null && Number.isFinite(v) ? v.toFixed(2) : 'N/A');
-    const fmtSess = (t: { isGolden: boolean; sessionTag: 'GOLDEN' | 'LDN' | 'OFF'; vcsRatio360: number | null; microAligned?: boolean }) => {
+    const fmtSess = (t: { setupKind?: StrictCBCWaveSetupKind; isGolden: boolean; sessionTag: 'GOLDEN' | 'LDN' | 'OFF'; vcsRatio360: number | null; microAligned?: boolean }) => {
+        if (t.setupKind === 'E_PLUS_WICK_FADE') return `${t.sessionTag} EW★`;
+        if (t.setupKind === 'MIC_FLIP_BODY') return `${t.sessionTag} MF★`;
         const tier = classifyStrictCBCGoldenTier(
             { sessionTag: t.sessionTag, vcsRatio360: t.vcsRatio360, microAligned: Boolean(t.microAligned) },
             'Golden 1 & 2 (Session + VCS>=0.85)'
@@ -2384,6 +2429,10 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             { id: 'highlightGoldenTrades', name: 'Highlight Golden Trades (10-16U)', type: 'boolean', value: true },
             { id: 'goldenTradeColor', name: 'Golden 1 Trade Color (P1)', type: 'color', value: '#D97706' },
             { id: 'goldenSniperColor', name: 'Golden 2 Sniper Color (P2/P4)', type: 'color', value: '#B45309' },
+            { id: 'enableEPlusWickFade', name: 'Enable E+ Wick Fade Entries (EW★)', type: 'boolean', value: true },
+            { id: 'enableMicFlipBody', name: 'Enable Micro Flip Body Entries (MF★)', type: 'boolean', value: true },
+            { id: 'ePlusFadeColor', name: 'E+ Wick Fade Color (EW★)', type: 'color', value: '#4338CA' },
+            { id: 'micFlipColor', name: 'Micro Flip Body Color (MF★)', type: 'color', value: '#A21CAF' },
             {
                 id: 'goldenHighlightRule',
                 name: 'Golden Highlight Rule',
@@ -2450,7 +2499,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             onlyZeroMicroFlips: this.getParam<boolean>('onlyZeroMicroFlips', false),
             onlyMicroAligned: this.getParam<boolean>('onlyMicroAligned', false),
             minVcsRatio360: Math.max(0, this.getParam<number>('minVcsRatio360', 0.85)),
-            maxDirEff10: Math.max(0, this.getParam<number>('maxDirEff10', 0.0))
+            maxDirEff10: Math.max(0, this.getParam<number>('maxDirEff10', 0.0)),
+            enableEPlusWickFade: this.getParam<boolean>('enableEPlusWickFade', true),
+            enableMicFlipBody: this.getParam<boolean>('enableMicFlipBody', true)
         };
     }
 
@@ -3722,8 +3773,18 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             if (t.isPendingEntry || t.entryBar !== lastBarIdx) continue;
             if (this.lastAlertedSweepKeys.has(t.sweepId)) continue;
 
-            const tier = classifyStrictCBCGoldenTier(t, goldenRule);
-            const tierPrefix = tier === 'G2' ? '[G2★★ SNIPER] ' : tier === 'G1' ? '[G1★ GOLDEN] ' : '';
+            const tier = t.setupKind === 'MACRO_SWEEP'
+                ? classifyStrictCBCGoldenTier(t, goldenRule)
+                : 'NONE';
+            const tierPrefix = t.setupKind === 'E_PLUS_WICK_FADE'
+                ? '[EW★ FADE] '
+                : t.setupKind === 'MIC_FLIP_BODY'
+                    ? '[MF★ FLIP] '
+                    : tier === 'G2'
+                        ? '[G2★★ SNIPER] '
+                        : tier === 'G1'
+                            ? '[G1★ GOLDEN] '
+                            : '';
 
             this.recordAlertedSweepKey(t.sweepId);
             alertManager.triggerStrictCBCWaveSweepAlert({
@@ -3737,7 +3798,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 sessionTag: t.sessionTag,
                 microPivotCount: t.microPivotCount,
                 microFlipCount: t.microFlipCount,
-                isGolden: tier !== 'NONE',
+                isGolden: t.setupKind === 'MACRO_SWEEP' && tier !== 'NONE',
                 vcsRatio360: t.vcsRatio360
             });
         }
@@ -3873,6 +3934,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             SWEEP: this.resolveThemeColor('sweepColor', '#C2410C', '#FF6D00', '#C2410C', '#FB923C', isDark, 1.0),
             GOLDEN: this.resolveThemeColor('goldenTradeColor', '#D97706', '#D97706', '#D97706', '#F59E0B', isDark, 1.0),
             GOLDEN_SNIPER: this.resolveThemeColor('goldenSniperColor', '#B45309', '#B45309', '#B45309', '#FDE047', isDark, 1.0),
+            E_PLUS_FADE: this.resolveThemeColor('ePlusFadeColor', '#4338CA', '#4338CA', '#4338CA', '#818CF8', isDark, 1.0),
+            MIC_FLIP: this.resolveThemeColor('micFlipColor', '#A21CAF', '#A21CAF', '#A21CAF', '#E879F9', isDark, 1.0),
             TP: isDark ? 0x2dd4bf : 0x0f766e,
             SL: isDark ? 0xf87171 : 0xb91c1c,
             BE: isDark ? 0x38bdf8 : 0x0369a1,
@@ -4158,9 +4221,19 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         const beClrHex = palette.BE;
         const goldenClrHex = palette.GOLDEN.color;
         const goldenSniperClrHex = palette.GOLDEN_SNIPER.color;
+        const ePlusFadeClrHex = palette.E_PLUS_FADE.color;
+        const micFlipClrHex = palette.MIC_FLIP.color;
         const invAmberClr = palette.INV;
-        const getEffectiveTier = (t: { sessionTag: 'GOLDEN' | 'LDN' | 'OFF'; vcsRatio360: number | null; microAligned: boolean }): StrictCBCGoldenTier =>
-            highlightGolden ? classifyStrictCBCGoldenTier(t, goldenRule) : 'NONE';
+        const getEffectiveTier = (t: { setupKind: StrictCBCWaveSetupKind; sessionTag: 'GOLDEN' | 'LDN' | 'OFF'; vcsRatio360: number | null; microAligned: boolean }): StrictCBCGoldenTier =>
+            highlightGolden && t.setupKind === 'MACRO_SWEEP' ? classifyStrictCBCGoldenTier(t, goldenRule) : 'NONE';
+        const getTradeAlphaScale = (t: { setupKind: StrictCBCWaveSetupKind; sessionTag: 'GOLDEN' | 'LDN' | 'OFF'; vcsRatio360: number | null }, tier: StrictCBCGoldenTier): number => {
+            if (!highlightGolden) return 1.0;
+            if (t.setupKind === 'E_PLUS_WICK_FADE' || t.setupKind === 'MIC_FLIP_BODY') {
+                const vcsOk = t.vcsRatio360 === null ? true : t.vcsRatio360 >= 0.85;
+                return t.sessionTag === 'GOLDEN' && vcsOk ? 1.0 : 0.50;
+            }
+            return tier === 'NONE' ? 0.50 : 1.0;
+        };
         const dsLenRender = r.dataStore.length;
         const activeRightBar = Math.max(0, dsLenRender - 1) + 6;
         const useGpu = typeof (r as any).drawGPUZoneBoxes === 'function';
@@ -4171,7 +4244,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             if (neededFloats > this.gpuTradeData.length) {
                 this.gpuTradeData = new Float32Array(Math.max(neededFloats, 2048));
             }
-            const key = `${this.lastSyncedLength}_${this.lastSyncedRev}_${isDark ? 1 : 0}_${showActiveTrades ? 1 : 0}_${showHistoryTrades ? 1 : 0}_${highlightGolden ? 1 : 0}_${goldenRule}_${goldenClrHex}_${goldenSniperClrHex}_${rawSessionFilter}_${this.activeTrades.length}_${this.historyTrades.length}_${activeRightBar}`;
+            const key = `${this.lastSyncedLength}_${this.lastSyncedRev}_${isDark ? 1 : 0}_${showActiveTrades ? 1 : 0}_${showHistoryTrades ? 1 : 0}_${highlightGolden ? 1 : 0}_${goldenRule}_${goldenClrHex}_${goldenSniperClrHex}_${ePlusFadeClrHex}_${micFlipClrHex}_${rawSessionFilter}_${this.activeTrades.length}_${this.historyTrades.length}_${activeRightBar}`;
             if (key !== this.gpuTradeKey) {
                 const toRGB = (hex: number) => [((hex >> 16) & 255) / 255, ((hex >> 8) & 255) / 255, (hex & 255) / 255] as const;
                 const [bR, bG, bB] = toRGB(tpClrHex);
@@ -4179,27 +4252,32 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const [cR, cG, cB] = toRGB(beClrHex);
                 const [g1R, g1G, g1B] = toRGB(goldenClrHex);
                 const [g2R, g2G, g2B] = toRGB(goldenSniperClrHex);
+                const [ewR, ewG, ewB] = toRGB(ePlusFadeClrHex);
+                const [mfR, mfG, mfB] = toRGB(micFlipClrHex);
                 let idx = 0;
 
                 if (showHistoryTrades) {
                     for (let i = 0; i < this.historyTrades.length; i++) {
                         const ht = this.historyTrades[i];
+                        const isEw = ht.setupKind === 'E_PLUS_WICK_FADE';
+                        const isMf = ht.setupKind === 'MIC_FLIP_BODY';
+                        const isPort3 = isEw || isMf;
                         const tier = getEffectiveTier(ht);
                         const isG1 = tier === 'G1';
                         const isG2 = tier === 'G2';
-                        const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
+                        const alphaScale = getTradeAlphaScale(ht, tier);
                         const tpHit = ht.status === 'TP_HIT';
                         const offTp = idx * 12;
                         this.gpuTradeData[offTp] = ht.entryBar;
                         this.gpuTradeData[offTp + 1] = ht.exitBarIndex;
                         this.gpuTradeData[offTp + 2] = Math.max(ht.entryPrice, ht.tpPrice);
                         this.gpuTradeData[offTp + 3] = Math.min(ht.entryPrice, ht.tpPrice);
-                        this.gpuTradeData[offTp + 4] = isG2 ? g2R : isG1 ? g1R : bR;
-                        this.gpuTradeData[offTp + 5] = isG2 ? g2G : isG1 ? g1G : bG;
-                        this.gpuTradeData[offTp + 6] = isG2 ? g2B : isG1 ? g1B : bB;
-                        this.gpuTradeData[offTp + 7] = (tpHit ? (isG2 ? 0.14 : isG1 ? 0.11 : 0.08) : (isG2 ? 0.07 : isG1 ? 0.05 : 0.03)) * alphaScale;
-                        this.gpuTradeData[offTp + 8] = (tpHit ? (isG2 ? 0.72 : isG1 ? 0.55 : 0.35) : (isG2 ? 0.52 : isG1 ? 0.35 : 0.20)) * alphaScale;
-                        this.gpuTradeData[offTp + 9] = isG2 ? 1.6 : isG1 ? 1.2 : 1.0;
+                        this.gpuTradeData[offTp + 4] = isEw ? ewR : isMf ? mfR : isG2 ? g2R : isG1 ? g1R : bR;
+                        this.gpuTradeData[offTp + 5] = isEw ? ewG : isMf ? mfG : isG2 ? g2G : isG1 ? g1G : bG;
+                        this.gpuTradeData[offTp + 6] = isEw ? ewB : isMf ? mfB : isG2 ? g2B : isG1 ? g1B : bB;
+                        this.gpuTradeData[offTp + 7] = (tpHit ? (isPort3 ? 0.07 : isG2 ? 0.08 : isG1 ? 0.06 : 0.08) : (isPort3 ? 0.03 : isG2 ? 0.035 : isG1 ? 0.025 : 0.03)) * alphaScale;
+                        this.gpuTradeData[offTp + 8] = (isPort3 ? 0.42 : (tpHit ? (isG2 ? 0.45 : isG1 ? 0.35 : 0.35) : (isG2 ? 0.28 : isG1 ? 0.22 : 0.20))) * alphaScale;
+                        this.gpuTradeData[offTp + 9] = isG2 ? 1.4 : isG1 || isPort3 ? 1.15 : 1.0;
                         this.gpuTradeData[offTp + 10] = 1.0;
                         this.gpuTradeData[offTp + 11] = 0;
                         idx++;
@@ -4215,9 +4293,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         this.gpuTradeData[offSl + 4] = isBe ? cR : rR;
                         this.gpuTradeData[offSl + 5] = isBe ? cG : rG;
                         this.gpuTradeData[offSl + 6] = isBe ? cB : rB;
-                        this.gpuTradeData[offSl + 7] = ((slHit || isBe) ? 0.08 : 0.03) * alphaScale;
-                        this.gpuTradeData[offSl + 8] = ((slHit || isBe) ? (isG2 ? 0.58 : isG1 ? 0.45 : 0.35) : (isG2 ? 0.32 : 0.20)) * alphaScale;
-                        this.gpuTradeData[offSl + 9] = isG2 ? 1.5 : 1.0;
+                        this.gpuTradeData[offSl + 7] = ((slHit || isBe) ? 0.05 : 0.02) * alphaScale;
+                        this.gpuTradeData[offSl + 8] = ((slHit || isBe) ? (isG2 ? 0.38 : isG1 || isPort3 ? 0.30 : 0.30) : (isG2 ? 0.22 : 0.18)) * alphaScale;
+                        this.gpuTradeData[offSl + 9] = isG2 ? 1.3 : 1.0;
                         this.gpuTradeData[offSl + 10] = 1.0;
                         this.gpuTradeData[offSl + 11] = 0;
                         idx++;
@@ -4227,25 +4305,28 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 if (showActiveTrades) {
                     for (let i = 0; i < this.activeTrades.length; i++) {
                         const at = this.activeTrades[i];
+                        const isEw = at.setupKind === 'E_PLUS_WICK_FADE';
+                        const isMf = at.setupKind === 'MIC_FLIP_BODY';
+                        const isPort3 = isEw || isMf;
                         const tier = getEffectiveTier(at);
                         const isG1 = tier === 'G1';
                         const isG2 = tier === 'G2';
                         const isGold = isG1 || isG2;
-                        const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
-                        const fillA = (at.isPendingEntry ? 0.06 : (isG2 ? 0.16 : isG1 ? 0.13 : 0.10)) * alphaScale;
-                        const borderA = (isG2 ? 0.72 : isG1 ? 0.55 : 0.35) * alphaScale;
+                        const alphaScale = getTradeAlphaScale(at, tier);
+                        const fillA = (at.isPendingEntry ? 0.04 : (isPort3 ? 0.07 : isG2 ? 0.09 : isG1 ? 0.07 : 0.07)) * alphaScale;
+                        const borderA = (isPort3 ? 0.42 : isG2 ? 0.45 : isG1 ? 0.35 : 0.35) * alphaScale;
                         const dashed = at.isPendingEntry ? 1.0 : 0.0;
                         const offTp = idx * 12;
                         this.gpuTradeData[offTp] = at.entryBar;
                         this.gpuTradeData[offTp + 1] = activeRightBar;
                         this.gpuTradeData[offTp + 2] = Math.max(at.entryPrice, at.tpPrice);
                         this.gpuTradeData[offTp + 3] = Math.min(at.entryPrice, at.tpPrice);
-                        this.gpuTradeData[offTp + 4] = isG2 ? g2R : isG1 ? g1R : bR;
-                        this.gpuTradeData[offTp + 5] = isG2 ? g2G : isG1 ? g1G : bG;
-                        this.gpuTradeData[offTp + 6] = isG2 ? g2B : isG1 ? g1B : bB;
+                        this.gpuTradeData[offTp + 4] = isEw ? ewR : isMf ? mfR : isG2 ? g2R : isG1 ? g1R : bR;
+                        this.gpuTradeData[offTp + 5] = isEw ? ewG : isMf ? mfG : isG2 ? g2G : isG1 ? g1G : bG;
+                        this.gpuTradeData[offTp + 6] = isEw ? ewB : isMf ? mfB : isG2 ? g2B : isG1 ? g1B : bB;
                         this.gpuTradeData[offTp + 7] = fillA;
                         this.gpuTradeData[offTp + 8] = borderA;
-                        this.gpuTradeData[offTp + 9] = isG2 ? 1.6 : isG1 ? 1.2 : 1.0;
+                        this.gpuTradeData[offTp + 9] = isG2 ? 1.4 : isG1 || isPort3 ? 1.15 : 1.0;
                         this.gpuTradeData[offTp + 10] = dashed;
                         this.gpuTradeData[offTp + 11] = 0;
                         idx++;
@@ -4259,9 +4340,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         this.gpuTradeData[offSl + 4] = at.beArmed ? cR : rR;
                         this.gpuTradeData[offSl + 5] = at.beArmed ? cG : rG;
                         this.gpuTradeData[offSl + 6] = at.beArmed ? cB : rB;
-                        this.gpuTradeData[offSl + 7] = (at.isPendingEntry ? 0.06 : 0.10) * alphaScale;
-                        this.gpuTradeData[offSl + 8] = (isG2 ? 0.58 : isGold ? 0.45 : 0.35) * alphaScale;
-                        this.gpuTradeData[offSl + 9] = isG2 ? 1.5 : 1.0;
+                        this.gpuTradeData[offSl + 7] = (at.isPendingEntry ? 0.02 : 0.05) * alphaScale;
+                        this.gpuTradeData[offSl + 8] = (isG2 ? 0.38 : isGold || isPort3 ? 0.30 : 0.30) * alphaScale;
+                        this.gpuTradeData[offSl + 9] = isG2 ? 1.3 : 1.0;
                         this.gpuTradeData[offSl + 10] = dashed;
                         this.gpuTradeData[offSl + 11] = 0;
                         idx++;
@@ -4283,12 +4364,15 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 if (Math.max(xEntry, xExit) < minX || Math.min(xEntry, xExit) > maxX) continue;
                 const yEntry = r.priceToY(ht.entryPrice);
                 const yExit = r.priceToY(ht.exitPrice);
+                const isEw = ht.setupKind === 'E_PLUS_WICK_FADE';
+                const isMf = ht.setupKind === 'MIC_FLIP_BODY';
+                const isPort3 = isEw || isMf;
                 const tier = getEffectiveTier(ht);
                 const isG2 = tier === 'G2';
                 const isG1 = tier === 'G1';
                 const isGold = isG1 || isG2;
-                const goldClr = isG2 ? goldenSniperClrHex : goldenClrHex;
-                const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
+                const setupClr = isEw ? ePlusFadeClrHex : isMf ? micFlipClrHex : (isG2 ? goldenSniperClrHex : goldenClrHex);
+                const alphaScale = getTradeAlphaScale(ht, tier);
 
                 if (!useGpu) {
                     const yTp = r.priceToY(ht.tpPrice);
@@ -4298,33 +4382,35 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     const tpHit = ht.status === 'TP_HIT';
                     const slHit = ht.status === 'SL_HIT';
                     const isBe = ht.status === 'BE_HIT';
-                    const tpBoxClr = isGold ? goldClr : tpClrHex;
+                    const tpBoxClr = (isGold || isPort3) ? setupClr : tpClrHex;
 
                     g.beginPath();
                     g.rect(boxX, Math.min(yEntry, yTp), boxW, Math.max(1, Math.abs(yTp - yEntry)));
-                    g.fill({ color: tpBoxClr, alpha: (tpHit ? (isG2 ? 0.14 : isG1 ? 0.11 : 0.08) : (isG2 ? 0.07 : isG1 ? 0.05 : 0.03)) * alphaScale });
-                    g.stroke({ color: tpBoxClr, width: isG2 ? 1.6 : isG1 ? 1.25 : 1.0, alpha: (tpHit ? (isG2 ? 0.72 : isG1 ? 0.55 : 0.35) : (isG2 ? 0.52 : isG1 ? 0.35 : 0.20)) * alphaScale });
+                    g.fill({ color: tpBoxClr, alpha: (tpHit ? (isPort3 ? 0.07 : isG2 ? 0.08 : isG1 ? 0.06 : 0.08) : (isPort3 ? 0.03 : isG2 ? 0.035 : isG1 ? 0.025 : 0.03)) * alphaScale });
+                    g.stroke({ color: tpBoxClr, width: isG2 ? 1.4 : isG1 || isPort3 ? 1.15 : 1.0, alpha: (isPort3 ? 0.42 : (tpHit ? (isG2 ? 0.45 : isG1 ? 0.35 : 0.35) : (isG2 ? 0.28 : isG1 ? 0.22 : 0.20))) * alphaScale });
 
                     const slBoxClr = isBe ? beClrHex : slClrHex;
                     g.beginPath();
                     g.rect(boxX, Math.min(yEntry, ySl), boxW, Math.max(1, Math.abs(ySl - yEntry)));
-                    g.fill({ color: slBoxClr, alpha: ((slHit || isBe) ? 0.08 : 0.03) * alphaScale });
-                    g.stroke({ color: slBoxClr, width: isG2 ? 1.5 : 1.0, alpha: ((slHit || isBe) ? (isG2 ? 0.58 : isG1 ? 0.45 : 0.35) : 0.20) * alphaScale });
+                    g.fill({ color: slBoxClr, alpha: ((slHit || isBe) ? 0.05 : 0.02) * alphaScale });
+                    g.stroke({ color: slBoxClr, width: isG2 ? 1.3 : 1.0, alpha: ((slHit || isBe) ? (isG2 ? 0.38 : isG1 || isPort3 ? 0.30 : 0.30) : (isG2 ? 0.22 : 0.18)) * alphaScale });
                 }
 
-                const connClr = isGold && ht.status === 'TP_HIT'
-                    ? goldClr
-                    : ht.status === 'TP_HIT'
-                        ? tpClrHex
-                        : ht.status === 'SL_HIT'
-                            ? slClrHex
-                            : ht.status === 'BE_HIT'
-                                ? beClrHex
-                                : isGold
-                                    ? goldClr
-                                    : ht.status === 'INV_PIVOT_EXIT'
-                                        ? invAmberClr
-                                        : palette.GAP;
+                const connClr = isPort3
+                    ? setupClr
+                    : isGold && ht.status === 'TP_HIT'
+                        ? setupClr
+                        : ht.status === 'TP_HIT'
+                            ? tpClrHex
+                            : ht.status === 'SL_HIT'
+                                ? slClrHex
+                                : ht.status === 'BE_HIT'
+                                    ? beClrHex
+                                    : isGold
+                                        ? setupClr
+                                        : ht.status === 'INV_PIVOT_EXIT'
+                                            ? invAmberClr
+                                            : palette.GAP;
                 const clipped = clipSegmentToViewport(xEntry, yEntry, xExit, yExit, minX, -40, maxX, chartH + 40);
                 if (clipped) {
                     const [cx1, cy1, cx2, cy2] = clipped;
@@ -4342,7 +4428,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                                     .lineTo(cx1 + (cx2 - cx1) * t1, cy1 + (cy2 - cy1) * t1);
                             }
                         }
-                        g.stroke({ color: connClr, width: isG2 ? 1.6 : isG1 ? 1.25 : 1.0, alpha: (isG2 ? 0.85 : isG1 ? 0.72 : 0.55) * alphaScale });
+                        g.stroke({ color: connClr, width: isG2 ? 1.4 : isG1 || isPort3 ? 1.15 : 1.0, alpha: (isPort3 ? 0.58 : isG2 ? 0.60 : isG1 ? 0.48 : 0.55) * alphaScale });
                     }
                 }
             }
@@ -4358,31 +4444,34 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const yEntry = r.priceToY(at.entryPrice);
                 const yTp = r.priceToY(at.tpPrice);
                 const ySl = r.priceToY(at.beArmed ? at.bePrice : at.slPrice);
+                const isEw = at.setupKind === 'E_PLUS_WICK_FADE';
+                const isMf = at.setupKind === 'MIC_FLIP_BODY';
+                const isPort3 = isEw || isMf;
                 const tier = getEffectiveTier(at);
                 const isG2 = tier === 'G2';
                 const isG1 = tier === 'G1';
                 const isGold = isG1 || isG2;
-                const goldClr = isG2 ? goldenSniperClrHex : goldenClrHex;
-                const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
+                const setupClr = isEw ? ePlusFadeClrHex : isMf ? micFlipClrHex : (isG2 ? goldenSniperClrHex : goldenClrHex);
+                const alphaScale = getTradeAlphaScale(at, tier);
 
                 if (!useGpu) {
-                    const fillA = (at.isPendingEntry ? 0.06 : (isG2 ? 0.16 : isG1 ? 0.13 : 0.10)) * alphaScale;
-                    const tpBoxClr = isGold ? goldClr : tpClrHex;
+                    const fillA = (at.isPendingEntry ? 0.04 : (isPort3 ? 0.07 : isG2 ? 0.09 : isG1 ? 0.07 : 0.07)) * alphaScale;
+                    const tpBoxClr = (isGold || isPort3) ? setupClr : tpClrHex;
                     g.beginPath();
                     g.rect(x1, Math.min(yEntry, yTp), x2 - x1, Math.max(1, Math.abs(yTp - yEntry)));
                     g.fill({ color: tpBoxClr, alpha: fillA });
-                    g.stroke({ color: tpBoxClr, width: isG2 ? 1.6 : isG1 ? 1.25 : 1.0, alpha: (isG2 ? 0.72 : isG1 ? 0.55 : 0.35) * alphaScale });
+                    g.stroke({ color: tpBoxClr, width: isG2 ? 1.4 : isG1 || isPort3 ? 1.15 : 1.0, alpha: (isPort3 ? 0.42 : isG2 ? 0.45 : isG1 ? 0.35 : 0.35) * alphaScale });
 
                     const slBoxClr = at.beArmed ? beClrHex : slClrHex;
                     g.beginPath();
                     g.rect(x1, Math.min(yEntry, ySl), x2 - x1, Math.max(1, Math.abs(ySl - yEntry)));
-                    g.fill({ color: slBoxClr, alpha: (at.isPendingEntry ? 0.06 : 0.10) * alphaScale });
-                    g.stroke({ color: slBoxClr, width: isG2 ? 1.5 : 1.0, alpha: (isG2 ? 0.58 : isG1 ? 0.45 : 0.35) * alphaScale });
+                    g.fill({ color: slBoxClr, alpha: (at.isPendingEntry ? 0.02 : 0.05) * alphaScale });
+                    g.stroke({ color: slBoxClr, width: isG2 ? 1.3 : 1.0, alpha: (isG2 ? 0.38 : isG1 || isPort3 ? 0.30 : 0.30) * alphaScale });
                 }
 
                 g.beginPath();
                 if (drawDashedHorizontalLine(g, x1, x2, yEntry, 4, 3, chartH)) {
-                    g.stroke({ color: isGold ? goldClr : palette.ENTRY_LINE, width: isG2 ? 1.5 : isG1 ? 1.2 : 1.0, alpha: (isG2 ? 0.92 : isG1 ? 0.85 : 0.72) * alphaScale });
+                    g.stroke({ color: (isGold || isPort3) ? setupClr : palette.ENTRY_LINE, width: isG2 ? 1.4 : isG1 || isPort3 ? 1.15 : 1.0, alpha: (isPort3 ? 0.58 : isG2 ? 0.72 : isG1 ? 0.62 : 0.72) * alphaScale });
                 }
                 if (at.beArmed) {
                     g.beginPath();
@@ -4662,9 +4751,23 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             }
         }
 
-        const formatGoldenPrefix = (tier: StrictCBCGoldenTier) => {
-            if (!highlightGolden || tier === 'NONE') return '';
-            return tier === 'G2' ? 'G2★★ ' : 'G1★ ';
+        const formatSetupBadge = (
+            t: { setupKind: StrictCBCWaveSetupKind },
+            tier: StrictCBCGoldenTier
+        ): { prefix: string; color: number | null } => {
+            if (t.setupKind === 'E_PLUS_WICK_FADE') {
+                return { prefix: 'EW★ ', color: ePlusFadeClrHex };
+            }
+            if (t.setupKind === 'MIC_FLIP_BODY') {
+                return { prefix: 'MF★ ', color: micFlipClrHex };
+            }
+            if (!highlightGolden || tier === 'NONE') {
+                return { prefix: '', color: null };
+            }
+            return {
+                prefix: tier === 'G2' ? 'G2★★ ' : 'G1★ ',
+                color: tier === 'G2' ? goldenSniperClrHex : goldenClrHex
+            };
         };
 
         // 6f) Active trade badge right-aligned cleanly inside chart bounds + left-edge R:R labels
@@ -4672,9 +4775,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             for (let i = 0; i < this.activeTrades.length; i++) {
                 const at = this.activeTrades[i];
                 const tier = getEffectiveTier(at);
-                const isGold = tier !== 'NONE';
-                const goldClr = tier === 'G2' ? goldenSniperClrHex : goldenClrHex;
-                const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
+                const badge = formatSetupBadge(at, tier);
+                const alphaScale = getTradeAlphaScale(at, tier);
                 const xEntry = r.getCandleCenterX(at.entryBar);
                 const xRightRaw = r.getCandleCenterX(activeRightBar);
                 const xRight = Math.min(screenW - 8, xRightRaw);
@@ -4682,12 +4784,11 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const yEntry = Math.max(10, Math.min(chartH - 10, yEntryRaw));
                 const side = at.dir === 1 ? 'LONG' : 'SHORT';
                 const uSign = at.unrealizedR >= 0 ? '+' : '';
-                const gPrefix = formatGoldenPrefix(tier);
                 const tag = at.isPendingEntry
-                    ? `${gPrefix}PEND ${side}`
-                    : `${gPrefix}LIVE ${side} ${uSign}${at.unrealizedR.toFixed(1)}R${at.beArmed ? ' (BE)' : ''}`;
-                const clr = isGold
-                    ? goldClr
+                    ? `${badge.prefix}PEND ${side}`
+                    : `${badge.prefix}LIVE ${side} ${uSign}${at.unrealizedR.toFixed(1)}R${at.beArmed ? ' (BE)' : ''}`;
+                const clr = badge.color !== null
+                    ? badge.color
                     : at.beArmed
                         ? beClrHex
                         : (at.dir === 1 ? tpClrHex : slClrHex);
@@ -4702,7 +4803,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         const tpR = at.stopDist > 0 ? Math.abs(at.tpPrice - at.entryPrice) / at.stopDist : 0;
                         const tpLabel = `TP +${tpR.toFixed(1)}R`;
                         const slLabel = at.beArmed ? 'BE' : 'SL -1.0R';
-                        const tpClr = isGold ? goldClr : tpClrHex;
+                        const tpClr = badge.color !== null ? badge.color : tpClrHex;
                         const slClr = at.beArmed ? beClrHex : slClrHex;
                         if (Math.abs(yTp - yEntryRaw) >= tradeFontSize + 2) {
                             const tpY = at.dir === 1 ? Math.max(2, yTp + 2) : Math.min(chartH - 2, yTp - 2);
@@ -4775,9 +4876,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 const xExit = r.getCandleCenterX(ht.exitBarIndex);
                 if (Math.max(xEntry, xExit) < minX || Math.min(xEntry, xExit) > maxX) continue;
                 const tier = getEffectiveTier(ht);
-                const isGold = tier !== 'NONE';
-                const goldClr = tier === 'G2' ? goldenSniperClrHex : goldenClrHex;
-                const alphaScale = highlightGolden && tier === 'NONE' ? 0.50 : 1.0;
+                const badge = formatSetupBadge(ht, tier);
+                const alphaScale = getTradeAlphaScale(ht, tier);
                 const yEntry = r.priceToY(ht.entryPrice);
                 const yTp = r.priceToY(ht.tpPrice);
                 const ySl = r.priceToY(ht.beArmed ? ht.bePrice : ht.slPrice);
@@ -4785,12 +4885,12 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 // Single clean left-edge label pair (Long: TP top-left, SL/BE bottom-left; Short: inverted)
                 const xLeft = Math.max(4, Math.min(xEntry, xExit) + 3);
                 if (xLeft < screenW - 12) {
-                    const gPrefix = formatGoldenPrefix(tier);
+                    const gPrefix = badge.prefix;
                     const tpR = ht.stopDist > 0 ? Math.abs(ht.tpPrice - ht.entryPrice) / ht.stopDist : 0;
                     const sign = ht.realizedR >= 0 ? '+' : '';
                     const tpLabel = ht.status === 'TP_HIT'
                         ? `${gPrefix}TP ${sign}${ht.realizedR.toFixed(2)}R`
-                        : `TP +${tpR.toFixed(1)}R`;
+                        : `${ht.setupKind !== 'MACRO_SWEEP' ? gPrefix : ''}TP +${tpR.toFixed(1)}R`;
                     const slLabel = ht.status === 'BE_HIT'
                         ? (Math.abs(ht.realizedR) < 0.005 ? `${gPrefix}BE` : `${gPrefix}BE ${sign}${ht.realizedR.toFixed(2)}R`)
                         : ht.status === 'SL_HIT'
@@ -4800,7 +4900,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                                 : ht.status === 'GAP_RESET'
                                     ? `${gPrefix}GAP ${sign}${ht.realizedR.toFixed(1)}R`
                                     : (ht.beArmed ? 'BE' : 'SL -1.0R');
-                    const tpClr = isGold ? goldClr : tpClrHex;
+                    const tpClr = badge.color !== null ? badge.color : tpClrHex;
                     const slClr = ht.status === 'BE_HIT' || (ht.beArmed && ht.status === 'TP_HIT')
                         ? beClrHex
                         : ht.status === 'INV_PIVOT_EXIT'

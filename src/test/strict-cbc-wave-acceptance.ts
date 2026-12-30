@@ -561,7 +561,7 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         assert((ind as any).lastAlertedSweepKeys.has(seededId), 'recordAlertedSweepKey stores sweepId');
         const oldHistLen = alertManager.getHistory().length;
         (ind as any).activeTrades = [{
-            id: 't1', sweepId: seededId, dir: 1, waveLabel: 'E',
+            id: 't1', sweepId: seededId, setupKind: 'MACRO_SWEEP', dir: 1, waveLabel: 'E',
             signalBar: 18, signalTime: rangeBars[18][0], entryBar: 19, entryTime: rangeBars[19][0],
             entryPrice: 100, slPrice: 95, tpPrice: 115, bePrice: 100.25, stopDist: 5, atr14: 3.33,
             beArmed: false, beArmedBar: -1, isPendingEntry: false, sessionTag: 'GOLDEN',
@@ -1229,5 +1229,225 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         indCb.destroy();
     }
 
-    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (13/13 suites)');
+    // =========================================================================
+    // 14. Portfolio #3 Entries (EW★ E_PLUS_WICK_FADE & MF★ MIC_FLIP_BODY) & Theme Colors
+    // =========================================================================
+    {
+        const makeP3Node = (
+            id: number,
+            barIndex: number,
+            timestamp: number,
+            type: 'high' | 'low',
+            label: string,
+            evKind: StrictCBCWaveNode['evKind'],
+            bodyClosedPastRef: boolean | null,
+            price = 100
+        ): StrictCBCWaveNode => ({
+            id,
+            barIndex,
+            time: timestamp,
+            price,
+            type,
+            confirmedBarIndex: barIndex,
+            label,
+            mode: 'TREND_BULL',
+            isFlipOrBreak: true,
+            isSweepEvent: false,
+            isMacroSweep: false,
+            macroSweepDir: null,
+            microAligned: false,
+            microPivotCount: 1,
+            microFlipCount: 0,
+            extRatio: 0.4,
+            extZone: 'DEEP',
+            evKind,
+            bodyClosedPastRef,
+            isWickRejection: evKind === 'MAC_BRK' && bodyClosedPastRef === false,
+            wickRevPct: evKind === 'MAC_BRK' && bodyClosedPastRef === false ? 66 : null
+        });
+
+        const cfgP3: StrictCBCWaveTradeConfig = {
+            ...DEFAULT_CFG,
+            sweepSessionFilter: 'GOLDEN (10-16 UTC)',
+            onlyZeroMicroFlips: false,
+            onlyMicroAligned: false,
+            minVcsRatio360: 0.85,
+            enableEPlusWickFade: true,
+            enableMicFlipBody: true
+        };
+
+        // a) -E wick-only below -C in GOLDEN (VCS >= 0.85) fires LONG E_PLUS_WICK_FADE (EW★)
+        const barsEwLong = packOhlc([
+            [tGolden, 100, 101, 98, 100],
+            [tGolden + baseMs, 100, 102, 99, 101],
+            [tGolden + 2 * baseMs, 101, 102, 100, 101]
+        ]);
+        const resEwLong = stepMacroSweepTrades(
+            barsEwLong,
+            [
+                makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [makeP3Node(101, 0, tGolden, 'low', '-E', 'MAC_BRK', false, 98)] }),
+                makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+                makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: 1.0 })
+            ],
+            baseMs,
+            cfgP3
+        );
+        assert(
+            resEwLong.activeTrades.length === 1 &&
+            resEwLong.activeTrades[0].setupKind === 'E_PLUS_WICK_FADE' &&
+            resEwLong.activeTrades[0].dir === 1 &&
+            resEwLong.activeTrades[0].sweepId.startsWith('E_PLUS_WICK_FADE_'),
+            'Expected LONG E_PLUS_WICK_FADE on -E wick-only below -C'
+        );
+
+        // b) -C wick-only below -A must NOT fire E_PLUS_WICK_FADE
+        const resMinusC = stepMacroSweepTrades(
+            barsEwLong,
+            [
+                makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [makeP3Node(102, 0, tGolden, 'low', '-C', 'MAC_BRK', false, 98)] }),
+                makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+                makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: 1.0 })
+            ],
+            baseMs,
+            cfgP3
+        );
+        assert(resMinusC.activeTrades.length === 0 && resMinusC.historyTrades.length === 0, '-C wick-only must NOT fire E_PLUS_WICK_FADE');
+
+        // Also C wick-only above A must NOT fire
+        const resPlusC = stepMacroSweepTrades(
+            barsEwLong,
+            [
+                makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [makeP3Node(103, 0, tGolden, 'high', 'C', 'MAC_BRK', false, 102)] }),
+                makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+                makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: 1.0 })
+            ],
+            baseMs,
+            cfgP3
+        );
+        assert(resPlusC.activeTrades.length === 0 && resPlusC.historyTrades.length === 0, 'C wick-only must NOT fire E_PLUS_WICK_FADE');
+
+        // c) E wick-only above C in GOLDEN (VCS >= 0.85) fires SHORT E_PLUS_WICK_FADE (EW★)
+        const resEwShort = stepMacroSweepTrades(
+            barsEwLong,
+            [
+                makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 0.90, waveNodesOnBar: [makeP3Node(104, 0, tGolden, 'high', 'E', 'MAC_BRK', false, 102)] }),
+                makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 0.90 }),
+                makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: 0.90 })
+            ],
+            baseMs,
+            cfgP3
+        );
+        assert(
+            resEwShort.activeTrades.length === 1 &&
+            resEwShort.activeTrades[0].setupKind === 'E_PLUS_WICK_FADE' &&
+            resEwShort.activeTrades[0].dir === -1,
+            'Expected SHORT E_PLUS_WICK_FADE on E wick-only above C'
+        );
+
+        // d) MIC_FLIP with bodyClosedPastRef === true fires MF★ in flip direction; false does NOT fire
+        const resMfLong = stepMacroSweepTrades(
+            barsEwLong,
+            [
+                makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [makeP3Node(105, 0, tGolden, 'high', 'c', 'MIC_FLIP', true, 101)] }),
+                makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+                makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: 1.0 })
+            ],
+            baseMs,
+            cfgP3
+        );
+        assert(
+            resMfLong.activeTrades.length === 1 &&
+            resMfLong.activeTrades[0].setupKind === 'MIC_FLIP_BODY' &&
+            resMfLong.activeTrades[0].dir === 1 &&
+            resMfLong.activeTrades[0].sweepId.startsWith('MIC_FLIP_BODY_'),
+            'Expected LONG MIC_FLIP_BODY on high flip with body close'
+        );
+        const resMfShort = stepMacroSweepTrades(
+            barsEwLong,
+            [
+                makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [makeP3Node(106, 0, tGolden, 'low', '-c', 'MIC_FLIP', true, 99)] }),
+                makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+                makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: 1.0 })
+            ],
+            baseMs,
+            cfgP3
+        );
+        assert(
+            resMfShort.activeTrades.length === 1 &&
+            resMfShort.activeTrades[0].setupKind === 'MIC_FLIP_BODY' &&
+            resMfShort.activeTrades[0].dir === -1,
+            'Expected SHORT MIC_FLIP_BODY on low flip with body close'
+        );
+        const resMfWick = stepMacroSweepTrades(
+            barsEwLong,
+            [
+                makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [makeP3Node(107, 0, tGolden, 'high', 'c', 'MIC_FLIP', false, 101)] }),
+                makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0 }),
+                makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: 1.0 })
+            ],
+            baseMs,
+            cfgP3
+        );
+        assert(resMfWick.activeTrades.length === 0 && resMfWick.historyTrades.length === 0, 'MIC_FLIP wick-only must NOT fire MF★');
+
+        // e) Excluded setups: MAC_-C_BODY and LH_UP_CTGT must NOT trade
+        const resExcluded = stepMacroSweepTrades(
+            barsEwLong,
+            [
+                makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [makeP3Node(108, 0, tGolden, 'low', '-C', 'MAC_BRK', true, 98)] }),
+                makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0, waveNodesOnBar: [{ ...makeP3Node(109, 1, tGolden + baseMs, 'high', 'E', null, null, 102), failedExtremeKind: 'MAC_LH', failedExtremeBouncePct: 67, failedExtremeTargetPx: 95 }] }),
+                makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: 1.0 })
+            ],
+            baseMs,
+            cfgP3
+        );
+        assert(resExcluded.activeTrades.length === 0 && resExcluded.historyTrades.length === 0, 'MAC_-C_BODY and LH_UP_CTGT must NOT trade');
+
+        // f) Disabling both toggles reproduces 100% identical G1★ / G2★★ trades
+        const barsMix = packOhlc([
+            [tGolden, 100, 101, 99, 100],
+            [tGolden + baseMs, 100, 102, 99, 101],
+            [tGolden + 2 * baseMs, 101, 102, 100, 101],
+            [tGolden + 3 * baseMs, 101, 103, 100, 102]
+        ]);
+        const telemMix = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [makeP3Node(110, 0, tGolden, 'low', '-E', 'MAC_BRK', false, 98)] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0, waveNodesOnBar: [makeMacroSweepNode(111, 1, tGolden + baseMs, 101, 1, 1, 0, true)] }),
+            makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: 1.0 }),
+            makeTelemetry({ barIndex: 3, timestamp: tGolden + 3 * baseMs, vcsRatio360: 1.0 })
+        ];
+        const cfgDisabled = { ...cfgP3, enableEPlusWickFade: false, enableMicFlipBody: false };
+        const cfgLegacy = { ...DEFAULT_CFG, sweepSessionFilter: 'GOLDEN (10-16 UTC)' as const, onlyZeroMicroFlips: false, onlyMicroAligned: false, minVcsRatio360: 0.85 };
+        assert(
+            JSON.stringify(stepMacroSweepTrades(barsMix, telemMix, baseMs, cfgDisabled)) ===
+            JSON.stringify(stepMacroSweepTrades(barsMix, telemMix, baseMs, cfgLegacy)),
+            'Disabling EW★ and MF★ must produce 100% identical G1★/G2★★ trades'
+        );
+
+        // g) Journal includes EW★ and MF★ setup tags
+        const mdEw = exportMacroSweepJournalMarkdown('BTCUSDT', resEwLong.activeTrades, resEwLong.historyTrades, resEwLong.summary, cfgP3);
+        const mdMf = exportMacroSweepJournalMarkdown('BTCUSDT', resMfLong.activeTrades, resMfLong.historyTrades, resMfLong.summary, cfgP3);
+        assert(mdEw.includes('EW★'), 'Journal markdown must show EW★ tag');
+        assert(mdMf.includes('MF★'), 'Journal markdown must show MF★ tag');
+
+        // h) Light vs Dark theme palette resolves distinct non-gold colors (#4338CA/#818CF8 and #A21CAF/#E879F9)
+        const indP3 = new StrictCBCWaveIndicator();
+        assert(indP3.getParam<boolean>('enableEPlusWickFade', false) === true, 'enableEPlusWickFade default true');
+        assert(indP3.getParam<boolean>('enableMicFlipBody', false) === true, 'enableMicFlipBody default true');
+        const lightPal = (indP3 as any).getThemePalette(false);
+        const darkPal = (indP3 as any).getThemePalette(true);
+        assert(lightPal.E_PLUS_FADE.color === 0x4338CA && darkPal.E_PLUS_FADE.color === 0x818CF8, 'E_PLUS_FADE theme colors must be #4338CA (light) / #818CF8 (dark)');
+        assert(lightPal.MIC_FLIP.color === 0xA21CAF && darkPal.MIC_FLIP.color === 0xE879F9, 'MIC_FLIP theme colors must be #A21CAF (light) / #E879F9 (dark)');
+        assert(
+            lightPal.E_PLUS_FADE.color !== lightPal.GOLDEN.color &&
+            lightPal.E_PLUS_FADE.color !== lightPal.GOLDEN_SNIPER.color &&
+            lightPal.MIC_FLIP.color !== lightPal.GOLDEN.color &&
+            lightPal.MIC_FLIP.color !== lightPal.GOLDEN_SNIPER.color &&
+            lightPal.E_PLUS_FADE.color !== lightPal.MIC_FLIP.color,
+            'Portfolio #3 colors must be distinct from each other and from Gold'
+        );
+        indP3.destroy();
+    }
+
+    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (14/14 suites)');
 }
