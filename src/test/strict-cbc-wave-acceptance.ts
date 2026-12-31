@@ -551,7 +551,11 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         ds5m.setAll(rangeBars.map((b, i) => [tGolden + i * 300_000, b[1], b[2], b[3], b[4], b[5]]));
         ind.calculate(ds5m);
         const val5 = ind.getValueAt(19, ds5m, false, 0x334155);
-        assert(val5.valueStr.includes('VCS: N/A (1m only)'), `Non-1m legend must show VCS: N/A (1m only); got ${val5.valueStr}`);
+        assert(val5.valueStr.includes('1m Filters: BYPASSED'), `Non-1m legend with active 1m filters must show 1m Filters: BYPASSED; got ${val5.valueStr}`);
+        ind.updateParams({ minVcsRatio360: 0, exhaustFilterMode: 'Off', cvdFilterMode: 'Off' });
+        const val5Off = ind.getValueAt(19, ds5m, false, 0x334155);
+        assert(val5Off.valueStr.includes('VCS: N/A (1m only)'), `Non-1m legend with 1m filters Off must show VCS: N/A (1m only); got ${val5Off.valueStr}`);
+        ind.updateParams({ minVcsRatio360: 0.85, exhaustFilterMode: '<= 85 (PF 1.93, +306R)', cvdFilterMode: 'Unchased 20m <= 0 (PF 1.97)' });
         dsRange.interval = '1m';
         ind.calculate(dsRange);
 

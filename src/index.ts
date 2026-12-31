@@ -2266,6 +2266,7 @@ export class EcoChart {
     public async switchTimeframe(newInterval: string) {
         const myGen = ++this.switchGen;
         this.currentInterval = newInterval;
+        this.dataStore.interval = newInterval;
         this.renderer.currentInterval = newInterval;
         this.renderer.currentSymbol = this.currentSymbol;
         this.indicatorManager.currentSymbol = this.currentSymbol;
@@ -2318,6 +2319,7 @@ export class EcoChart {
     public async switchSymbol(newSymbol: string) {
         const myGen = ++this.switchGen;
         this.currentSymbol = newSymbol;
+        this.dataStore.interval = this.currentInterval;
         this.renderer.currentSymbol = newSymbol;
         this.renderer.currentInterval = this.currentInterval;
         this.indicatorManager.currentSymbol = newSymbol;

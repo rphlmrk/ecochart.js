@@ -223,6 +223,7 @@ export interface StrictCBCWaveTradeSummary {
     readonly totalNetR: number;
     readonly activeCount: number;
     readonly maxDrawdownR: number;
+    readonly filteredBy1mIndicatorsCount?: number;
 }
 
 export interface StrictCBCMacroRefAnnotation {
@@ -619,7 +620,8 @@ interface OpenMacroSweepTrade {
 
 export function computeMacroSweepTradeSummary(
     activeTrades: readonly StrictCBCWaveActiveTrade[],
-    historyTrades: readonly StrictCBCWaveHistoryTrade[]
+    historyTrades: readonly StrictCBCWaveHistoryTrade[],
+    filteredBy1mIndicatorsCount = 0
 ): StrictCBCWaveTradeSummary {
     const totalTrades = historyTrades.length;
     let wins = 0;
@@ -663,7 +665,8 @@ export function computeMacroSweepTradeSummary(
         profitFactor,
         totalNetR,
         activeCount: activeTrades.length,
-        maxDrawdownR
+        maxDrawdownR,
+        filteredBy1mIndicatorsCount
     };
 }
 
@@ -708,6 +711,7 @@ export function stepMacroSweepTrades(
     let openTrade: OpenMacroSweepTrade | null = null;
     let pendingSignal: PendingMacroSweepSignal | null = null;
     let tradeSeq = 0;
+    let filteredBy1mIndicatorsCount = 0;
 
     const finalizeTrade = (
         trade: OpenMacroSweepTrade,
@@ -944,8 +948,18 @@ export function stepMacroSweepTrades(
                 const vcsVal = row.vcsRatio360 ?? null;
                 const dirEffVal = row.dirEff10 ?? null;
                 // Do NOT silently reject trades on non-1m charts where vcsRatio360 is null
-                if (minVcsRatio360 > 0 && vcsVal !== null && vcsVal < minVcsRatio360) break;
-                if (maxDirEff10 > 0 && dirEffVal !== null && dirEffVal > maxDirEff10) break;
+                if (
+                    (minVcsRatio360 > 0 && vcsVal !== null && vcsVal < minVcsRatio360) ||
+                    (maxDirEff10 > 0 && dirEffVal !== null && dirEffVal > maxDirEff10)
+                ) {
+                    const blockedByMacroStruct =
+                        isMacroSweep &&
+                        ((config.onlyZeroMicroFlips && flips !== 0) || (config.onlyMicroAligned && !n.microAligned));
+                    if (!blockedByMacroStruct) {
+                        filteredBy1mIndicatorsCount += 1;
+                    }
+                    break;
+                }
                 const sessionTag = getUtcSessionTag(row.timestamp);
 
                 let setupKind: StrictCBCWaveSetupKind | null = null;
@@ -975,12 +989,17 @@ export function stepMacroSweepTrades(
                 const cvdDiv30Dir = row.cvdDiv30Dir !== undefined && row.cvdDiv30Dir !== null ? row.cvdDiv30Dir : null;
                 const cvdDiv60Dir = row.cvdDiv60Dir !== undefined && row.cvdDiv60Dir !== null ? row.cvdDiv60Dir : null;
                 // Do NOT silently reject trades on non-1m charts where exhaust14 / CVD fields are null
-                if (exhaustFilterMode === '<= 85 (PF 1.93, +306R)' && dirExhaust14 !== null && dirExhaust14 > 85) continue;
-                if (exhaustFilterMode === '<= 0 (PF 1.95)' && dirExhaust14 !== null && dirExhaust14 > 0) continue;
-                if (exhaustFilterMode === 'LEGACY_NUM' && dirExhaust14 !== null && dirExhaust14 > legacyMaxDirExhaust14) continue;
-                if (cvdFilterMode === 'Unchased 20m <= 0 (PF 1.97)' && dirCvd20 !== null && dirCvd20 > 0) continue;
-                if (cvdFilterMode === 'Absorb Div 30m (PF 2.14)' && cvdDiv30Dir !== null && cvdDiv30Dir !== dir) continue;
-                if (cvdFilterMode === 'Absorb Div 60m (PF 1.95)' && cvdDiv60Dir !== null && cvdDiv60Dir !== dir) continue;
+                if (
+                    (exhaustFilterMode === '<= 85 (PF 1.93, +306R)' && dirExhaust14 !== null && dirExhaust14 > 85) ||
+                    (exhaustFilterMode === '<= 0 (PF 1.95)' && dirExhaust14 !== null && dirExhaust14 > 0) ||
+                    (exhaustFilterMode === 'LEGACY_NUM' && dirExhaust14 !== null && dirExhaust14 > legacyMaxDirExhaust14) ||
+                    (cvdFilterMode === 'Unchased 20m <= 0 (PF 1.97)' && dirCvd20 !== null && dirCvd20 > 0) ||
+                    (cvdFilterMode === 'Absorb Div 30m (PF 2.14)' && cvdDiv30Dir !== null && cvdDiv30Dir !== dir) ||
+                    (cvdFilterMode === 'Absorb Div 60m (PF 1.95)' && cvdDiv60Dir !== null && cvdDiv60Dir !== dir)
+                ) {
+                    filteredBy1mIndicatorsCount += 1;
+                    continue;
+                }
 
                 const qualityScore =
                     (vcsVal === null || vcsVal >= 0.85 ? 1 : 0) +
@@ -1101,7 +1120,7 @@ export function stepMacroSweepTrades(
     return {
         activeTrades,
         historyTrades,
-        summary: computeMacroSweepTradeSummary(activeTrades, historyTrades)
+        summary: computeMacroSweepTradeSummary(activeTrades, historyTrades, filteredBy1mIndicatorsCount)
     };
 }
 
@@ -5205,8 +5224,13 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         if (Number.isFinite(extRatio) && extRatio > 0 && extZone !== 'NONE' && !inRange) {
             parts.push(`Ext ${extRatio.toFixed(2)}`);
         }
+        const tradeCfg = this.getTradeConfig();
+        const hasActive1mFilter =
+            (tradeCfg.minVcsRatio360 ?? 0) > 0 ||
+            tradeCfg.exhaustFilterMode !== 'Off' ||
+            tradeCfg.cvdFilterMode !== 'Off';
         if (baseIntervalMs !== 60_000) {
-            parts.push('VCS: N/A (1m only)');
+            parts.push(hasActive1mFilter ? '1m Filters: BYPASSED' : 'VCS: N/A (1m only)');
             parts.push('EX14/CVD20: N/A (1m only)');
         } else {
             if (Number.isFinite(vcs)) {
@@ -5256,9 +5280,11 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 parts.push('▲ 5m Cls>E 72%/79%→C (C_TGT)');
             }
         }
-        if (this.tradeSummary.totalTrades > 0 || this.activeTrades.length > 0) {
+        const filteredBy1mCount = baseIntervalMs === 60_000 ? (this.tradeSummary.filteredBy1mIndicatorsCount ?? 0) : 0;
+        if (this.tradeSummary.totalTrades > 0 || this.activeTrades.length > 0 || filteredBy1mCount > 0) {
             const netSign = this.tradeSummary.totalNetR >= 0 ? '+' : '';
-            parts.push(`${this.tradeSummary.totalTrades}T (${netSign}${this.tradeSummary.totalNetR.toFixed(2)}R)`);
+            const fltSuffix = filteredBy1mCount > 0 ? ` · flt:${filteredBy1mCount}` : '';
+            parts.push(`${this.tradeSummary.totalTrades}T (${netSign}${this.tradeSummary.totalNetR.toFixed(2)}R)${fltSuffix}`);
         }
 
         return {
@@ -5289,6 +5315,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.tradeSummary = computeMacroSweepTradeSummary([], []);
         this.gpuTradeCount = 0;
         this.gpuTradeKey = '';
+        this.runtimeBaseIntervalMs = null;
         this.lastSyncedLength = -1;
         this.lastSyncedRev = -1;
         this.waveModeCodes.fill(WAVE_MODE_NONE);
