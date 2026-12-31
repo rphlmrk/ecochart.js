@@ -22,7 +22,8 @@ import {
 } from '../mlr1/teachers/StrictCBCCore';
 import { updateWilderATR } from '../mlr1/volatility/ATR';
 import { updateVolumeCandleSize } from '../mlr1/volume/VolumeCandleSize';
-import type { ATRPeriodState, VolumeCandleSizeState } from '../mlr1/ML1FeatureTypes';
+import { updateExhaustionCCI } from '../mlr1/momentum/Exhaustion';
+import type { ATRPeriodState, ExhaustionPeriodState, VolumeCandleSizeState } from '../mlr1/ML1FeatureTypes';
 import { alertManager } from '../../alerts/AlertManager';
 
 export type StrictCBCWaveMode = 'TREND_BULL' | 'TREND_BEAR' | 'RANGE_BULL' | 'RANGE_BEAR';
@@ -116,6 +117,8 @@ export interface StrictCBCWaveTradeConfig {
     readonly onlyMicroAligned: boolean;
     readonly minVcsRatio360?: number;
     readonly maxDirEff10?: number;
+    readonly maxDirExhaust14?: number;
+    readonly requireUnchasedCvd20?: boolean;
     readonly enableEPlusWickFade?: boolean;
     readonly enableMicFlipBody?: boolean;
 }
@@ -144,6 +147,9 @@ export interface StrictCBCWaveActiveTrade {
     readonly microAligned: boolean;
     readonly vcsRatio360: number | null;
     readonly dirEff10: number | null;
+    readonly dirExhaust14: number | null;
+    readonly dirCvd20: number | null;
+    readonly qualityScore: number;
     readonly microPivotCount: number;
     readonly microFlipCount: number;
     readonly extRatio: number | null;
@@ -182,6 +188,9 @@ export interface StrictCBCWaveHistoryTrade {
     readonly microAligned: boolean;
     readonly vcsRatio360: number | null;
     readonly dirEff10: number | null;
+    readonly dirExhaust14: number | null;
+    readonly dirCvd20: number | null;
+    readonly qualityScore: number;
     readonly microPivotCount: number;
     readonly microFlipCount: number;
     readonly extRatio: number | null;
@@ -342,6 +351,9 @@ export interface StrictCBCWaveTeacherState {
     readonly waveState: StrictCBCWaveLabelerState;
     readonly atrState: ATRPeriodState | null;
     readonly vcsState: VolumeCandleSizeState | null;
+    readonly exhaustState: ExhaustionPeriodState | null;
+    readonly cvdDeltaHistory20: readonly number[];
+    readonly cvdVolHistory20: readonly number[];
     readonly closeHistory: readonly number[];
     readonly prevClose: number | null;
 }
@@ -358,6 +370,8 @@ export interface StrictCBCWaveTelemetry {
     readonly atr14: number;
     readonly vcsRatio360?: number | null;
     readonly dirEff10?: number | null;
+    readonly exhaust14?: number | null;
+    readonly rawCvd20Ratio?: number | null;
     readonly rangeTop: number | null;
     readonly rangeBot: number | null;
     readonly prevLegFib50: number | null;
@@ -440,6 +454,8 @@ function decodeFailedExtremeKind(code: number): StrictCBCFailedExtremeKind | nul
 
 const ATR_PERIOD = 14;
 const VCS_PERIOD = 360;
+const EXHAUST_PERIOD = 14;
+const CVD_PERIOD = 20;
 const DIR_EFF_PERIOD = 10;
 
 export function computeDirectionalEfficiency10(closes: readonly number[]): number | null {
@@ -543,6 +559,9 @@ interface PendingMacroSweepSignal {
     readonly microAligned: boolean;
     readonly vcsRatio360: number | null;
     readonly dirEff10: number | null;
+    readonly dirExhaust14: number | null;
+    readonly dirCvd20: number | null;
+    readonly qualityScore: number;
     readonly microPivotCount: number;
     readonly microFlipCount: number;
     readonly extRatio: number | null;
@@ -573,6 +592,9 @@ interface OpenMacroSweepTrade {
     microAligned: boolean;
     vcsRatio360: number | null;
     dirEff10: number | null;
+    dirExhaust14: number | null;
+    dirCvd20: number | null;
+    qualityScore: number;
     microPivotCount: number;
     microFlipCount: number;
     extRatio: number | null;
@@ -659,6 +681,8 @@ export function stepMacroSweepTrades(
     const feeCostR = Math.max(0, Number.isFinite(config.feeCostR) ? config.feeCostR : 0.05);
     const minVcsRatio360 = Math.max(0, Number.isFinite(config.minVcsRatio360 ?? 0) ? (config.minVcsRatio360 ?? 0) : 0);
     const maxDirEff10 = Math.max(0, Number.isFinite(config.maxDirEff10 ?? 0) ? (config.maxDirEff10 ?? 0) : 0);
+    const maxDirExhaust14 = Math.max(0, Number.isFinite(config.maxDirExhaust14 ?? 0) ? (config.maxDirExhaust14 ?? 0) : 0);
+    const requireUnchasedCvd20 = Boolean(config.requireUnchasedCvd20);
     const riskDollars = Math.max(0, (config.accountBalance || 10000) * ((config.riskPct || 1.0) / 100));
     const isFixedMode = config.exitMode === 'Fixed 3.0R + BE@1.25R';
 
@@ -706,6 +730,9 @@ export function stepMacroSweepTrades(
             microAligned: trade.microAligned,
             vcsRatio360: trade.vcsRatio360,
             dirEff10: trade.dirEff10,
+            dirExhaust14: trade.dirExhaust14,
+            dirCvd20: trade.dirCvd20,
+            qualityScore: trade.qualityScore,
             microPivotCount: trade.microPivotCount,
             microFlipCount: trade.microFlipCount,
             extRatio: trade.extRatio,
@@ -764,6 +791,9 @@ export function stepMacroSweepTrades(
                     microAligned: pendingSignal.microAligned,
                     vcsRatio360: pendingSignal.vcsRatio360,
                     dirEff10: pendingSignal.dirEff10,
+                    dirExhaust14: pendingSignal.dirExhaust14,
+                    dirCvd20: pendingSignal.dirCvd20,
+                    qualityScore: pendingSignal.qualityScore,
                     microPivotCount: pendingSignal.microPivotCount,
                     microFlipCount: pendingSignal.microFlipCount,
                     extRatio: pendingSignal.extRatio,
@@ -917,6 +947,21 @@ export function stepMacroSweepTrades(
 
                 if (setupKind === null || dir === null) continue;
 
+                const dirExhaust14 = row.exhaust14 !== undefined && row.exhaust14 !== null && Number.isFinite(row.exhaust14)
+                    ? dir * row.exhaust14
+                    : null;
+                const dirCvd20 = row.rawCvd20Ratio !== undefined && row.rawCvd20Ratio !== null && Number.isFinite(row.rawCvd20Ratio)
+                    ? dir * row.rawCvd20Ratio
+                    : null;
+                // Do NOT silently reject trades on non-1m charts where exhaust14/rawCvd20Ratio are null
+                if (maxDirExhaust14 > 0 && dirExhaust14 !== null && dirExhaust14 > maxDirExhaust14) continue;
+                if (requireUnchasedCvd20 && dirCvd20 !== null && dirCvd20 > 0) continue;
+
+                const qualityScore =
+                    (vcsVal === null || vcsVal >= 0.85 ? 1 : 0) +
+                    (dirExhaust14 !== null && dirExhaust14 <= 85 ? 1 : 0) +
+                    (dirCvd20 !== null && dirCvd20 <= 0 ? 1 : 0);
+
                 pendingSignal = {
                     sweepId: `${setupKind}_${row.timestamp}_${n.id}_${dir}`,
                     setupKind,
@@ -930,6 +975,9 @@ export function stepMacroSweepTrades(
                     microAligned: Boolean(n.microAligned),
                     vcsRatio360: vcsVal,
                     dirEff10: dirEffVal,
+                    dirExhaust14,
+                    dirCvd20,
+                    qualityScore,
                     microPivotCount: mc,
                     microFlipCount: flips,
                     extRatio: n.extRatio ?? row.macroExtRatio ?? null,
@@ -972,6 +1020,9 @@ export function stepMacroSweepTrades(
             microAligned: openTrade.microAligned,
             vcsRatio360: openTrade.vcsRatio360,
             dirEff10: openTrade.dirEff10,
+            dirExhaust14: openTrade.dirExhaust14,
+            dirCvd20: openTrade.dirCvd20,
+            qualityScore: openTrade.qualityScore,
             microPivotCount: openTrade.microPivotCount,
             microFlipCount: openTrade.microFlipCount,
             extRatio: openTrade.extRatio,
@@ -1008,6 +1059,9 @@ export function stepMacroSweepTrades(
                 microAligned: pendingSignal.microAligned,
                 vcsRatio360: pendingSignal.vcsRatio360,
                 dirEff10: pendingSignal.dirEff10,
+                dirExhaust14: pendingSignal.dirExhaust14,
+                dirCvd20: pendingSignal.dirCvd20,
+                qualityScore: pendingSignal.qualityScore,
                 microPivotCount: pendingSignal.microPivotCount,
                 microFlipCount: pendingSignal.microFlipCount,
                 extRatio: pendingSignal.extRatio,
@@ -1050,11 +1104,16 @@ export function exportMacroSweepJournalMarkdown(
     };
     const minVcs = config.minVcsRatio360 ?? 0;
     const maxDe = config.maxDirEff10 ?? 0;
+    const maxEx14 = config.maxDirExhaust14 ?? 0;
+    const reqCvd20 = Boolean(config.requireUnchasedCvd20);
+    const fmtEx14 = (v: number | null | undefined) => (v !== undefined && v !== null && Number.isFinite(v) ? v.toFixed(0) : 'N/A');
+    const fmtCvd = (v: number | null | undefined) => (v !== undefined && v !== null && Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : 'N/A');
+    const fmtQ = (q: number | undefined) => `${q ?? 0}/3`;
 
     const lines: string[] = [
         `# Strict CBC Wave MACRO_SWEEP Trade Journal — ${symbol}`,
         '',
-        `**Exit Mode:** ${config.exitMode} | **Session:** ${config.sweepSessionFilter} | **Only 0-Flip:** ${config.onlyZeroMicroFlips ? 'Yes' : 'No'} | **Only Micro-Aligned (E5a):** ${config.onlyMicroAligned ? 'Yes' : 'No'} | **Min VCS360 (1m):** ${minVcs > 0 ? minVcs.toFixed(2) : 'Off'} | **Max DE10:** ${maxDe > 0 ? maxDe.toFixed(2) : 'Off'}`,
+        `**Exit Mode:** ${config.exitMode} | **Session:** ${config.sweepSessionFilter} | **Only 0-Flip:** ${config.onlyZeroMicroFlips ? 'Yes' : 'No'} | **Only Micro-Aligned (E5a):** ${config.onlyMicroAligned ? 'Yes' : 'No'} | **Min VCS360 (1m):** ${minVcs > 0 ? minVcs.toFixed(2) : 'Off'} | **Max DE10:** ${maxDe > 0 ? maxDe.toFixed(2) : 'Off'} | **Max EX14 (1m):** ${maxEx14 > 0 ? maxEx14.toFixed(0) : 'Off'} | **Unchased CVD20 (1m):** ${reqCvd20 ? 'Yes' : 'Off'}`,
         `**Risk Params:** SL=${config.slAtrMult}xATR14 | TP=${config.tpRMult}R | BE@${config.beTriggerR}R (Close) | Fee=${config.feeCostR}R | Bal=$${config.accountBalance} | Risk=${config.riskPct}%`,
         '',
         '## Summary',
@@ -1072,11 +1131,11 @@ export function exportMacroSweepJournalMarkdown(
 
     if (activeTrades.length > 0) {
         lines.push('## Active & Pending Trades');
-        lines.push('| State | Side | Wave | Session | VCS360 | DE10 | mc/flips | Entry Time | Entry | SL | TP | BE | uR |');
-        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+        lines.push('| State | Side | Wave | Session | Q | VCS360 | EX14 | CVD20 | DE10 | mc/flips | Entry Time | Entry | SL | TP | BE | uR |');
+        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
         for (const t of activeTrades) {
             lines.push(
-                `| ${t.isPendingEntry ? 'PEND' : 'LIVE'} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${fmtSess(t)} | ${fmtOpt(t.vcsRatio360)} | ${fmtOpt(t.dirEff10)} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtPx(t.entryPrice)} | ${fmtPx(t.slPrice)} | ${fmtPx(t.tpPrice)} | ${t.beArmed ? 'ARMED' : '—'} | ${t.unrealizedR >= 0 ? '+' : ''}${t.unrealizedR.toFixed(2)}R |`
+                `| ${t.isPendingEntry ? 'PEND' : 'LIVE'} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${fmtSess(t)} | ${fmtQ(t.qualityScore)} | ${fmtOpt(t.vcsRatio360)} | ${fmtEx14(t.dirExhaust14)} | ${fmtCvd(t.dirCvd20)} | ${fmtOpt(t.dirEff10)} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtPx(t.entryPrice)} | ${fmtPx(t.slPrice)} | ${fmtPx(t.tpPrice)} | ${t.beArmed ? 'ARMED' : '—'} | ${t.unrealizedR >= 0 ? '+' : ''}${t.unrealizedR.toFixed(2)}R |`
             );
         }
         lines.push('');
@@ -1086,11 +1145,11 @@ export function exportMacroSweepJournalMarkdown(
     if (historyTrades.length === 0) {
         lines.push('_No closed MACRO_SWEEP trades under current filters._');
     } else {
-        lines.push('| # | Side | Wave | Status | Session | VCS360 | DE10 | mc/flips | Entry Time | Exit Time | Entry | Exit | Net R | PnL ($) |');
-        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+        lines.push('| # | Side | Wave | Status | Session | Q | VCS360 | EX14 | CVD20 | DE10 | mc/flips | Entry Time | Exit Time | Entry | Exit | Net R | PnL ($) |');
+        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
         historyTrades.forEach((t, idx) => {
             lines.push(
-                `| ${idx + 1} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${t.status} | ${fmtSess(t)} | ${fmtOpt(t.vcsRatio360)} | ${fmtOpt(t.dirEff10)} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtTime(t.exitTime)} | ${fmtPx(t.entryPrice)} | ${fmtPx(t.exitPrice)} | ${t.realizedR >= 0 ? '+' : ''}${t.realizedR.toFixed(2)}R | ${t.pnlDollars >= 0 ? '+' : ''}$${t.pnlDollars.toFixed(2)} |`
+                `| ${idx + 1} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${t.status} | ${fmtSess(t)} | ${fmtQ(t.qualityScore)} | ${fmtOpt(t.vcsRatio360)} | ${fmtEx14(t.dirExhaust14)} | ${fmtCvd(t.dirCvd20)} | ${fmtOpt(t.dirEff10)} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtTime(t.exitTime)} | ${fmtPx(t.entryPrice)} | ${fmtPx(t.exitPrice)} | ${t.realizedR >= 0 ? '+' : ''}${t.realizedR.toFixed(2)}R | ${t.pnlDollars >= 0 ? '+' : ''}$${t.pnlDollars.toFixed(2)} |`
             );
         });
     }
@@ -2358,6 +2417,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
     private macroExtZoneCodes: Int8Array = new Int8Array(0);
     private vcsRatio360s: Float64Array = new Float64Array(0);
     private dirEff10s: Float64Array = new Float64Array(0);
+    private exhaust14s: Float64Array = new Float64Array(0);
+    private rawCvd20Ratios: Float64Array = new Float64Array(0);
     private isWickRejectionFlags: Int8Array = new Int8Array(0);
     private wickRevPcts: Int16Array = new Int16Array(0);
     private failedExtremeKindCodes: Int8Array = new Int8Array(0);
@@ -2456,6 +2517,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             { id: 'onlyMicroAligned', name: 'Only Micro-Aligned Sweeps (E5a)', type: 'boolean', value: false },
             { id: 'minVcsRatio360', name: 'Min VCS Ratio 360 (1m, 0=Off)', type: 'number', value: 0.85, min: 0, max: 10, step: 0.05 },
             { id: 'maxDirEff10', name: 'Max DirEff 10 (0=Off)', type: 'number', value: 0.0, min: 0, max: 1, step: 0.05 },
+            { id: 'maxDirExhaust14', name: 'Max Dir Exhaust_14 (1m, 0=Off, rec 85)', type: 'number', value: 0, min: 0, max: 300, step: 5 },
+            { id: 'requireUnchasedCvd20', name: 'Require Unchased CVD 20m <= 0 (1m)', type: 'boolean', value: false },
             {
                 id: 'exitMode',
                 name: 'Exit Mode',
@@ -2500,6 +2563,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             onlyMicroAligned: this.getParam<boolean>('onlyMicroAligned', false),
             minVcsRatio360: Math.max(0, this.getParam<number>('minVcsRatio360', 0.85)),
             maxDirEff10: Math.max(0, this.getParam<number>('maxDirEff10', 0.0)),
+            maxDirExhaust14: Math.max(0, this.getParam<number>('maxDirExhaust14', 0)),
+            requireUnchasedCvd20: this.getParam<boolean>('requireUnchasedCvd20', false),
             enableEPlusWickFade: this.getParam<boolean>('enableEPlusWickFade', true),
             enableMicFlipBody: this.getParam<boolean>('enableMicFlipBody', true)
         };
@@ -2558,6 +2623,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 { name: 'failed_close_break_kind', type: 'string', nullable: true, extract: t => t.failedCloseBreakOnBar?.kind ?? null },
                 { name: 'vcs_ratio_360', type: 'number', nullable: true, extract: t => t.vcsRatio360 ?? null },
                 { name: 'dir_eff_10', type: 'number', nullable: true, extract: t => t.dirEff10 ?? null },
+                { name: 'exhaust_14', type: 'number', nullable: true, extract: t => t.exhaust14 ?? null },
+                { name: 'cvd_20m_ratio', type: 'number', nullable: true, extract: t => t.rawCvd20Ratio ?? null },
                 { name: 'is_sweep_event', type: 'boolean', extract: t => t.isSweepEvent },
                 { name: 'confirmed_wave_event', type: 'string', extract: t => t.confirmedWaveEvent },
                 { name: 'pivot_bar_index', type: 'number', nullable: true, extract: t => t.confirmedPivotsOnBar.length > 0 ? t.confirmedPivotsOnBar[t.confirmedPivotsOnBar.length - 1].barIndex : null },
@@ -2652,6 +2719,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             waveState: createInitialWaveLabelerState(),
             atrState: null,
             vcsState: null,
+            exhaustState: null,
+            cvdDeltaHistory20: Object.freeze([]),
+            cvdVolHistory20: Object.freeze([]),
             closeHistory: Object.freeze([]),
             prevClose: null
         };
@@ -2749,6 +2819,47 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             );
             nextVcsState = vcsRes.nextState;
             vcsRatio360 = vcsRes.isRatioValid && Number.isFinite(vcsRes.ratio) ? vcsRes.ratio : null;
+        }
+
+        // Causal Exhaustion_14 (CCI_14) and 20-bar OHLCV CVD proxy strictly on 1m base timeframe
+        let nextExhaustState: ExhaustionPeriodState | null = null;
+        let exhaust14: number | null = null;
+        let nextCvdDeltaHistory20: readonly number[] = Object.freeze([]);
+        let nextCvdVolHistory20: readonly number[] = Object.freeze([]);
+        let rawCvd20Ratio: number | null = null;
+        if (config.baseIntervalMs === 60_000) {
+            const exRes = updateExhaustionCCI(
+                candle.high,
+                candle.low,
+                candle.close,
+                EXHAUST_PERIOD,
+                resetActive ? undefined : (prevState.exhaustState ?? undefined),
+                resetActive
+            );
+            nextExhaustState = exRes.nextState;
+            exhaust14 = exRes.isValid && Number.isFinite(exRes.cciValue) ? exRes.cciValue : null;
+
+            const rng = candle.high - candle.low;
+            const barDelta = rng > 0 && Number.isFinite(candle.volume)
+                ? candle.volume * ((2 * candle.close - candle.high - candle.low) / rng)
+                : 0;
+            const safeVol = Number.isFinite(candle.volume) && candle.volume >= 0 ? candle.volume : 0;
+            const baseDeltas = resetActive ? [] : prevState.cvdDeltaHistory20;
+            const baseVols = resetActive ? [] : prevState.cvdVolHistory20;
+            nextCvdDeltaHistory20 = Object.freeze([...baseDeltas, Number.isFinite(barDelta) ? barDelta : 0].slice(-CVD_PERIOD));
+            nextCvdVolHistory20 = Object.freeze([...baseVols, safeVol].slice(-CVD_PERIOD));
+            if (nextCvdDeltaHistory20.length === CVD_PERIOD && nextCvdVolHistory20.length === CVD_PERIOD) {
+                let deltaSum20 = 0;
+                let volSum20 = 0;
+                for (let k = 0; k < CVD_PERIOD; k++) {
+                    deltaSum20 += nextCvdDeltaHistory20[k];
+                    volSum20 += nextCvdVolHistory20[k];
+                }
+                if (Number.isFinite(deltaSum20) && Number.isFinite(volSum20) && volSum20 > 1e-12) {
+                    const ratio = deltaSum20 / volSum20;
+                    rawCvd20Ratio = Number.isFinite(ratio) ? Math.max(-1, Math.min(1, ratio)) : null;
+                }
+            }
         }
 
         // Causal DirectionalEfficiency_10 on any timeframe (null during warmup / gap)
@@ -2852,6 +2963,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         waveState: nextWaveState,
                         atrState: nextAtrState,
                         vcsState: nextVcsState,
+                        exhaustState: nextExhaustState,
+                        cvdDeltaHistory20: nextCvdDeltaHistory20,
+                        cvdVolHistory20: nextCvdVolHistory20,
                         closeHistory: nextCloseHistory,
                         prevClose: nextPrevClose
                     },
@@ -2867,6 +2981,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         atr14,
                         vcsRatio360,
                         dirEff10,
+                        exhaust14,
+                        rawCvd20Ratio,
                         rangeTop: nextWaveState.rangeTop,
                         rangeBot: nextWaveState.rangeBot,
                         prevLegFib50: nextWaveState.prevLegFib50,
@@ -3039,6 +3155,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     waveState,
                     atrState: nextAtrState,
                     vcsState: nextVcsState,
+                    exhaustState: nextExhaustState,
+                    cvdDeltaHistory20: nextCvdDeltaHistory20,
+                    cvdVolHistory20: nextCvdVolHistory20,
                     closeHistory: nextCloseHistory,
                     prevClose: nextPrevClose
                 },
@@ -3054,6 +3173,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     atr14,
                     vcsRatio360,
                     dirEff10,
+                    exhaust14,
+                    rawCvd20Ratio,
                     rangeTop: waveState.rangeTop,
                     rangeBot: waveState.rangeBot,
                     prevLegFib50: waveState.prevLegFib50,
@@ -3182,6 +3303,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     waveState,
                     atrState: nextAtrState,
                     vcsState: nextVcsState,
+                    exhaustState: nextExhaustState,
+                    cvdDeltaHistory20: nextCvdDeltaHistory20,
+                    cvdVolHistory20: nextCvdVolHistory20,
                     closeHistory: nextCloseHistory,
                     prevClose: nextPrevClose
                 },
@@ -3197,6 +3321,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     atr14,
                     vcsRatio360,
                     dirEff10,
+                    exhaust14,
+                    rawCvd20Ratio,
                     rangeTop: waveState.rangeTop,
                     rangeBot: waveState.rangeBot,
                     prevLegFib50: waveState.prevLegFib50,
@@ -3357,6 +3483,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 waveState,
                 atrState: nextAtrState,
                 vcsState: nextVcsState,
+                exhaustState: nextExhaustState,
+                cvdDeltaHistory20: nextCvdDeltaHistory20,
+                cvdVolHistory20: nextCvdVolHistory20,
                 closeHistory: nextCloseHistory,
                 prevClose: nextPrevClose
             },
@@ -3372,6 +3501,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 atr14,
                 vcsRatio360,
                 dirEff10,
+                exhaust14,
+                rawCvd20Ratio,
                 rangeTop: waveState.rangeTop,
                 rangeBot: waveState.rangeBot,
                 prevLegFib50: waveState.prevLegFib50,
@@ -3449,6 +3580,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.macroExtZoneCodes = resize(this.macroExtZoneCodes, Int8Array);
         this.vcsRatio360s = resize(this.vcsRatio360s, Float64Array);
         this.dirEff10s = resize(this.dirEff10s, Float64Array);
+        this.exhaust14s = resize(this.exhaust14s, Float64Array);
+        this.rawCvd20Ratios = resize(this.rawCvd20Ratios, Float64Array);
         this.isWickRejectionFlags = resize(this.isWickRejectionFlags, Int8Array);
         this.wickRevPcts = resize(this.wickRevPcts, Int16Array);
         this.failedExtremeKindCodes = resize(this.failedExtremeKindCodes, Int8Array);
@@ -3475,6 +3608,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.macroExtZoneCodes.fill(EXT_ZONE_NONE);
         this.vcsRatio360s.fill(NaN);
         this.dirEff10s.fill(NaN);
+        this.exhaust14s.fill(NaN);
+        this.rawCvd20Ratios.fill(NaN);
         this.isWickRejectionFlags.fill(0);
         this.wickRevPcts.fill(0);
         this.failedExtremeKindCodes.fill(FAILED_EXT_NONE);
@@ -3508,6 +3643,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             this.macroExtZoneCodes[i] = encodeExtZone(r.macroExtZone);
             this.vcsRatio360s[i] = r.vcsRatio360 !== undefined && r.vcsRatio360 !== null ? r.vcsRatio360 : NaN;
             this.dirEff10s[i] = r.dirEff10 !== undefined && r.dirEff10 !== null ? r.dirEff10 : NaN;
+            this.exhaust14s[i] = r.exhaust14 !== undefined && r.exhaust14 !== null ? r.exhaust14 : NaN;
+            this.rawCvd20Ratios[i] = r.rawCvd20Ratio !== undefined && r.rawCvd20Ratio !== null ? r.rawCvd20Ratio : NaN;
             this.waveLabelsByBar[i] = r.waveLabel;
 
             for (let p = 0; p < r.confirmedPivotsOnBar.length; p++) {
@@ -3791,7 +3928,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 sweepId: t.sweepId,
                 symbol: this.currentSymbol || 'BTCUSDT',
                 dir: t.dir,
-                waveLabel: `${tierPrefix}${t.waveLabel}`,
+                waveLabel: `${tierPrefix}[Q${t.qualityScore}/3] ${t.waveLabel}`,
                 entryPrice: t.entryPrice,
                 slPrice: t.slPrice,
                 tpPrice: t.tpPrice,
@@ -4981,8 +5118,19 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         }
         if (baseIntervalMs !== 60_000) {
             parts.push('VCS: N/A (1m only)');
-        } else if (Number.isFinite(vcs)) {
-            parts.push(`VCS: ${vcs.toFixed(2)}`);
+            parts.push('EX14/CVD20: N/A (1m only)');
+        } else {
+            if (Number.isFinite(vcs)) {
+                parts.push(`VCS: ${vcs.toFixed(2)}`);
+            }
+            const ex14 = this.exhaust14s[idx];
+            if (Number.isFinite(ex14)) {
+                parts.push(`EX14: ${ex14.toFixed(0)}`);
+            }
+            const cvd20 = this.rawCvd20Ratios[idx];
+            if (Number.isFinite(cvd20)) {
+                parts.push(`CVD20: ${cvd20 >= 0 ? '+' : ''}${cvd20.toFixed(2)}`);
+            }
         }
         const showWickRevWarnings = this.getParam<boolean>('showWickRevWarnings', true);
         const wickWarningMinPct = this.getParam<number>('wickWarningMinPct', 60);
@@ -5067,6 +5215,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.macroExtZoneCodes.fill(EXT_ZONE_NONE);
         this.vcsRatio360s.fill(NaN);
         this.dirEff10s.fill(NaN);
+        this.exhaust14s.fill(NaN);
+        this.rawCvd20Ratios.fill(NaN);
         this.isWickRejectionFlags.fill(0);
         this.wickRevPcts.fill(0);
         this.failedExtremeKindCodes.fill(FAILED_EXT_NONE);
@@ -5113,6 +5263,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         this.macroExtZoneCodes = new Int8Array(0);
         this.vcsRatio360s = new Float64Array(0);
         this.dirEff10s = new Float64Array(0);
+        this.exhaust14s = new Float64Array(0);
+        this.rawCvd20Ratios = new Float64Array(0);
         this.isWickRejectionFlags = new Int8Array(0);
         this.wickRevPcts = new Int16Array(0);
         this.failedExtremeKindCodes = new Int8Array(0);

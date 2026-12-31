@@ -566,7 +566,8 @@ export function runStrictCBCWaveAcceptanceTests(): void {
             entryPrice: 100, slPrice: 95, tpPrice: 115, bePrice: 100.25, stopDist: 5, atr14: 3.33,
             beArmed: false, beArmedBar: -1, isPendingEntry: false, sessionTag: 'GOLDEN',
             isGolden: true, microAligned: true, vcsRatio360: 1.1, dirEff10: 0.3, microPivotCount: 1, microFlipCount: 0,
-            extRatio: 0.5, extZone: 'DEEP', unrealizedR: 0, mfeR: 0, maeR: 0
+            extRatio: 0.5, extZone: 'DEEP', unrealizedR: 0, mfeR: 0, maeR: 0,
+            dirExhaust14: null, dirCvd20: null, qualityScore: 1
         }];
         ind.calculate(dsRange);
         ind.update(dsRange, true);
@@ -1012,7 +1013,10 @@ export function runStrictCBCWaveAcceptanceTests(): void {
             atrState: null,
             vcsState: null,
             closeHistory: [],
-            prevClose: 96
+            prevClose: 96,
+            exhaustState: null,
+            cvdDeltaHistory20: [],
+            cvdVolHistory20: []
         });
 
         // Feed 5 x 1m bars (12:10..12:14) forming a 5m bucket closing at 93.5 (< -E = 94) WITHOUT forming a new -G low pivot
@@ -1449,5 +1453,212 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         indP3.destroy();
     }
 
-    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (14/14 suites)');
+    // =========================================================================
+    // 15. Optional Causal Exhaustion_14 (<=85), CVD_20m Proxy (<=0), 1m-Only Safety & Q:X/3
+    // =========================================================================
+    {
+        const indQ = new StrictCBCWaveIndicator();
+        assert(indQ.getParam<number>('maxDirExhaust14', -1) === 0, 'maxDirExhaust14 default must be 0');
+        assert(indQ.getParam<boolean>('requireUnchasedCvd20', true) === false, 'requireUnchasedCvd20 default must be false');
+
+        // Export spec includes nullable exhaust_14 and cvd_20m_ratio
+        const colsQ = indQ.getExportSpec().columns;
+        const exCol = colsQ.find(c => c.name === 'exhaust_14');
+        const cvdCol = colsQ.find(c => c.name === 'cvd_20m_ratio');
+        assert(Boolean(exCol && exCol.nullable === true), 'Export spec must include nullable exhaust_14');
+        assert(Boolean(cvdCol && cvdCol.nullable === true), 'Export spec must include nullable cvd_20m_ratio');
+
+        // Non-1m stepBar keeps exhaust14 === null and rawCvd20Ratio === null
+        const cfgQ5m = { ...indQ.createConfig(), baseIntervalMs: 300_000, zoneIntervalMs: 300_000, expectedBarsPerBucket: 1, isHTF: false };
+        let stQ5 = indQ.createInitialTeacherState(cfgQ5m);
+        for (let i = 0; i < 30; i++) {
+            const p = 100 + i * 0.5;
+            const res = indQ.stepBar({ time: tGolden + i * 300_000, open: p, high: p + 1, low: p - 1, close: p + 0.5, volume: 100 }, i, stQ5, cfgQ5m, false);
+            stQ5 = res.nextState;
+            assert(res.telemetry.exhaust14 === null, 'Non-1m stepBar must keep exhaust14 === null');
+            assert(res.telemetry.rawCvd20Ratio === null, 'Non-1m stepBar must keep rawCvd20Ratio === null');
+        }
+
+        // 1m stepBar computes finite exhaust14 and rawCvd20Ratio after warmup, and resets to null on gap
+        const cfgQ1m = { ...indQ.createConfig(), baseIntervalMs: 60_000, zoneIntervalMs: 60_000, expectedBarsPerBucket: 1, isHTF: false };
+        let stQ1 = indQ.createInitialTeacherState(cfgQ1m);
+        let exAt12: number | null | undefined = undefined;
+        let exAt14: number | null | undefined = undefined;
+        let cvdAt18: number | null | undefined = undefined;
+        let cvdAt20: number | null | undefined = undefined;
+        for (let i = 0; i < 25; i++) {
+            const p = 100 + i * 0.6;
+            const res = indQ.stepBar({ time: tGolden + i * 60_000, open: p, high: p + 1.2, low: p - 0.8, close: p + 0.8, volume: 100 + i }, i, stQ1, cfgQ1m, false);
+            stQ1 = res.nextState;
+            if (i === 12) exAt12 = res.telemetry.exhaust14;
+            if (i === 14) exAt14 = res.telemetry.exhaust14;
+            if (i === 18) cvdAt18 = res.telemetry.rawCvd20Ratio;
+            if (i === 20) cvdAt20 = res.telemetry.rawCvd20Ratio;
+        }
+        assert(exAt12 === null, '1m exhaust14 must be null during warmup (<14 bars)');
+        assert(exAt14 !== null && exAt14 !== undefined && Number.isFinite(exAt14) && exAt14 >= -300 && exAt14 <= 300, `1m exhaust14 must be finite after warmup; got ${exAt14}`);
+        assert(cvdAt18 === null, '1m rawCvd20Ratio must be null before 20 contiguous bars');
+        assert(cvdAt20 !== null && cvdAt20 !== undefined && Number.isFinite(cvdAt20) && cvdAt20 > 0 && cvdAt20 <= 1, `1m rawCvd20Ratio must be in (0,1] on bullish bars; got ${cvdAt20}`);
+        // Gap reset clears both
+        const gapRes = indQ.stepBar({ time: tGolden + 60 * 60_000, open: 120, high: 121, low: 119, close: 120, volume: 100 }, 25, stQ1, cfgQ1m, false);
+        assert(gapRes.telemetry.exhaust14 === null && gapRes.telemetry.rawCvd20Ratio === null, 'Gap reset must reset exhaust14 and rawCvd20Ratio to null');
+
+        // Helper for trade filter tests
+        const makeNodeQ = (id: number, barIndex: number, timestamp: number, dir: 1 | -1, type: 'high' | 'low', label: string, evKind: StrictCBCWaveNode['evKind'], bodyClosedPastRef: boolean | null, isMacroSweep: boolean): StrictCBCWaveNode => ({
+            id,
+            barIndex,
+            time: timestamp,
+            price: dir === 1 ? 99 : 101,
+            type,
+            confirmedBarIndex: barIndex,
+            label,
+            mode: 'TREND_BULL',
+            isFlipOrBreak: true,
+            isSweepEvent: isMacroSweep,
+            isMacroSweep,
+            macroSweepDir: isMacroSweep ? dir : null,
+            microAligned: true,
+            microPivotCount: 1,
+            microFlipCount: 0,
+            extRatio: 0.4,
+            extZone: 'DEEP',
+            evKind,
+            bodyClosedPastRef,
+            isWickRejection: evKind === 'MAC_BRK' && bodyClosedPastRef === false,
+            wickRevPct: evKind === 'MAC_BRK' && bodyClosedPastRef === false ? 66 : null
+        });
+
+        const barsQ = packOhlc([
+            [tGolden, 100, 101, 99, 100],
+            [tGolden + baseMs, 100, 102, 99, 101],
+            [tGolden + 2 * baseMs, 101, 102, 100, 101]
+        ]);
+        const cfgQDefault: StrictCBCWaveTradeConfig = {
+            ...DEFAULT_CFG,
+            sweepSessionFilter: 'All 24h',
+            onlyZeroMicroFlips: false,
+            onlyMicroAligned: false,
+            minVcsRatio360: 0,
+            enableEPlusWickFade: true,
+            enableMicFlipBody: true,
+            maxDirExhaust14: 0,
+            requireUnchasedCvd20: false
+        };
+
+        // Defaults keep all Portfolio #3 (G1★ / G2★★ / EW★ / MF★) trade outcomes 100% identical
+        const barsP3All = packOhlc([
+            [tGolden, 100, 101, 99, 100],
+            [tGolden + baseMs, 100, 102, 99, 101],
+            [tGolden + 2 * baseMs, 101, 102, 100, 101],
+            [tGolden + 3 * baseMs, 101, 103, 100, 102],
+            [tGolden + 4 * baseMs, 102, 103, 101, 102]
+        ]);
+        const telemNoEx = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, waveNodesOnBar: [makeNodeQ(201, 0, tGolden, 1, 'low', '-E', 'MAC_BRK', false, false)] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0, waveNodesOnBar: [makeNodeQ(202, 1, tGolden + baseMs, 1, 'high', 'c', 'MIC_FLIP', true, false)] }),
+            makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: 1.0, waveNodesOnBar: [makeNodeQ(203, 2, tGolden + 2 * baseMs, 1, 'low', 'S -E', 'MAC_SWEEP', false, true)] }),
+            makeTelemetry({ barIndex: 3, timestamp: tGolden + 3 * baseMs, vcsRatio360: 1.0 }),
+            makeTelemetry({ barIndex: 4, timestamp: tGolden + 4 * baseMs, vcsRatio360: 1.0 })
+        ];
+        const telemExtremeEx = telemNoEx.map((t, i) => ({
+            ...t,
+            exhaust14: i === 0 ? 150 : i === 1 ? -150 : 200,
+            rawCvd20Ratio: i === 0 ? 0.5 : i === 1 ? 0.4 : 0.8
+        }));
+        const resDefaultPlain = stepMacroSweepTrades(barsP3All, telemNoEx, baseMs, cfgQDefault);
+        const resDefaultExtreme = stepMacroSweepTrades(barsP3All, telemExtremeEx, baseMs, cfgQDefault);
+        assert(resDefaultPlain.activeTrades.length === resDefaultExtreme.activeTrades.length, 'Defaults must keep activeTrades count identical');
+        assert(
+            JSON.stringify(resDefaultPlain.activeTrades.map(t => ({ id: t.sweepId, setup: t.setupKind, dir: t.dir, entry: t.entryPrice, sl: t.slPrice, tp: t.tpPrice }))) ===
+            JSON.stringify(resDefaultExtreme.activeTrades.map(t => ({ id: t.sweepId, setup: t.setupKind, dir: t.dir, entry: t.entryPrice, sl: t.slPrice, tp: t.tpPrice }))),
+            'Defaults must leave all Portfolio #3 trade entries/outcomes 100% identical'
+        );
+
+        // maxDirExhaust14 = 85 blocks LONG with exhaust14 = 120, allows 50; blocks SHORT with -120, allows -50
+        const cfgEx85: StrictCBCWaveTradeConfig = { ...cfgQDefault, maxDirExhaust14: 85 };
+        const runSingle = (dir: 1 | -1, exhaust14: number | null, rawCvd20Ratio: number | null, cfg: StrictCBCWaveTradeConfig, setup: 'MACRO_SWEEP' | 'E_PLUS_WICK_FADE' | 'MIC_FLIP_BODY' = 'MACRO_SWEEP') => {
+            const node = setup === 'MACRO_SWEEP'
+                ? makeNodeQ(300, 0, tGolden, dir, dir === 1 ? 'low' : 'high', dir === 1 ? 'S -E' : 'S E', 'MAC_SWEEP', false, true)
+                : setup === 'E_PLUS_WICK_FADE'
+                    ? makeNodeQ(301, 0, tGolden, dir, dir === 1 ? 'low' : 'high', dir === 1 ? '-E' : 'E', 'MAC_BRK', false, false)
+                    : makeNodeQ(302, 0, tGolden, dir, dir === 1 ? 'high' : 'low', dir === 1 ? 'c' : '-c', 'MIC_FLIP', true, false);
+            return stepMacroSweepTrades(
+                barsQ,
+                [
+                    makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: 1.0, exhaust14, rawCvd20Ratio, waveNodesOnBar: [node] }),
+                    makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: 1.0, exhaust14, rawCvd20Ratio }),
+                    makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: 1.0, exhaust14, rawCvd20Ratio })
+                ],
+                baseMs,
+                cfg
+            );
+        };
+        assert(runSingle(1, 120, 0, cfgEx85).activeTrades.length === 0, 'maxDirExhaust14=85 must block LONG with exhaust14=120');
+        assert(runSingle(1, 50, 0, cfgEx85).activeTrades.length === 1, 'maxDirExhaust14=85 must allow LONG with exhaust14=50');
+        assert(runSingle(-1, -120, 0, cfgEx85).activeTrades.length === 0, 'maxDirExhaust14=85 must block SHORT with exhaust14=-120');
+        assert(runSingle(-1, -50, 0, cfgEx85).activeTrades.length === 1, 'maxDirExhaust14=85 must allow SHORT with exhaust14=-50');
+        // Applies equally to EW★ and MF★
+        assert(runSingle(1, 120, 0, cfgEx85, 'E_PLUS_WICK_FADE').activeTrades.length === 0, 'maxDirExhaust14=85 must block EW★ LONG with exhaust14=120');
+        assert(runSingle(1, 120, 0, cfgEx85, 'MIC_FLIP_BODY').activeTrades.length === 0, 'maxDirExhaust14=85 must block MF★ LONG with exhaust14=120');
+
+        // requireUnchasedCvd20 = true blocks LONG with +0.25, allows -0.10; SHORT blocks -0.25, allows +0.10
+        const cfgCvd: StrictCBCWaveTradeConfig = { ...cfgQDefault, requireUnchasedCvd20: true };
+        assert(runSingle(1, 0, 0.25, cfgCvd).activeTrades.length === 0, 'requireUnchasedCvd20 must block LONG with rawCvd20Ratio=+0.25');
+        assert(runSingle(1, 0, -0.10, cfgCvd).activeTrades.length === 1, 'requireUnchasedCvd20 must allow LONG with rawCvd20Ratio=-0.10');
+        assert(runSingle(-1, 0, -0.25, cfgCvd).activeTrades.length === 0, 'requireUnchasedCvd20 must block SHORT with rawCvd20Ratio=-0.25');
+        assert(runSingle(-1, 0, 0.10, cfgCvd).activeTrades.length === 1, 'requireUnchasedCvd20 must allow SHORT with rawCvd20Ratio=+0.10');
+        assert(runSingle(1, 0, 0.25, cfgCvd, 'E_PLUS_WICK_FADE').activeTrades.length === 0, 'requireUnchasedCvd20 must block EW★ LONG with +0.25');
+        assert(runSingle(1, 0, 0.25, cfgCvd, 'MIC_FLIP_BODY').activeTrades.length === 0, 'requireUnchasedCvd20 must block MF★ LONG with +0.25');
+
+        // Non-1m null safety guard: null exhaust14 & rawCvd20Ratio do NOT silently reject trades even with both filters ON
+        const cfgBoth: StrictCBCWaveTradeConfig = { ...cfgQDefault, maxDirExhaust14: 85, requireUnchasedCvd20: true };
+        const resNon1m = stepMacroSweepTrades(
+            barsQ,
+            [
+                makeTelemetry({ barIndex: 0, timestamp: tGolden, vcsRatio360: null, exhaust14: null, rawCvd20Ratio: null, waveNodesOnBar: [makeNodeQ(310, 0, tGolden, 1, 'low', 'S -E', 'MAC_SWEEP', false, true)] }),
+                makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, vcsRatio360: null, exhaust14: null, rawCvd20Ratio: null }),
+                makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, vcsRatio360: null, exhaust14: null, rawCvd20Ratio: null })
+            ],
+            300_000,
+            cfgBoth
+        );
+        assert(resNon1m.activeTrades.length === 1, 'Non-1m null exhaust14/rawCvd20Ratio must NOT silently reject trades');
+        assert(resNon1m.activeTrades[0].qualityScore === 1, `Non-1m null VCS(+1) + null EX(+0) + null CVD(+0) => Q=1; got ${resNon1m.activeTrades[0].qualityScore}`);
+
+        // qualityScore 3/3 vs 0/3 check & journal output
+        const resQ3 = runSingle(1, 50, -0.10, cfgQDefault);
+        assert(resQ3.activeTrades[0].qualityScore === 3, `Expected Q=3 for VCS>=0.85, dirEx<=85, dirCvd<=0; got ${resQ3.activeTrades[0].qualityScore}`);
+        assert(resQ3.activeTrades[0].dirExhaust14 === 50 && resQ3.activeTrades[0].dirCvd20 === -0.10, 'ActiveTrade must store dirExhaust14 and dirCvd20');
+        const mdQ = exportMacroSweepJournalMarkdown('BTCUSDT', resQ3.activeTrades, resQ3.historyTrades, resQ3.summary, cfgQDefault);
+        assert(mdQ.includes('EX14') && mdQ.includes('CVD20') && mdQ.includes('3/3'), 'Journal markdown must show EX14, CVD20, and Q (3/3)');
+
+        // getValueAt() legend check on 5m vs 1m (25 contiguous bars)
+        const dsQ5 = new DataStore();
+        dsQ5.interval = '5m';
+        const bars25_5m: Array<[number, number, number, number, number, number]> = [];
+        for (let i = 0; i < 25; i++) {
+            const p = 100 + i * 0.5;
+            bars25_5m.push([tGolden + i * 300_000, p, p + 1, p - 1, p + 0.4, 100 + i]);
+        }
+        dsQ5.setAll(bars25_5m);
+        indQ.calculate(dsQ5);
+        const leg5 = indQ.getValueAt(24, dsQ5, false, 0x334155).valueStr;
+        assert(leg5.includes('EX14/CVD20: N/A (1m only)'), `5m legend must show EX14/CVD20: N/A (1m only); got ${leg5}`);
+
+        const dsQ1 = new DataStore();
+        dsQ1.interval = '1m';
+        const bars25_1m: Array<[number, number, number, number, number, number]> = [];
+        for (let i = 0; i < 25; i++) {
+            const p = 100 + i * 0.5;
+            bars25_1m.push([tGolden + i * 60_000, p, p + 1, p - 1, p + 0.4, 100 + i]);
+        }
+        dsQ1.setAll(bars25_1m);
+        indQ.calculate(dsQ1);
+        const leg1 = indQ.getValueAt(24, dsQ1, false, 0x334155).valueStr;
+        assert(leg1.includes('EX14:') && leg1.includes('CVD20:'), `1m legend after warmup must show EX14: and CVD20:; got ${leg1}`);
+
+        indQ.destroy();
+    }
+
+    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (15/15 suites)');
 }
