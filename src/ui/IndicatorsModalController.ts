@@ -179,9 +179,6 @@ export function initIndicatorsModal(ctx: IndicatorsModalContext): IndicatorsModa
                     const chart = ctx.getActiveChart();
                     if (!chart) return;
                     indicator.updateParams({ [param.id]: select.value });
-                    if (param.id === 'timeframe') {
-                        chart.candleHtfTimeframe = select.value === 'Current' ? 'Off' : (select.value === 'Custom HTF' ? 'Custom' : select.value);
-                    }
                     chart.renderer.forceNextRender = true;
                     chart.indicatorManager.update(chart.dataStore);
                     chart.updateLegend();
