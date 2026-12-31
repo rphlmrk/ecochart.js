@@ -475,8 +475,27 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         assert(ind.getParam<string>('sweepSessionFilter', '') === 'GOLDEN (10-16 UTC)', 'sweepSessionFilter default GOLDEN');
         assert(ind.getParam<boolean>('onlyMicroAligned', true) === false, 'onlyMicroAligned default false (E3_ALL)');
         assert(ind.getParam<boolean>('onlyZeroMicroFlips', true) === false, 'onlyZeroMicroFlips default false');
-        approxEq(ind.getParam<number>('minVcsRatio360', 0), 0.85, 1e-9, 'minVcsRatio360 default 0.85');
-        approxEq(ind.getParam<number>('maxDirEff10', 1), 0.0, 1e-9, 'maxDirEff10 default 0.0');
+        assert(
+            ind.getParam<string>('indicatorFilterPreset', '') === 'VCS>=0.85 + EX14<=85 (PF 1.93, +306R)',
+            'indicatorFilterPreset default'
+        );
+        const presetParam = ind.params.find(p => p.id === 'indicatorFilterPreset');
+        assert(
+            presetParam !== undefined &&
+            Array.isArray(presetParam.options) &&
+            presetParam.options.length === 7 &&
+            presetParam.options.includes('Off') &&
+            presetParam.options.includes('VCS>=0.85 + EX14<=85 + CVD20<=0 (Sniper)') &&
+            presetParam.options.includes('VCS>=0.85 + EX14<=85 + DE10<=0.50 (Low DD)') &&
+            presetParam.options.includes('VCS>=0.85 + Absorb Div 30m (PF 2.14)'),
+            'indicatorFilterPreset options match spec'
+        );
+        assert(!ind.params.some(p => p.id === 'minVcsRatio360' || p.id === 'maxDirEff10' || p.id === 'exhaustFilterMode' || p.id === 'cvdFilterMode'), 'Legacy 4 filter params must be removed from this.params');
+        const defaultTradeCfg = ind.getTradeConfig();
+        approxEq(defaultTradeCfg.minVcsRatio360 ?? 0, 0.85, 1e-9, 'default preset minVcsRatio360 0.85');
+        approxEq(defaultTradeCfg.maxDirEff10 ?? 1, 0.0, 1e-9, 'default preset maxDirEff10 0.0');
+        assert(defaultTradeCfg.exhaustFilterMode === '<= 85 (PF 1.93, +306R)', 'default preset exhaustFilterMode <= 85');
+        assert(defaultTradeCfg.cvdFilterMode === 'Off', 'default preset cvdFilterMode Off');
         assert(ind.getParam<string>('exitMode', '') === 'Fixed 3.0R + BE@1.25R', 'exitMode default');
         approxEq(ind.getParam<number>('slAtrMult', 0), 1.5, 1e-9, 'slAtrMult default 1.5');
         approxEq(ind.getParam<number>('tpRMult', 0), 3.0, 1e-9, 'tpRMult default 3.0');
@@ -551,11 +570,16 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         ds5m.setAll(rangeBars.map((b, i) => [tGolden + i * 300_000, b[1], b[2], b[3], b[4], b[5]]));
         ind.calculate(ds5m);
         const val5 = ind.getValueAt(19, ds5m, false, 0x334155);
-        assert(val5.valueStr.includes('1m Filters: BYPASSED'), `Non-1m legend with active 1m filters must show 1m Filters: BYPASSED; got ${val5.valueStr}`);
-        ind.updateParams({ minVcsRatio360: 0, exhaustFilterMode: 'Off', cvdFilterMode: 'Off' });
+        assert(val5.valueStr.includes('1m Filters: BYPASSED (VCS>=0.85 + EX14<=85 (PF 1.93, +306R))'), `Non-1m legend with active 1m filters must show 1m Filters: BYPASSED with preset; got ${val5.valueStr}`);
+        ind.updateParams({ indicatorFilterPreset: 'Off' });
+        const offCfg = ind.getTradeConfig();
+        assert(
+            offCfg.minVcsRatio360 === 0 && offCfg.maxDirEff10 === 0 && offCfg.exhaustFilterMode === 'Off' && offCfg.cvdFilterMode === 'Off',
+            'indicatorFilterPreset Off must resolve all 4 internal filters to 0 / Off'
+        );
         const val5Off = ind.getValueAt(19, ds5m, false, 0x334155);
         assert(val5Off.valueStr.includes('VCS: N/A (1m only)'), `Non-1m legend with 1m filters Off must show VCS: N/A (1m only); got ${val5Off.valueStr}`);
-        ind.updateParams({ minVcsRatio360: 0.85, exhaustFilterMode: '<= 85 (PF 1.93, +306R)', cvdFilterMode: 'Unchased 20m <= 0 (PF 1.97)' });
+        ind.updateParams({ indicatorFilterPreset: 'VCS>=0.85 + EX14<=85 (PF 1.93, +306R)' });
         dsRange.interval = '1m';
         ind.calculate(dsRange);
 
@@ -1463,21 +1487,57 @@ export function runStrictCBCWaveAcceptanceTests(): void {
     {
         const indQ = new StrictCBCWaveIndicator();
         assert(
-            indQ.getParam<string>('exhaustFilterMode', '') === '<= 85 (PF 1.93, +306R)',
-            'exhaustFilterMode default must be <= 85 (PF 1.93, +306R)'
+            indQ.getParam<string>('indicatorFilterPreset', '') === 'VCS>=0.85 + EX14<=85 (PF 1.93, +306R)',
+            'indicatorFilterPreset default must be VCS>=0.85 + EX14<=85 (PF 1.93, +306R)'
         );
-        assert(
-            indQ.getParam<string>('cvdFilterMode', '') === 'Unchased 20m <= 0 (PF 1.97)',
-            'cvdFilterMode default must be Unchased 20m <= 0 (PF 1.97)'
-        );
+
+        // All 7 presets resolve to exact internal filters
+        const expectedPresets: Array<{
+            preset: string;
+            vcs: number;
+            de: number;
+            ex: string;
+            cvd: string;
+        }> = [
+            { preset: 'VCS>=0.85 + EX14<=85 (PF 1.93, +306R)', vcs: 0.85, de: 0, ex: '<= 85 (PF 1.93, +306R)', cvd: 'Off' },
+            { preset: 'VCS>=0.85 (Base P3, PF 1.76)', vcs: 0.85, de: 0, ex: 'Off', cvd: 'Off' },
+            { preset: 'VCS>=0.85 + CVD20<=0 (PF 1.97)', vcs: 0.85, de: 0, ex: 'Off', cvd: 'Unchased 20m <= 0 (PF 1.97)' },
+            { preset: 'VCS>=0.85 + EX14<=85 + CVD20<=0 (Sniper)', vcs: 0.85, de: 0, ex: '<= 85 (PF 1.93, +306R)', cvd: 'Unchased 20m <= 0 (PF 1.97)' },
+            { preset: 'VCS>=0.85 + EX14<=85 + DE10<=0.50 (Low DD)', vcs: 0.85, de: 0.50, ex: '<= 85 (PF 1.93, +306R)', cvd: 'Off' },
+            { preset: 'VCS>=0.85 + Absorb Div 30m (PF 2.14)', vcs: 0.85, de: 0, ex: 'Off', cvd: 'Absorb Div 30m (PF 2.14)' },
+            { preset: 'Off', vcs: 0, de: 0, ex: 'Off', cvd: 'Off' }
+        ];
+        for (const row of expectedPresets) {
+            indQ.updateParams({ indicatorFilterPreset: row.preset });
+            const c = indQ.getTradeConfig();
+            assert(
+                c.indicatorFilterPreset === row.preset &&
+                c.minVcsRatio360 === row.vcs &&
+                c.maxDirEff10 === row.de &&
+                c.exhaustFilterMode === row.ex &&
+                c.cvdFilterMode === row.cvd,
+                `Preset ${row.preset} resolved incorrectly: ${JSON.stringify(c)}`
+            );
+        }
 
         // Legacy saved workspace migration via updateParams()
         indQ.updateParams({ requireUnchasedCvd20: false, maxDirExhaust14: 0 });
-        assert(indQ.getTradeConfig().cvdFilterMode === 'Off', 'Legacy requireUnchasedCvd20=false migrates to Off');
-        assert(indQ.getTradeConfig().exhaustFilterMode === 'Off', 'Legacy maxDirExhaust14=0 migrates to Off');
+        assert(indQ.getParam<string>('indicatorFilterPreset', '') === 'Off', 'Legacy requireUnchasedCvd20=false + maxDirExhaust14=0 migrates to Off');
+        assert(indQ.getTradeConfig().cvdFilterMode === 'Off' && indQ.getTradeConfig().exhaustFilterMode === 'Off' && indQ.getTradeConfig().minVcsRatio360 === 0, 'Migrated Off clears all filters');
         indQ.updateParams({ requireUnchasedCvd20: true, maxDirExhaust14: 85 });
-        assert(indQ.getTradeConfig().cvdFilterMode === 'Unchased 20m <= 0 (PF 1.97)', 'Legacy requireUnchasedCvd20=true migrates to Unchased 20m <= 0 (PF 1.97)');
-        assert(indQ.getTradeConfig().exhaustFilterMode === '<= 85 (PF 1.93, +306R)', 'Legacy maxDirExhaust14=85 migrates to <= 85 (PF 1.93, +306R)');
+        assert(indQ.getParam<string>('indicatorFilterPreset', '') === 'VCS>=0.85 + EX14<=85 + CVD20<=0 (Sniper)', 'Legacy requireUnchasedCvd20=true + maxDirExhaust14=85 migrates to Sniper');
+        assert(indQ.getTradeConfig().cvdFilterMode === 'Unchased 20m <= 0 (PF 1.97)', 'Legacy requireUnchasedCvd20=true resolves CVD20<=0');
+        assert(indQ.getTradeConfig().exhaustFilterMode === '<= 85 (PF 1.93, +306R)', 'Legacy maxDirExhaust14=85 resolves <= 85');
+        indQ.updateParams({ minVcsRatio360: 0.85, maxDirEff10: 0.50, exhaustFilterMode: '<= 85 (PF 1.93, +306R)', cvdFilterMode: 'Off' });
+        assert(indQ.getParam<string>('indicatorFilterPreset', '') === 'VCS>=0.85 + EX14<=85 + DE10<=0.50 (Low DD)', 'Legacy 4-field Low DD migrates cleanly');
+        indQ.updateParams({ minVcsRatio360: 0.85, maxDirEff10: 0, exhaustFilterMode: 'Off', cvdFilterMode: 'Absorb Div 30m (PF 2.14)' });
+        assert(indQ.getParam<string>('indicatorFilterPreset', '') === 'VCS>=0.85 + Absorb Div 30m (PF 2.14)', 'Legacy 4-field Absorb Div 30m migrates cleanly');
+        indQ.updateParams({ minVcsRatio360: 0, maxDirEff10: 0, exhaustFilterMode: 'Off', cvdFilterMode: 'Off' });
+        assert(indQ.getParam<string>('indicatorFilterPreset', '') === 'Off', 'Legacy 4-field Off migrates cleanly');
+        assert(indQ.getParam<any>('minVcsRatio360', undefined) === undefined && indQ.getParam<any>('cvdFilterMode', undefined) === undefined, 'Legacy keys must not linger after migration');
+        // Explicit indicatorFilterPreset wins over stale legacy keys
+        indQ.updateParams({ indicatorFilterPreset: 'Off', minVcsRatio360: 0.85, requireUnchasedCvd20: true, maxDirExhaust14: 85 });
+        assert(indQ.getParam<string>('indicatorFilterPreset', '') === 'Off' && indQ.getTradeConfig().minVcsRatio360 === 0, 'Explicit Off must not be overridden by stale legacy keys');
 
         // Export spec includes nullable exhaust_14, cvd_20m_ratio, cvd_div30_dir, cvd_div60_dir
         const colsQ = indQ.getExportSpec().columns;
@@ -1706,8 +1766,11 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         const resQ3 = runSingle(1, 50, -0.10, cfgQOff);
         assert(resQ3.activeTrades[0].qualityScore === 3, `Expected Q=3 for VCS>=0.85, dirEx<=85, dirCvd<=0; got ${resQ3.activeTrades[0].qualityScore}`);
         assert(resQ3.activeTrades[0].dirExhaust14 === 50 && resQ3.activeTrades[0].dirCvd20 === -0.10, 'ActiveTrade must store dirExhaust14 and dirCvd20');
-        const mdQ = exportMacroSweepJournalMarkdown('BTCUSDT', resQ3.activeTrades, resQ3.historyTrades, resQ3.summary, cfgBestDefaults);
-        assert(mdQ.includes('EX14') && mdQ.includes('CVD20') && mdQ.includes('3/3') && mdQ.includes('Unchased 20m <= 0 (PF 1.97)'), 'Journal markdown must show EX14, CVD20, Q (3/3), and filter mode labels');
+        const mdQ = exportMacroSweepJournalMarkdown('BTCUSDT', resQ3.activeTrades, resQ3.historyTrades, resQ3.summary, {
+            ...cfgBestDefaults,
+            indicatorFilterPreset: 'VCS>=0.85 + EX14<=85 + CVD20<=0 (Sniper)'
+        });
+        assert(mdQ.includes('EX14') && mdQ.includes('CVD20') && mdQ.includes('3/3') && mdQ.includes('1m Filter Preset:** VCS>=0.85 + EX14<=85 + CVD20<=0 (Sniper)') && mdQ.includes('Unchased 20m <= 0 (PF 1.97)'), 'Journal markdown must show EX14, CVD20, Q (3/3), preset, and filter mode labels');
 
         // getValueAt() legend check on 5m vs 1m (25 contiguous bars)
         const dsQ5 = new DataStore();

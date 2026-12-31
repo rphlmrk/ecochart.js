@@ -61,6 +61,126 @@ export type StrictCBCWaveExhaustFilterMode =
     | '<= 0 (PF 1.95)'
     | 'Off';
 
+export const DEFAULT_STRICT_CBC_INDICATOR_FILTER_PRESET = 'VCS>=0.85 + EX14<=85 (PF 1.93, +306R)' as const;
+
+export type StrictCBCWaveIndicatorFilterPreset =
+    | 'VCS>=0.85 + EX14<=85 (PF 1.93, +306R)'
+    | 'VCS>=0.85 (Base P3, PF 1.76)'
+    | 'VCS>=0.85 + CVD20<=0 (PF 1.97)'
+    | 'VCS>=0.85 + EX14<=85 + CVD20<=0 (Sniper)'
+    | 'VCS>=0.85 + EX14<=85 + DE10<=0.50 (Low DD)'
+    | 'VCS>=0.85 + Absorb Div 30m (PF 2.14)'
+    | 'Off';
+
+export const STRICT_CBC_INDICATOR_FILTER_PRESET_OPTIONS: readonly StrictCBCWaveIndicatorFilterPreset[] = [
+    'VCS>=0.85 + EX14<=85 (PF 1.93, +306R)',
+    'VCS>=0.85 (Base P3, PF 1.76)',
+    'VCS>=0.85 + CVD20<=0 (PF 1.97)',
+    'VCS>=0.85 + EX14<=85 + CVD20<=0 (Sniper)',
+    'VCS>=0.85 + EX14<=85 + DE10<=0.50 (Low DD)',
+    'VCS>=0.85 + Absorb Div 30m (PF 2.14)',
+    'Off'
+];
+
+export interface StrictCBCResolved1mFilters {
+    readonly minVcsRatio360: number;
+    readonly maxDirEff10: number;
+    readonly exhaustFilterMode: StrictCBCWaveExhaustFilterMode;
+    readonly cvdFilterMode: StrictCBCWaveCvdFilterMode;
+}
+
+export const STRICT_CBC_INDICATOR_FILTER_PRESETS: Readonly<Record<StrictCBCWaveIndicatorFilterPreset, StrictCBCResolved1mFilters>> = {
+    'VCS>=0.85 + EX14<=85 (PF 1.93, +306R)': {
+        minVcsRatio360: 0.85,
+        maxDirEff10: 0,
+        exhaustFilterMode: '<= 85 (PF 1.93, +306R)',
+        cvdFilterMode: 'Off'
+    },
+    'VCS>=0.85 (Base P3, PF 1.76)': {
+        minVcsRatio360: 0.85,
+        maxDirEff10: 0,
+        exhaustFilterMode: 'Off',
+        cvdFilterMode: 'Off'
+    },
+    'VCS>=0.85 + CVD20<=0 (PF 1.97)': {
+        minVcsRatio360: 0.85,
+        maxDirEff10: 0,
+        exhaustFilterMode: 'Off',
+        cvdFilterMode: 'Unchased 20m <= 0 (PF 1.97)'
+    },
+    'VCS>=0.85 + EX14<=85 + CVD20<=0 (Sniper)': {
+        minVcsRatio360: 0.85,
+        maxDirEff10: 0,
+        exhaustFilterMode: '<= 85 (PF 1.93, +306R)',
+        cvdFilterMode: 'Unchased 20m <= 0 (PF 1.97)'
+    },
+    'VCS>=0.85 + EX14<=85 + DE10<=0.50 (Low DD)': {
+        minVcsRatio360: 0.85,
+        maxDirEff10: 0.50,
+        exhaustFilterMode: '<= 85 (PF 1.93, +306R)',
+        cvdFilterMode: 'Off'
+    },
+    'VCS>=0.85 + Absorb Div 30m (PF 2.14)': {
+        minVcsRatio360: 0.85,
+        maxDirEff10: 0,
+        exhaustFilterMode: 'Off',
+        cvdFilterMode: 'Absorb Div 30m (PF 2.14)'
+    },
+    'Off': {
+        minVcsRatio360: 0,
+        maxDirEff10: 0,
+        exhaustFilterMode: 'Off',
+        cvdFilterMode: 'Off'
+    }
+};
+
+export function resolveStrictCBCIndicatorFilterPreset(raw: unknown): StrictCBCWaveIndicatorFilterPreset {
+    if (typeof raw === 'string' && Object.prototype.hasOwnProperty.call(STRICT_CBC_INDICATOR_FILTER_PRESETS, raw)) {
+        return raw as StrictCBCWaveIndicatorFilterPreset;
+    }
+    return DEFAULT_STRICT_CBC_INDICATOR_FILTER_PRESET;
+}
+
+export function migrateLegacyIndicatorFilterPreset(params: Record<string, any>): StrictCBCWaveIndicatorFilterPreset | null {
+    const hasLegacy =
+        params.minVcsRatio360 !== undefined ||
+        params.maxDirEff10 !== undefined ||
+        params.exhaustFilterMode !== undefined ||
+        params.cvdFilterMode !== undefined ||
+        params.requireUnchasedCvd20 !== undefined ||
+        params.maxDirExhaust14 !== undefined;
+    if (!hasLegacy) return null;
+
+    const vcs = typeof params.minVcsRatio360 === 'number' && Number.isFinite(params.minVcsRatio360)
+        ? params.minVcsRatio360
+        : 0;
+    const de = typeof params.maxDirEff10 === 'number' && Number.isFinite(params.maxDirEff10)
+        ? params.maxDirEff10
+        : 0;
+    const ex: StrictCBCWaveExhaustFilterMode =
+        params.exhaustFilterMode === '<= 85 (PF 1.93, +306R)' || params.exhaustFilterMode === '<= 0 (PF 1.95)' || params.exhaustFilterMode === 'Off'
+            ? params.exhaustFilterMode
+            : (typeof params.maxDirExhaust14 === 'number' && Number.isFinite(params.maxDirExhaust14) && params.maxDirExhaust14 > 0
+                ? '<= 85 (PF 1.93, +306R)'
+                : 'Off');
+    const cvd: StrictCBCWaveCvdFilterMode =
+        params.cvdFilterMode === 'Unchased 20m <= 0 (PF 1.97)' ||
+        params.cvdFilterMode === 'Absorb Div 30m (PF 2.14)' ||
+        params.cvdFilterMode === 'Absorb Div 60m (PF 1.95)' ||
+        params.cvdFilterMode === 'Off'
+            ? params.cvdFilterMode
+            : (params.requireUnchasedCvd20 === true ? 'Unchased 20m <= 0 (PF 1.97)' : 'Off');
+
+    if (vcs <= 0 && de <= 0 && ex === 'Off' && cvd === 'Off') return 'Off';
+    if (cvd === 'Absorb Div 30m (PF 2.14)') return 'VCS>=0.85 + Absorb Div 30m (PF 2.14)';
+    if (ex !== 'Off' && cvd === 'Unchased 20m <= 0 (PF 1.97)') return 'VCS>=0.85 + EX14<=85 + CVD20<=0 (Sniper)';
+    if (ex !== 'Off' && de > 0) return 'VCS>=0.85 + EX14<=85 + DE10<=0.50 (Low DD)';
+    if (ex !== 'Off') return 'VCS>=0.85 + EX14<=85 (PF 1.93, +306R)';
+    if (cvd === 'Unchased 20m <= 0 (PF 1.97)') return 'VCS>=0.85 + CVD20<=0 (PF 1.97)';
+    if (vcs > 0) return 'VCS>=0.85 (Base P3, PF 1.76)';
+    return 'Off';
+}
+
 export type StrictCBCWaveTradeStatus =
     | 'ACTIVE'
     | 'TP_HIT'
@@ -127,6 +247,7 @@ export interface StrictCBCWaveTradeConfig {
     readonly sweepSessionFilter: StrictCBCWaveSessionFilter;
     readonly onlyZeroMicroFlips: boolean;
     readonly onlyMicroAligned: boolean;
+    readonly indicatorFilterPreset?: StrictCBCWaveIndicatorFilterPreset;
     readonly minVcsRatio360?: number;
     readonly maxDirEff10?: number;
     readonly exhaustFilterMode?: StrictCBCWaveExhaustFilterMode;
@@ -1154,6 +1275,9 @@ export function exportMacroSweepJournalMarkdown(
     const cvdModeLabel = config.cvdFilterMode !== undefined
         ? config.cvdFilterMode
         : (config.requireUnchasedCvd20 ? 'Unchased 20m <= 0 (PF 1.97)' : 'Off');
+    const presetLabel = config.indicatorFilterPreset ?? (
+        minVcs <= 0 && maxDe <= 0 && exModeLabel === 'Off' && cvdModeLabel === 'Off' ? 'Off' : 'Custom'
+    );
     const fmtEx14 = (v: number | null | undefined) => (v !== undefined && v !== null && Number.isFinite(v) ? v.toFixed(0) : 'N/A');
     const fmtCvd = (v: number | null | undefined) => (v !== undefined && v !== null && Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : 'N/A');
     const fmtQ = (q: number | undefined) => `${q ?? 0}/3`;
@@ -1161,7 +1285,7 @@ export function exportMacroSweepJournalMarkdown(
     const lines: string[] = [
         `# Strict CBC Wave MACRO_SWEEP Trade Journal — ${symbol}`,
         '',
-        `**Exit Mode:** ${config.exitMode} | **Session:** ${config.sweepSessionFilter} | **Only 0-Flip:** ${config.onlyZeroMicroFlips ? 'Yes' : 'No'} | **Only Micro-Aligned (E5a):** ${config.onlyMicroAligned ? 'Yes' : 'No'} | **Min VCS360 (1m):** ${minVcs > 0 ? minVcs.toFixed(2) : 'Off'} | **Max DE10:** ${maxDe > 0 ? maxDe.toFixed(2) : 'Off'} | **EX14 (1m):** ${exModeLabel} | **CVD (1m):** ${cvdModeLabel}`,
+        `**Exit Mode:** ${config.exitMode} | **Session:** ${config.sweepSessionFilter} | **Only 0-Flip:** ${config.onlyZeroMicroFlips ? 'Yes' : 'No'} | **Only Micro-Aligned (E5a):** ${config.onlyMicroAligned ? 'Yes' : 'No'} | **1m Filter Preset:** ${presetLabel} | **Min VCS360 (1m):** ${minVcs > 0 ? minVcs.toFixed(2) : 'Off'} | **Max DE10:** ${maxDe > 0 ? maxDe.toFixed(2) : 'Off'} | **EX14 (1m):** ${exModeLabel} | **CVD (1m):** ${cvdModeLabel}`,
         `**Risk Params:** SL=${config.slAtrMult}xATR14 | TP=${config.tpRMult}R | BE@${config.beTriggerR}R (Close) | Fee=${config.feeCostR}R | Bal=$${config.accountBalance} | Risk=${config.riskPct}%`,
         '',
         '## Summary',
@@ -2563,21 +2687,12 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             },
             { id: 'onlyZeroMicroFlips', name: 'Only 0 Micro Flips', type: 'boolean', value: false },
             { id: 'onlyMicroAligned', name: 'Only Micro-Aligned Sweeps (E5a)', type: 'boolean', value: false },
-            { id: 'minVcsRatio360', name: 'Min VCS Ratio 360 (1m, 0=Off)', type: 'number', value: 0.85, min: 0, max: 10, step: 0.05 },
-            { id: 'maxDirEff10', name: 'Max DirEff 10 (0=Off)', type: 'number', value: 0.0, min: 0, max: 1, step: 0.05 },
             {
-                id: 'exhaustFilterMode',
-                name: 'Exhaust_14 Filter Mode (1m)',
+                id: 'indicatorFilterPreset',
+                name: '1m Indicator Filter Preset',
                 type: 'select',
-                value: '<= 85 (PF 1.93, +306R)',
-                options: ['<= 85 (PF 1.93, +306R)', '<= 0 (PF 1.95)', 'Off']
-            },
-            {
-                id: 'cvdFilterMode',
-                name: 'CVD Filter Mode (1m)',
-                type: 'select',
-                value: 'Unchased 20m <= 0 (PF 1.97)',
-                options: ['Unchased 20m <= 0 (PF 1.97)', 'Absorb Div 30m (PF 2.14)', 'Absorb Div 60m (PF 1.95)', 'Off']
+                value: DEFAULT_STRICT_CBC_INDICATOR_FILTER_PRESET,
+                options: [...STRICT_CBC_INDICATOR_FILTER_PRESET_OPTIONS]
             },
             {
                 id: 'exitMode',
@@ -2604,12 +2719,20 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
     public override updateParams(newValues: Record<string, any>): void {
         if (!newValues || typeof newValues !== 'object') return;
         const migrated: Record<string, any> = { ...newValues };
-        if (migrated.cvdFilterMode === undefined && typeof migrated.requireUnchasedCvd20 === 'boolean') {
-            migrated.cvdFilterMode = migrated.requireUnchasedCvd20 ? 'Unchased 20m <= 0 (PF 1.97)' : 'Off';
+        if (migrated.indicatorFilterPreset === undefined) {
+            const legacyPreset = migrateLegacyIndicatorFilterPreset(migrated);
+            if (legacyPreset !== null) {
+                migrated.indicatorFilterPreset = legacyPreset;
+            }
+        } else {
+            migrated.indicatorFilterPreset = resolveStrictCBCIndicatorFilterPreset(migrated.indicatorFilterPreset);
         }
-        if (migrated.exhaustFilterMode === undefined && typeof migrated.maxDirExhaust14 === 'number') {
-            migrated.exhaustFilterMode = migrated.maxDirExhaust14 > 0 ? '<= 85 (PF 1.93, +306R)' : 'Off';
-        }
+        delete migrated.minVcsRatio360;
+        delete migrated.maxDirEff10;
+        delete migrated.exhaustFilterMode;
+        delete migrated.cvdFilterMode;
+        delete migrated.requireUnchasedCvd20;
+        delete migrated.maxDirExhaust14;
         super.updateParams(migrated);
     }
 
@@ -2623,32 +2746,10 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             ? 'Inverse Pivot + 1.5xATR SL'
             : 'Fixed 3.0R + BE@1.25R';
 
-        const rawExMode = this.getParam<string | undefined>('exhaustFilterMode', undefined);
-        const exhaustFilterMode: StrictCBCWaveExhaustFilterMode =
-            rawExMode === '<= 85 (PF 1.93, +306R)' || rawExMode === '<= 0 (PF 1.95)' || rawExMode === 'Off'
-                ? rawExMode
-                : (() => {
-                    const legacyEx = this.getParam<number | undefined>('maxDirExhaust14', undefined);
-                    if (typeof legacyEx === 'number' && Number.isFinite(legacyEx)) {
-                        return legacyEx > 0 ? '<= 85 (PF 1.93, +306R)' : 'Off';
-                    }
-                    return '<= 85 (PF 1.93, +306R)';
-                })();
-
-        const rawCvdMode = this.getParam<string | undefined>('cvdFilterMode', undefined);
-        const cvdFilterMode: StrictCBCWaveCvdFilterMode =
-            rawCvdMode === 'Unchased 20m <= 0 (PF 1.97)' ||
-            rawCvdMode === 'Absorb Div 30m (PF 2.14)' ||
-            rawCvdMode === 'Absorb Div 60m (PF 1.95)' ||
-            rawCvdMode === 'Off'
-                ? rawCvdMode
-                : (() => {
-                    const legacyCvd = this.getParam<boolean | undefined>('requireUnchasedCvd20', undefined);
-                    if (typeof legacyCvd === 'boolean') {
-                        return legacyCvd ? 'Unchased 20m <= 0 (PF 1.97)' : 'Off';
-                    }
-                    return 'Unchased 20m <= 0 (PF 1.97)';
-                })();
+        const indicatorFilterPreset = resolveStrictCBCIndicatorFilterPreset(
+            this.getParam<string>('indicatorFilterPreset', DEFAULT_STRICT_CBC_INDICATOR_FILTER_PRESET)
+        );
+        const resolved = STRICT_CBC_INDICATOR_FILTER_PRESETS[indicatorFilterPreset];
 
         return {
             exitMode,
@@ -2661,10 +2762,11 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             sweepSessionFilter,
             onlyZeroMicroFlips: this.getParam<boolean>('onlyZeroMicroFlips', false),
             onlyMicroAligned: this.getParam<boolean>('onlyMicroAligned', false),
-            minVcsRatio360: Math.max(0, this.getParam<number>('minVcsRatio360', 0.85)),
-            maxDirEff10: Math.max(0, this.getParam<number>('maxDirEff10', 0.0)),
-            exhaustFilterMode,
-            cvdFilterMode,
+            indicatorFilterPreset,
+            minVcsRatio360: resolved.minVcsRatio360,
+            maxDirEff10: resolved.maxDirEff10,
+            exhaustFilterMode: resolved.exhaustFilterMode,
+            cvdFilterMode: resolved.cvdFilterMode,
             enableEPlusWickFade: this.getParam<boolean>('enableEPlusWickFade', true),
             enableMicFlipBody: this.getParam<boolean>('enableMicFlipBody', true)
         };
@@ -5225,12 +5327,10 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             parts.push(`Ext ${extRatio.toFixed(2)}`);
         }
         const tradeCfg = this.getTradeConfig();
-        const hasActive1mFilter =
-            (tradeCfg.minVcsRatio360 ?? 0) > 0 ||
-            tradeCfg.exhaustFilterMode !== 'Off' ||
-            tradeCfg.cvdFilterMode !== 'Off';
+        const filterPreset = tradeCfg.indicatorFilterPreset ?? 'Off';
+        const hasActive1mFilter = filterPreset !== 'Off';
         if (baseIntervalMs !== 60_000) {
-            parts.push(hasActive1mFilter ? '1m Filters: BYPASSED' : 'VCS: N/A (1m only)');
+            parts.push(hasActive1mFilter ? `1m Filters: BYPASSED (${filterPreset})` : 'VCS: N/A (1m only)');
             parts.push('EX14/CVD20: N/A (1m only)');
         } else {
             if (Number.isFinite(vcs)) {
