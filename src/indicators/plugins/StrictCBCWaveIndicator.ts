@@ -22,6 +22,7 @@ import {
 } from '../mlr1/teachers/StrictCBCCore';
 import { updateWilderATR } from '../mlr1/volatility/ATR';
 import { updateVolumeCandleSize } from '../mlr1/volume/VolumeCandleSize';
+import { createInitialCVDProxyState, stepCVDProxy, type CVDProxyState } from '../mlr1/volume/CVDProxy';
 import { updateExhaustionCCI } from '../mlr1/momentum/Exhaustion';
 import type { ATRPeriodState, ExhaustionPeriodState, VolumeCandleSizeState } from '../mlr1/ML1FeatureTypes';
 import { alertManager } from '../../alerts/AlertManager';
@@ -48,6 +49,17 @@ export type StrictCBCWaveSessionFilter =
     | 'GOLDEN (10-16 UTC)'
     | 'LDN+OVLP (07-16 UTC)'
     | 'All 24h';
+
+export type StrictCBCWaveCvdFilterMode =
+    | 'Unchased 20m <= 0 (PF 1.97)'
+    | 'Absorb Div 30m (PF 2.14)'
+    | 'Absorb Div 60m (PF 1.95)'
+    | 'Off';
+
+export type StrictCBCWaveExhaustFilterMode =
+    | '<= 85 (PF 1.93, +306R)'
+    | '<= 0 (PF 1.95)'
+    | 'Off';
 
 export type StrictCBCWaveTradeStatus =
     | 'ACTIVE'
@@ -117,6 +129,8 @@ export interface StrictCBCWaveTradeConfig {
     readonly onlyMicroAligned: boolean;
     readonly minVcsRatio360?: number;
     readonly maxDirEff10?: number;
+    readonly exhaustFilterMode?: StrictCBCWaveExhaustFilterMode;
+    readonly cvdFilterMode?: StrictCBCWaveCvdFilterMode;
     readonly maxDirExhaust14?: number;
     readonly requireUnchasedCvd20?: boolean;
     readonly enableEPlusWickFade?: boolean;
@@ -352,8 +366,7 @@ export interface StrictCBCWaveTeacherState {
     readonly atrState: ATRPeriodState | null;
     readonly vcsState: VolumeCandleSizeState | null;
     readonly exhaustState: ExhaustionPeriodState | null;
-    readonly cvdDeltaHistory20: readonly number[];
-    readonly cvdVolHistory20: readonly number[];
+    readonly cvdProxyState: CVDProxyState | null;
     readonly closeHistory: readonly number[];
     readonly prevClose: number | null;
 }
@@ -372,6 +385,8 @@ export interface StrictCBCWaveTelemetry {
     readonly dirEff10?: number | null;
     readonly exhaust14?: number | null;
     readonly rawCvd20Ratio?: number | null;
+    readonly cvdDiv30Dir?: 1 | -1 | 0 | null;
+    readonly cvdDiv60Dir?: 1 | -1 | 0 | null;
     readonly rangeTop: number | null;
     readonly rangeBot: number | null;
     readonly prevLegFib50: number | null;
@@ -455,7 +470,6 @@ function decodeFailedExtremeKind(code: number): StrictCBCFailedExtremeKind | nul
 const ATR_PERIOD = 14;
 const VCS_PERIOD = 360;
 const EXHAUST_PERIOD = 14;
-const CVD_PERIOD = 20;
 const DIR_EFF_PERIOD = 10;
 
 export function computeDirectionalEfficiency10(closes: readonly number[]): number | null {
@@ -681,8 +695,13 @@ export function stepMacroSweepTrades(
     const feeCostR = Math.max(0, Number.isFinite(config.feeCostR) ? config.feeCostR : 0.05);
     const minVcsRatio360 = Math.max(0, Number.isFinite(config.minVcsRatio360 ?? 0) ? (config.minVcsRatio360 ?? 0) : 0);
     const maxDirEff10 = Math.max(0, Number.isFinite(config.maxDirEff10 ?? 0) ? (config.maxDirEff10 ?? 0) : 0);
-    const maxDirExhaust14 = Math.max(0, Number.isFinite(config.maxDirExhaust14 ?? 0) ? (config.maxDirExhaust14 ?? 0) : 0);
-    const requireUnchasedCvd20 = Boolean(config.requireUnchasedCvd20);
+    const legacyMaxDirExhaust14 = Math.max(0, Number.isFinite(config.maxDirExhaust14 ?? 0) ? (config.maxDirExhaust14 ?? 0) : 0);
+    const exhaustFilterMode: StrictCBCWaveExhaustFilterMode | 'LEGACY_NUM' = config.exhaustFilterMode !== undefined
+        ? config.exhaustFilterMode
+        : (legacyMaxDirExhaust14 > 0 ? 'LEGACY_NUM' : 'Off');
+    const cvdFilterMode: StrictCBCWaveCvdFilterMode = config.cvdFilterMode !== undefined
+        ? config.cvdFilterMode
+        : (config.requireUnchasedCvd20 ? 'Unchased 20m <= 0 (PF 1.97)' : 'Off');
     const riskDollars = Math.max(0, (config.accountBalance || 10000) * ((config.riskPct || 1.0) / 100));
     const isFixedMode = config.exitMode === 'Fixed 3.0R + BE@1.25R';
 
@@ -953,9 +972,15 @@ export function stepMacroSweepTrades(
                 const dirCvd20 = row.rawCvd20Ratio !== undefined && row.rawCvd20Ratio !== null && Number.isFinite(row.rawCvd20Ratio)
                     ? dir * row.rawCvd20Ratio
                     : null;
-                // Do NOT silently reject trades on non-1m charts where exhaust14/rawCvd20Ratio are null
-                if (maxDirExhaust14 > 0 && dirExhaust14 !== null && dirExhaust14 > maxDirExhaust14) continue;
-                if (requireUnchasedCvd20 && dirCvd20 !== null && dirCvd20 > 0) continue;
+                const cvdDiv30Dir = row.cvdDiv30Dir !== undefined && row.cvdDiv30Dir !== null ? row.cvdDiv30Dir : null;
+                const cvdDiv60Dir = row.cvdDiv60Dir !== undefined && row.cvdDiv60Dir !== null ? row.cvdDiv60Dir : null;
+                // Do NOT silently reject trades on non-1m charts where exhaust14 / CVD fields are null
+                if (exhaustFilterMode === '<= 85 (PF 1.93, +306R)' && dirExhaust14 !== null && dirExhaust14 > 85) continue;
+                if (exhaustFilterMode === '<= 0 (PF 1.95)' && dirExhaust14 !== null && dirExhaust14 > 0) continue;
+                if (exhaustFilterMode === 'LEGACY_NUM' && dirExhaust14 !== null && dirExhaust14 > legacyMaxDirExhaust14) continue;
+                if (cvdFilterMode === 'Unchased 20m <= 0 (PF 1.97)' && dirCvd20 !== null && dirCvd20 > 0) continue;
+                if (cvdFilterMode === 'Absorb Div 30m (PF 2.14)' && cvdDiv30Dir !== null && cvdDiv30Dir !== dir) continue;
+                if (cvdFilterMode === 'Absorb Div 60m (PF 1.95)' && cvdDiv60Dir !== null && cvdDiv60Dir !== dir) continue;
 
                 const qualityScore =
                     (vcsVal === null || vcsVal >= 0.85 ? 1 : 0) +
@@ -1104,8 +1129,12 @@ export function exportMacroSweepJournalMarkdown(
     };
     const minVcs = config.minVcsRatio360 ?? 0;
     const maxDe = config.maxDirEff10 ?? 0;
-    const maxEx14 = config.maxDirExhaust14 ?? 0;
-    const reqCvd20 = Boolean(config.requireUnchasedCvd20);
+    const exModeLabel = config.exhaustFilterMode !== undefined
+        ? config.exhaustFilterMode
+        : ((config.maxDirExhaust14 ?? 0) > 0 ? `<= ${(config.maxDirExhaust14 ?? 0).toFixed(0)}` : 'Off');
+    const cvdModeLabel = config.cvdFilterMode !== undefined
+        ? config.cvdFilterMode
+        : (config.requireUnchasedCvd20 ? 'Unchased 20m <= 0 (PF 1.97)' : 'Off');
     const fmtEx14 = (v: number | null | undefined) => (v !== undefined && v !== null && Number.isFinite(v) ? v.toFixed(0) : 'N/A');
     const fmtCvd = (v: number | null | undefined) => (v !== undefined && v !== null && Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : 'N/A');
     const fmtQ = (q: number | undefined) => `${q ?? 0}/3`;
@@ -1113,7 +1142,7 @@ export function exportMacroSweepJournalMarkdown(
     const lines: string[] = [
         `# Strict CBC Wave MACRO_SWEEP Trade Journal — ${symbol}`,
         '',
-        `**Exit Mode:** ${config.exitMode} | **Session:** ${config.sweepSessionFilter} | **Only 0-Flip:** ${config.onlyZeroMicroFlips ? 'Yes' : 'No'} | **Only Micro-Aligned (E5a):** ${config.onlyMicroAligned ? 'Yes' : 'No'} | **Min VCS360 (1m):** ${minVcs > 0 ? minVcs.toFixed(2) : 'Off'} | **Max DE10:** ${maxDe > 0 ? maxDe.toFixed(2) : 'Off'} | **Max EX14 (1m):** ${maxEx14 > 0 ? maxEx14.toFixed(0) : 'Off'} | **Unchased CVD20 (1m):** ${reqCvd20 ? 'Yes' : 'Off'}`,
+        `**Exit Mode:** ${config.exitMode} | **Session:** ${config.sweepSessionFilter} | **Only 0-Flip:** ${config.onlyZeroMicroFlips ? 'Yes' : 'No'} | **Only Micro-Aligned (E5a):** ${config.onlyMicroAligned ? 'Yes' : 'No'} | **Min VCS360 (1m):** ${minVcs > 0 ? minVcs.toFixed(2) : 'Off'} | **Max DE10:** ${maxDe > 0 ? maxDe.toFixed(2) : 'Off'} | **EX14 (1m):** ${exModeLabel} | **CVD (1m):** ${cvdModeLabel}`,
         `**Risk Params:** SL=${config.slAtrMult}xATR14 | TP=${config.tpRMult}R | BE@${config.beTriggerR}R (Close) | Fee=${config.feeCostR}R | Bal=$${config.accountBalance} | Risk=${config.riskPct}%`,
         '',
         '## Summary',
@@ -2517,8 +2546,20 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             { id: 'onlyMicroAligned', name: 'Only Micro-Aligned Sweeps (E5a)', type: 'boolean', value: false },
             { id: 'minVcsRatio360', name: 'Min VCS Ratio 360 (1m, 0=Off)', type: 'number', value: 0.85, min: 0, max: 10, step: 0.05 },
             { id: 'maxDirEff10', name: 'Max DirEff 10 (0=Off)', type: 'number', value: 0.0, min: 0, max: 1, step: 0.05 },
-            { id: 'maxDirExhaust14', name: 'Max Dir Exhaust_14 (1m, 0=Off, rec 85)', type: 'number', value: 0, min: 0, max: 300, step: 5 },
-            { id: 'requireUnchasedCvd20', name: 'Require Unchased CVD 20m <= 0 (1m)', type: 'boolean', value: false },
+            {
+                id: 'exhaustFilterMode',
+                name: 'Exhaust_14 Filter Mode (1m)',
+                type: 'select',
+                value: '<= 85 (PF 1.93, +306R)',
+                options: ['<= 85 (PF 1.93, +306R)', '<= 0 (PF 1.95)', 'Off']
+            },
+            {
+                id: 'cvdFilterMode',
+                name: 'CVD Filter Mode (1m)',
+                type: 'select',
+                value: 'Unchased 20m <= 0 (PF 1.97)',
+                options: ['Unchased 20m <= 0 (PF 1.97)', 'Absorb Div 30m (PF 2.14)', 'Absorb Div 60m (PF 1.95)', 'Off']
+            },
             {
                 id: 'exitMode',
                 name: 'Exit Mode',
@@ -2541,6 +2582,18 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         ];
     }
 
+    public override updateParams(newValues: Record<string, any>): void {
+        if (!newValues || typeof newValues !== 'object') return;
+        const migrated: Record<string, any> = { ...newValues };
+        if (migrated.cvdFilterMode === undefined && typeof migrated.requireUnchasedCvd20 === 'boolean') {
+            migrated.cvdFilterMode = migrated.requireUnchasedCvd20 ? 'Unchased 20m <= 0 (PF 1.97)' : 'Off';
+        }
+        if (migrated.exhaustFilterMode === undefined && typeof migrated.maxDirExhaust14 === 'number') {
+            migrated.exhaustFilterMode = migrated.maxDirExhaust14 > 0 ? '<= 85 (PF 1.93, +306R)' : 'Off';
+        }
+        super.updateParams(migrated);
+    }
+
     public getTradeConfig(): StrictCBCWaveTradeConfig {
         const rawSession = this.getParam<string>('sweepSessionFilter', 'GOLDEN (10-16 UTC)');
         const sweepSessionFilter: StrictCBCWaveSessionFilter = rawSession === 'LDN+OVLP (07-16 UTC)' || rawSession === 'All 24h'
@@ -2550,6 +2603,34 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         const exitMode: StrictCBCWaveExitMode = rawExit === 'Inverse Pivot + 1.5xATR SL'
             ? 'Inverse Pivot + 1.5xATR SL'
             : 'Fixed 3.0R + BE@1.25R';
+
+        const rawExMode = this.getParam<string | undefined>('exhaustFilterMode', undefined);
+        const exhaustFilterMode: StrictCBCWaveExhaustFilterMode =
+            rawExMode === '<= 85 (PF 1.93, +306R)' || rawExMode === '<= 0 (PF 1.95)' || rawExMode === 'Off'
+                ? rawExMode
+                : (() => {
+                    const legacyEx = this.getParam<number | undefined>('maxDirExhaust14', undefined);
+                    if (typeof legacyEx === 'number' && Number.isFinite(legacyEx)) {
+                        return legacyEx > 0 ? '<= 85 (PF 1.93, +306R)' : 'Off';
+                    }
+                    return '<= 85 (PF 1.93, +306R)';
+                })();
+
+        const rawCvdMode = this.getParam<string | undefined>('cvdFilterMode', undefined);
+        const cvdFilterMode: StrictCBCWaveCvdFilterMode =
+            rawCvdMode === 'Unchased 20m <= 0 (PF 1.97)' ||
+            rawCvdMode === 'Absorb Div 30m (PF 2.14)' ||
+            rawCvdMode === 'Absorb Div 60m (PF 1.95)' ||
+            rawCvdMode === 'Off'
+                ? rawCvdMode
+                : (() => {
+                    const legacyCvd = this.getParam<boolean | undefined>('requireUnchasedCvd20', undefined);
+                    if (typeof legacyCvd === 'boolean') {
+                        return legacyCvd ? 'Unchased 20m <= 0 (PF 1.97)' : 'Off';
+                    }
+                    return 'Unchased 20m <= 0 (PF 1.97)';
+                })();
+
         return {
             exitMode,
             slAtrMult: this.getParam<number>('slAtrMult', 1.5),
@@ -2563,8 +2644,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             onlyMicroAligned: this.getParam<boolean>('onlyMicroAligned', false),
             minVcsRatio360: Math.max(0, this.getParam<number>('minVcsRatio360', 0.85)),
             maxDirEff10: Math.max(0, this.getParam<number>('maxDirEff10', 0.0)),
-            maxDirExhaust14: Math.max(0, this.getParam<number>('maxDirExhaust14', 0)),
-            requireUnchasedCvd20: this.getParam<boolean>('requireUnchasedCvd20', false),
+            exhaustFilterMode,
+            cvdFilterMode,
             enableEPlusWickFade: this.getParam<boolean>('enableEPlusWickFade', true),
             enableMicFlipBody: this.getParam<boolean>('enableMicFlipBody', true)
         };
@@ -2625,6 +2706,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 { name: 'dir_eff_10', type: 'number', nullable: true, extract: t => t.dirEff10 ?? null },
                 { name: 'exhaust_14', type: 'number', nullable: true, extract: t => t.exhaust14 ?? null },
                 { name: 'cvd_20m_ratio', type: 'number', nullable: true, extract: t => t.rawCvd20Ratio ?? null },
+                { name: 'cvd_div30_dir', type: 'number', nullable: true, extract: t => t.cvdDiv30Dir ?? null },
+                { name: 'cvd_div60_dir', type: 'number', nullable: true, extract: t => t.cvdDiv60Dir ?? null },
                 { name: 'is_sweep_event', type: 'boolean', extract: t => t.isSweepEvent },
                 { name: 'confirmed_wave_event', type: 'string', extract: t => t.confirmedWaveEvent },
                 { name: 'pivot_bar_index', type: 'number', nullable: true, extract: t => t.confirmedPivotsOnBar.length > 0 ? t.confirmedPivotsOnBar[t.confirmedPivotsOnBar.length - 1].barIndex : null },
@@ -2720,8 +2803,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             atrState: null,
             vcsState: null,
             exhaustState: null,
-            cvdDeltaHistory20: Object.freeze([]),
-            cvdVolHistory20: Object.freeze([]),
+            cvdProxyState: createInitialCVDProxyState(),
             closeHistory: Object.freeze([]),
             prevClose: null
         };
@@ -2821,12 +2903,13 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             vcsRatio360 = vcsRes.isRatioValid && Number.isFinite(vcsRes.ratio) ? vcsRes.ratio : null;
         }
 
-        // Causal Exhaustion_14 (CCI_14) and 20-bar OHLCV CVD proxy strictly on 1m base timeframe
+        // Causal Exhaustion_14 (CCI_14) and shared OHLCV CVD Proxy strictly on 1m base timeframe
         let nextExhaustState: ExhaustionPeriodState | null = null;
         let exhaust14: number | null = null;
-        let nextCvdDeltaHistory20: readonly number[] = Object.freeze([]);
-        let nextCvdVolHistory20: readonly number[] = Object.freeze([]);
+        let nextCvdProxyState: CVDProxyState | null = null;
         let rawCvd20Ratio: number | null = null;
+        let cvdDiv30Dir: 1 | -1 | 0 | null = null;
+        let cvdDiv60Dir: 1 | -1 | 0 | null = null;
         if (config.baseIntervalMs === 60_000) {
             const exRes = updateExhaustionCCI(
                 candle.high,
@@ -2839,27 +2922,18 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             nextExhaustState = exRes.nextState;
             exhaust14 = exRes.isValid && Number.isFinite(exRes.cciValue) ? exRes.cciValue : null;
 
-            const rng = candle.high - candle.low;
-            const barDelta = rng > 0 && Number.isFinite(candle.volume)
-                ? candle.volume * ((2 * candle.close - candle.high - candle.low) / rng)
-                : 0;
-            const safeVol = Number.isFinite(candle.volume) && candle.volume >= 0 ? candle.volume : 0;
-            const baseDeltas = resetActive ? [] : prevState.cvdDeltaHistory20;
-            const baseVols = resetActive ? [] : prevState.cvdVolHistory20;
-            nextCvdDeltaHistory20 = Object.freeze([...baseDeltas, Number.isFinite(barDelta) ? barDelta : 0].slice(-CVD_PERIOD));
-            nextCvdVolHistory20 = Object.freeze([...baseVols, safeVol].slice(-CVD_PERIOD));
-            if (nextCvdDeltaHistory20.length === CVD_PERIOD && nextCvdVolHistory20.length === CVD_PERIOD) {
-                let deltaSum20 = 0;
-                let volSum20 = 0;
-                for (let k = 0; k < CVD_PERIOD; k++) {
-                    deltaSum20 += nextCvdDeltaHistory20[k];
-                    volSum20 += nextCvdVolHistory20[k];
-                }
-                if (Number.isFinite(deltaSum20) && Number.isFinite(volSum20) && volSum20 > 1e-12) {
-                    const ratio = deltaSum20 / volSum20;
-                    rawCvd20Ratio = Number.isFinite(ratio) ? Math.max(-1, Math.min(1, ratio)) : null;
-                }
-            }
+            const cvdRes = stepCVDProxy(
+                candle.high,
+                candle.low,
+                candle.close,
+                candle.volume,
+                resetActive ? null : prevState.cvdProxyState,
+                resetActive
+            );
+            nextCvdProxyState = cvdRes.nextState;
+            rawCvd20Ratio = cvdRes.cvdRatio20;
+            cvdDiv30Dir = cvdRes.unbrokenRun >= 31 ? cvdRes.div30Dir : null;
+            cvdDiv60Dir = cvdRes.unbrokenRun >= 61 ? cvdRes.div60Dir : null;
         }
 
         // Causal DirectionalEfficiency_10 on any timeframe (null during warmup / gap)
@@ -2964,8 +3038,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         atrState: nextAtrState,
                         vcsState: nextVcsState,
                         exhaustState: nextExhaustState,
-                        cvdDeltaHistory20: nextCvdDeltaHistory20,
-                        cvdVolHistory20: nextCvdVolHistory20,
+                        cvdProxyState: nextCvdProxyState,
                         closeHistory: nextCloseHistory,
                         prevClose: nextPrevClose
                     },
@@ -2983,6 +3056,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         dirEff10,
                         exhaust14,
                         rawCvd20Ratio,
+                        cvdDiv30Dir,
+                        cvdDiv60Dir,
                         rangeTop: nextWaveState.rangeTop,
                         rangeBot: nextWaveState.rangeBot,
                         prevLegFib50: nextWaveState.prevLegFib50,
@@ -3156,8 +3231,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     atrState: nextAtrState,
                     vcsState: nextVcsState,
                     exhaustState: nextExhaustState,
-                    cvdDeltaHistory20: nextCvdDeltaHistory20,
-                    cvdVolHistory20: nextCvdVolHistory20,
+                    cvdProxyState: nextCvdProxyState,
                     closeHistory: nextCloseHistory,
                     prevClose: nextPrevClose
                 },
@@ -3175,6 +3249,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     dirEff10,
                     exhaust14,
                     rawCvd20Ratio,
+                    cvdDiv30Dir,
+                    cvdDiv60Dir,
                     rangeTop: waveState.rangeTop,
                     rangeBot: waveState.rangeBot,
                     prevLegFib50: waveState.prevLegFib50,
@@ -3304,8 +3380,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     atrState: nextAtrState,
                     vcsState: nextVcsState,
                     exhaustState: nextExhaustState,
-                    cvdDeltaHistory20: nextCvdDeltaHistory20,
-                    cvdVolHistory20: nextCvdVolHistory20,
+                    cvdProxyState: nextCvdProxyState,
                     closeHistory: nextCloseHistory,
                     prevClose: nextPrevClose
                 },
@@ -3323,6 +3398,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     dirEff10,
                     exhaust14,
                     rawCvd20Ratio,
+                    cvdDiv30Dir,
+                    cvdDiv60Dir,
                     rangeTop: waveState.rangeTop,
                     rangeBot: waveState.rangeBot,
                     prevLegFib50: waveState.prevLegFib50,
@@ -3484,8 +3561,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 atrState: nextAtrState,
                 vcsState: nextVcsState,
                 exhaustState: nextExhaustState,
-                cvdDeltaHistory20: nextCvdDeltaHistory20,
-                cvdVolHistory20: nextCvdVolHistory20,
+                cvdProxyState: nextCvdProxyState,
                 closeHistory: nextCloseHistory,
                 prevClose: nextPrevClose
             },
@@ -3503,6 +3579,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 dirEff10,
                 exhaust14,
                 rawCvd20Ratio,
+                cvdDiv30Dir,
+                cvdDiv60Dir,
                 rangeTop: waveState.rangeTop,
                 rangeBot: waveState.rangeBot,
                 prevLegFib50: waveState.prevLegFib50,

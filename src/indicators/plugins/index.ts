@@ -44,3 +44,10 @@ export {
     type StrictCBCWaveTeacherState,
     type StrictCBCWaveTelemetry
 } from './StrictCBCWaveIndicator';
+export {
+    CVDIndicator,
+    type CVDDisplayMode,
+    type CVDIndicatorConfig,
+    type CVDIndicatorState,
+    type CVDIndicatorTelemetry
+} from './CVDIndicator';

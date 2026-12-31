@@ -1,6 +1,7 @@
 import type { BaseIndicator } from './Indicator';
 import {
     ChronosV52SystemIndicator,
+    CVDIndicator,
     DTFXStrictCBCIndicator,
     EMAIndicator,
     EmaSmaCrossIndicator,
@@ -86,6 +87,24 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
         showInPicker: true,
         factory: () => new VolumeCandleSizeIndicator(),
         matches: indicator => indicator instanceof VolumeCandleSizeIndicator
+    },
+    {
+        type: 'CVD_PROXY',
+        name: 'CVD (OHLCV Proxy)',
+        showInPicker: true,
+        isCausalTeacher: true,
+        factory: () => new CVDIndicator(),
+        matches: indicator => indicator instanceof CVDIndicator,
+        contractProfiles: [
+            {
+                name: 'Current + 5m',
+                params: { displayMode: 'Ratio 20m (-1..+1)', timeframe: 'Current', showDivergenceMarkers: true },
+                htfConfigs: [
+                    { label: '5m', tfMs: 300_000, params: { displayMode: 'Ratio 20m (-1..+1)', timeframe: '5m', showDivergenceMarkers: true } }
+                ],
+                barCount: 240
+            }
+        ]
     },
     {
         type: 'VAM',
