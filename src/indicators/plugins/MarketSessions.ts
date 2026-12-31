@@ -32,7 +32,7 @@ export interface SessionBox {
 }
 
 export class MarketSessionsIndicator extends BaseIndicator {
-    private labelContainer = new Container();
+    private labelContainer: Container | null = null;
     private labelTextPool: BitmapText[] = [];
     private isContainerMounted = false;
 
@@ -522,20 +522,20 @@ export class MarketSessionsIndicator extends BaseIndicator {
 
     public render(r: ChartRenderer, layout: IndicatorLayout, g: Graphics): void {
         if (!this.visible || r.dataStore.length === 0) {
-            this.labelContainer.visible = false;
+            if (this.labelContainer) this.labelContainer.visible = false;
             return;
         }
 
         // Market Sessions indicator operates on intraday timeframes (up to 1 hour)
         const htf = ['2h', '3h', '4h', '6h', '8h', '12h', '1d', '3d', '1w', '1M'];
         if (htf.includes(r.currentInterval)) {
-            this.labelContainer.visible = false;
+            if (this.labelContainer) this.labelContainer.visible = false;
             return;
         }
 
         const showRanges = this.getParam<boolean>('showRanges', true);
         if (!showRanges) {
-            this.labelContainer.visible = false;
+            if (this.labelContainer) this.labelContainer.visible = false;
             return;
         }
 
@@ -544,6 +544,9 @@ export class MarketSessionsIndicator extends BaseIndicator {
             this.buildCachedBoxes(r.dataStore);
         }
 
+        if (!this.labelContainer) {
+            this.labelContainer = new Container();
+        }
         const parent = r.sessionBoxContainer || r.app.stage;
         if (!this.isContainerMounted || this.labelContainer.parent !== parent) {
             if (this.labelContainer.parent) {
@@ -590,7 +593,7 @@ export class MarketSessionsIndicator extends BaseIndicator {
                     style: { fontFamily: 'ChartFont', fontSize: 10, fontWeight: 'bold' }
                 });
                 this.labelTextPool.push(item);
-                this.labelContainer.addChild(item);
+                this.labelContainer!.addChild(item);
             }
             item.text = text;
             item.tint = tintColor;
@@ -996,13 +999,15 @@ export class MarketSessionsIndicator extends BaseIndicator {
     }
 
     public destroy(): void {
-        this.labelContainer.visible = false;
-        for (let i = 0; i < this.labelTextPool.length; i++) {
-            this.labelTextPool[i].visible = false;
+        if (this.labelContainer) {
+            this.labelContainer.visible = false;
+            if (this.labelContainer.parent) {
+                this.labelContainer.parent.removeChild(this.labelContainer);
+            }
+            this.labelContainer.destroy({ children: true });
+            this.labelContainer = null;
         }
-        if (this.labelContainer.parent) {
-            this.labelContainer.parent.removeChild(this.labelContainer);
-        }
+        this.labelTextPool = [];
         this.isContainerMounted = false;
     }
 }

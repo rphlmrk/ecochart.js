@@ -1,4 +1,4 @@
-import { Application, Graphics, BitmapText, BitmapFont, Container, Buffer, BufferUsage, Geometry, Mesh, Shader, UniformGroup } from 'pixi.js';
+import { Application, Graphics, BitmapText, BitmapFont, Cache, Container, Buffer, BufferUsage, Geometry, Mesh, Shader, UniformGroup } from 'pixi.js';
 import { DataStore } from '../data/DataStore';
 import type { ChartTheme, LineStyle } from '../theme/types';
 import { ThemeManager } from '../theme/ThemeManager';
@@ -300,12 +300,14 @@ export class ChartRenderer {
             this.app.ticker.stop();
         }
 
-        // GPU BITMAP FONT
-        BitmapFont.install({
-            name: 'ChartFont',
-            style: { fontFamily: 'sans-serif', fontSize: 32, fill: 0xffffff, fontWeight: 'bold' },
-            chars: [['a', 'z'], ['A', 'Z'], ['0', '9'], ' .:,;-_=+()!@#$%^&*~`|/\\']
-        });
+        // GPU BITMAP FONT (install once globally across all panes to prevent cache overwrite & atlas leaks)
+        if (!Cache.has('ChartFont-bitmap')) {
+            BitmapFont.install({
+                name: 'ChartFont',
+                style: { fontFamily: 'sans-serif', fontSize: 32, fill: 0xffffff, fontWeight: 'bold' },
+                chars: [['a', 'z'], ['A', 'Z'], ['0', '9'], ' .:,;-_=+()!@#$%^&*~`|/\\']
+            });
+        }
 
         // Initialize Layers in order (Background -> Foreground)
         if (!this.gridGraphics) this.gridGraphics = new Graphics();
@@ -929,7 +931,7 @@ export class ChartRenderer {
      */
     public removeIndicatorMesh(id: string) {
         for (const [meshId, entry] of this.indicatorMeshes.entries()) {
-            if (meshId === id || meshId.startsWith(id + '_') || meshId.startsWith(id)) {
+            if (meshId === id || meshId.startsWith(id + '_')) {
                 if (entry.mesh && entry.mesh.geometry) entry.mesh.geometry.destroy();
                 if (entry.buffer) entry.buffer.destroy();
                 if (entry.mesh) {
@@ -940,7 +942,7 @@ export class ChartRenderer {
             }
         }
         for (const [meshId, entry] of this.zoneBoxMeshes.entries()) {
-            if (meshId === id || meshId.startsWith(id + '_') || meshId.startsWith(id)) {
+            if (meshId === id || meshId.startsWith(id + '_')) {
                 if (entry.mesh?.geometry) entry.mesh.geometry.destroy();
                 if (entry.buffer) entry.buffer.destroy();
                 if (entry.mesh) {

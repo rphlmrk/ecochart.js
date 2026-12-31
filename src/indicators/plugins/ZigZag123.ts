@@ -86,7 +86,7 @@ export class ZigZag123Indicator extends BaseIndicator {
             this.lastCalculatedIdx = ds.length - 1;
         } finally {
             this.isCalculating = false;
-            window.dispatchEvent(new Event('ecochart-indicator-ready'));
+            window.dispatchEvent(new CustomEvent('ecochart-indicator-ready', { detail: { paneId: this.paneId } }));
         }
     }
 
@@ -269,6 +269,8 @@ export class ZigZag123Indicator extends BaseIndicator {
         if (this.labelContainer.parent) {
             this.labelContainer.parent.removeChild(this.labelContainer);
         }
+        this.labelContainer.destroy({ children: true });
+        this.labelTextPool = [];
         this.isContainerMounted = false;
     }
 }

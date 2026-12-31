@@ -1777,7 +1777,9 @@ export class ChronosV52SystemIndicator extends CausalTeacherIndicator<
                     isFirstFlipForZone: fl.isFirstFlipForZone,
                     sessionTag: fl.sessionTag,
                     antiPatternFlags: fl.antiPatternFlags,
-                    soundEnabled: true
+                    soundEnabled: true,
+                    timeframe: this.currentInterval || ds.interval || undefined,
+                    paneId: this.paneId
                 });
             }
         }

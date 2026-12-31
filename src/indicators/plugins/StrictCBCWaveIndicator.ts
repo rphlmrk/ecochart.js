@@ -3982,6 +3982,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         const lastBarIdx = ds.length - 1;
         if (lastBarIdx < 0) return;
 
+        const alertTf = this.currentInterval || ds.interval || undefined;
+        const alertPaneId = this.paneId;
+
         const goldenRule = this.getGoldenHighlightRule();
         for (let i = 0; i < this.activeTrades.length; i++) {
             const t = this.activeTrades[i];
@@ -4014,7 +4017,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 microPivotCount: t.microPivotCount,
                 microFlipCount: t.microFlipCount,
                 isGolden: t.setupKind === 'MACRO_SWEEP' && tier !== 'NONE',
-                vcsRatio360: t.vcsRatio360
+                vcsRatio360: t.vcsRatio360,
+                timeframe: alertTf,
+                paneId: alertPaneId
             });
         }
 
@@ -4036,7 +4041,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     waveLabel: n.label,
                     bouncePct: n.failedExtremeBouncePct ?? (n.failedExtremeKind === 'MAC_HL' ? 64 : 67),
                     targetPx: n.failedExtremeTargetPx ?? null,
-                    price: n.price
+                    price: n.price,
+                    timeframe: alertTf,
+                    paneId: alertPaneId
                 });
             }
         }
@@ -4059,7 +4066,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     brokenExtremePx: cb.brokenExtremePx,
                     targetExtremePx: cb.targetExtremePx,
                     pctGolden: cb.pctGolden,
-                    pct24h: cb.pct24h
+                    pct24h: cb.pct24h,
+                    timeframe: alertTf,
+                    paneId: alertPaneId
                 });
             }
         }
@@ -4092,7 +4101,9 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 evKind: n.evKind,
                 wickRevPct: pct,
                 price: n.price,
-                pivotType: n.type
+                pivotType: n.type,
+                timeframe: alertTf,
+                paneId: alertPaneId
             });
         }
     }

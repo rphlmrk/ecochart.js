@@ -979,7 +979,8 @@ export class StrictCBCZigZagIndicator extends CausalTeacherIndicator<
         if (typeof window === 'undefined' || typeof CustomEvent === 'undefined') return;
 
         const sym = this.currentSymbol || 'BTCUSDT';
-        const tf = this.getParam<string>('timeframe', 'Current');
+        const paramTf = this.getParam<string>('timeframe', 'Current');
+        const tf = paramTf === 'Current' ? (this.currentInterval || 'Current') : paramTf;
         const indVersion = 'v1';
 
         const eventId = `MLR1_${sym}_${tf}_${indVersion}_${confirmationTimeMs}_${pivot.time}_${pivot.type}`;
@@ -996,8 +997,10 @@ export class StrictCBCZigZagIndicator extends CausalTeacherIndicator<
         window.dispatchEvent(new CustomEvent('ecochart-alert', {
             detail: {
                 id: this.id,
+                paneId: this.paneId,
+                timeframe: tf,
                 title: `${isHigh ? 'Swing High' : 'Swing Low'} Confirmed [${pivot.label}]`,
-                message: `${sym}: Confirmed ${pivot.label} at $${pivot.price.toFixed(2)}`
+                message: `${sym} (${tf}): Confirmed ${pivot.label} at $${pivot.price.toFixed(2)}`
             }
         }));
 
@@ -1016,7 +1019,7 @@ export class StrictCBCZigZagIndicator extends CausalTeacherIndicator<
         };
 
         window.dispatchEvent(new CustomEvent('ecochart-ml-r1-event', {
-            detail: mlEvent
+            detail: { ...mlEvent, paneId: this.paneId }
         }));
     }
 

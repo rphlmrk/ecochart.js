@@ -9,7 +9,7 @@ const DOW_LABELS = ['S U N', 'M O N', 'T U E', 'W E D', 'T H U', 'F R I', 'S A T
 
 export class PeriodSeparatorIndicator extends BaseIndicator {
     // Zero-GC text pooling for Day of Week labels
-    private labelContainer = new Container();
+    private labelContainer: Container | null = null;
     private labelTextPool: BitmapText[] = [];
     private isContainerMounted = false;
 
@@ -36,7 +36,7 @@ export class PeriodSeparatorIndicator extends BaseIndicator {
 
     public render(r: ChartRenderer, layout: IndicatorLayout, g: Graphics): void {
         if (!this.visible || r.dataStore.length === 0) {
-            this.labelContainer.visible = false;
+            if (this.labelContainer) this.labelContainer.visible = false;
             return;
         }
 
@@ -44,11 +44,17 @@ export class PeriodSeparatorIndicator extends BaseIndicator {
         const tfMs = r.parseIntervalMs(r.currentInterval);
         const isIntraday = tfMs < 24 * 60 * 60 * 1000;
         if (!isIntraday) {
-            this.labelContainer.visible = false;
+            if (this.labelContainer) this.labelContainer.visible = false;
             return;
         }
 
-        if (!this.isContainerMounted) {
+        if (!this.labelContainer) {
+            this.labelContainer = new Container();
+        }
+        if (!this.isContainerMounted || this.labelContainer.parent !== r.app.stage) {
+            if (this.labelContainer.parent) {
+                this.labelContainer.parent.removeChild(this.labelContainer);
+            }
             r.app.stage.addChild(this.labelContainer);
             this.isContainerMounted = true;
         }
@@ -107,7 +113,7 @@ export class PeriodSeparatorIndicator extends BaseIndicator {
                 });
                 textItem.anchor.set(0.5);
                 this.labelTextPool.push(textItem);
-                this.labelContainer.addChild(textItem);
+                this.labelContainer!.addChild(textItem);
             }
 
             textItem.text = text;
@@ -366,10 +372,15 @@ export class PeriodSeparatorIndicator extends BaseIndicator {
     }
 
     public destroy(): void {
-        this.labelContainer.visible = false;
-        if (this.labelContainer.parent) {
-            this.labelContainer.parent.removeChild(this.labelContainer);
+        if (this.labelContainer) {
+            this.labelContainer.visible = false;
+            if (this.labelContainer.parent) {
+                this.labelContainer.parent.removeChild(this.labelContainer);
+            }
+            this.labelContainer.destroy({ children: true });
+            this.labelContainer = null;
         }
+        this.labelTextPool = [];
         this.isContainerMounted = false;
     }
 }

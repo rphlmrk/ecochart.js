@@ -176,7 +176,8 @@ export class StrictCBCPullbackZonesIndicator extends BaseIndicator {
         box?: StrictCBCBox
     ): void {
         const sym = this.currentSymbol || 'BTCUSDT';
-        const key = `${sym}_${kind}_${direction}_${barTime || barIndex}`;
+        const tf = this.currentInterval || this.getParam<string>('timeframe', 'Current');
+        const key = `${sym}_${tf}_${this.paneId || 'global'}_${kind}_${direction}_${barTime || barIndex}`;
         if (this.notifiedBreakouts.has(key)) return;
 
         this.notifiedBreakouts.add(key);
@@ -189,16 +190,20 @@ export class StrictCBCPullbackZonesIndicator extends BaseIndicator {
             window.dispatchEvent(new CustomEvent('ecochart-alert', {
                 detail: {
                     id: this.id,
+                    paneId: this.paneId,
+                    timeframe: tf,
                     title: 'Bearish Flip [Strict CBC]',
-                    message: `${sym}: Strict CBC Bearish Flip at $${price.toFixed(2)} (Closed below Anchor Low)`
+                    message: `${sym} (${tf}): Strict CBC Bearish Flip at $${price.toFixed(2)} (Closed below Anchor Low)`
                 }
             }));
         } else if (kind === 'bull_flip') {
             window.dispatchEvent(new CustomEvent('ecochart-alert', {
                 detail: {
                     id: this.id,
+                    paneId: this.paneId,
+                    timeframe: tf,
                     title: 'Bullish Flip [Strict CBC]',
-                    message: `${sym}: Strict CBC Bullish Flip at $${price.toFixed(2)} (Closed above Anchor High)`
+                    message: `${sym} (${tf}): Strict CBC Bullish Flip at $${price.toFixed(2)} (Closed above Anchor High)`
                 }
             }));
         } else if (kind === 'box_breakout' && box) {
@@ -208,7 +213,9 @@ export class StrictCBCPullbackZonesIndicator extends BaseIndicator {
                 direction,
                 price,
                 box.top,
-                box.bottom
+                box.bottom,
+                tf,
+                this.paneId
             );
         }
     }

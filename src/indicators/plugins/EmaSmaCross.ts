@@ -549,7 +549,9 @@ export class EmaSmaCrossIndicator extends BaseIndicator {
             `SMA (${smaLen})`,
             price,
             soundEnabled,
-            `Fast EMA (${emaLen}) crossed ${dir === 'bull' ? 'ABOVE' : 'BELOW'} Slow SMA (${smaLen}) at $${price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`
+            `Fast EMA (${emaLen}) crossed ${dir === 'bull' ? 'ABOVE' : 'BELOW'} Slow SMA (${smaLen}) at $${price.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })}`,
+            this.currentInterval || ds.interval || undefined,
+            this.paneId
         );
     }
 

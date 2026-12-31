@@ -356,9 +356,12 @@ export class AlertManager {
         direction: 'up' | 'down',
         price: number,
         top: number,
-        bottom: number
+        bottom: number,
+        timeframe?: string,
+        paneId?: string
     ): void {
         const normSymbol = symbol.toUpperCase();
+        const scopeLabel = timeframe ? ` [${timeframe}]` : '';
         const now = Date.now();
 
         // Check if there are user-configured indicator alerts for this symbol
@@ -405,14 +408,14 @@ export class AlertManager {
 
         const triggerEvent: TriggerEvent = {
             id: 'trig_' + now + '_' + Math.random().toString(36).substring(2, 6),
-            alertId: matchingAlerts[0]?.id || `pullback_${boxType}_${now}`,
+            alertId: matchingAlerts[0]?.id || `pullback_${boxType}_${timeframe || 'any'}_${paneId || 'global'}_${now}`,
             symbol: normSymbol,
             targetPrice: direction === 'up' ? top : bottom,
             triggeredPrice: price,
             timestamp: now,
             condition: conditionType as any,
-            name: eventName,
-            note: matchingAlerts[0]?.note || `Exited [${bottom.toFixed(2)} - ${top.toFixed(2)}] box`,
+            name: matchingAlerts[0]?.name || `${eventName}${scopeLabel}`,
+            note: matchingAlerts[0]?.note || `Exited [${bottom.toFixed(2)} - ${top.toFixed(2)}] box${scopeLabel}`,
             boxDetails: {
                 boxType,
                 direction,
@@ -465,13 +468,16 @@ export class AlertManager {
         slowName: string,
         price: number,
         soundEnabled: boolean = true,
-        note?: string
+        note?: string,
+        timeframe?: string,
+        paneId?: string
     ): void {
         const normSymbol = symbol.toUpperCase();
+        const scopeLabel = timeframe ? ` [${timeframe}]` : '';
         const now = Date.now();
         const dirLabel = direction === 'bull' ? 'Golden Cross (Bullish ▲)' : 'Death Cross (Bearish ▼)';
         const conditionType: AlertCondition = direction === 'bull' ? 'ema_sma_bull_cross' : 'ema_sma_bear_cross';
-        const eventName = `${fastName} / ${slowName} ${dirLabel}`;
+        const eventName = `${fastName} / ${slowName} ${dirLabel}${scopeLabel}`;
 
         // Check if there are active user-configured indicator alerts for this symbol
         const matchingAlerts = this.alerts.filter(a => {
@@ -495,7 +501,7 @@ export class AlertManager {
 
         const triggerEvent: TriggerEvent = {
             id: 'trig_' + now + '_' + Math.random().toString(36).substring(2, 6),
-            alertId: matchingAlerts[0]?.id || `cross_${direction}_${now}`,
+            alertId: matchingAlerts[0]?.id || `cross_${direction}_${timeframe || 'any'}_${paneId || 'global'}_${now}`,
             symbol: normSymbol,
             targetPrice: price,
             triggeredPrice: price,
@@ -560,9 +566,12 @@ export class AlertManager {
         readonly antiPatternFlags?: readonly string[];
         readonly soundEnabled?: boolean;
         readonly silent?: boolean;
+        readonly timeframe?: string;
+        readonly paneId?: string;
     }): boolean {
         const normSymbol = (params.symbol || 'SOLUSDT').toUpperCase();
-        const dedupKey = `${normSymbol}::${params.flipId}`;
+        const scope = (params.timeframe || params.paneId || 'default').toLowerCase();
+        const dedupKey = `${normSymbol}::${scope}::${params.flipId}`;
         if (this.triggeredChronosFlipIds.has(dedupKey)) {
             return false;
         }
@@ -657,9 +666,12 @@ export class AlertManager {
         readonly vcsRatio360?: number | null;
         readonly soundEnabled?: boolean;
         readonly silent?: boolean;
+        readonly timeframe?: string;
+        readonly paneId?: string;
     }): boolean {
         const normSymbol = (params.symbol || 'BTCUSDT').toUpperCase();
-        const dedupKey = `${normSymbol}::${params.sweepId}`;
+        const scope = (params.timeframe || params.paneId || 'default').toLowerCase();
+        const dedupKey = `${normSymbol}::${scope}::${params.sweepId}`;
         if (this.triggeredWaveSweepIds.has(dedupKey)) {
             return false;
         }
@@ -752,9 +764,12 @@ export class AlertManager {
         readonly price: number;
         readonly pivotType?: 'high' | 'low';
         readonly silent?: boolean;
+        readonly timeframe?: string;
+        readonly paneId?: string;
     }): boolean {
         const normSymbol = (params.symbol || 'BTCUSDT').toUpperCase();
-        const dedupKey = `${normSymbol}::wick_warn_${params.nodeId}`;
+        const scope = (params.timeframe || params.paneId || 'default').toLowerCase();
+        const dedupKey = `${normSymbol}::${scope}::wick_warn_${params.nodeId}`;
         if (this.triggeredWaveSweepIds.has(dedupKey)) {
             return false;
         }
@@ -813,9 +828,12 @@ export class AlertManager {
         readonly targetPx: number | null;
         readonly price: number;
         readonly silent?: boolean;
+        readonly timeframe?: string;
+        readonly paneId?: string;
     }): boolean {
         const normSymbol = (params.symbol || 'BTCUSDT').toUpperCase();
-        const dedupKey = `${normSymbol}::failed_ext_${params.nodeId}`;
+        const scope = (params.timeframe || params.paneId || 'default').toLowerCase();
+        const dedupKey = `${normSymbol}::${scope}::failed_ext_${params.nodeId}`;
         if (this.triggeredWaveSweepIds.has(dedupKey)) {
             return false;
         }
@@ -880,9 +898,12 @@ export class AlertManager {
         readonly pctGolden: number;
         readonly pct24h: number;
         readonly silent?: boolean;
+        readonly timeframe?: string;
+        readonly paneId?: string;
     }): boolean {
         const normSymbol = (params.symbol || 'BTCUSDT').toUpperCase();
-        const dedupKey = `${normSymbol}::close_brk_${params.id}`;
+        const scope = (params.timeframe || params.paneId || 'default').toLowerCase();
+        const dedupKey = `${normSymbol}::${scope}::close_brk_${params.id}`;
         if (this.triggeredWaveSweepIds.has(dedupKey)) {
             return false;
         }
@@ -936,16 +957,24 @@ export class AlertManager {
     /**
      * Retrieves currently active pullback structure ranges from active chart indicator.
      */
-    public getPullbackStatus(symbol?: string): {
+    public getPullbackStatus(symbol?: string, timeframe?: string): {
         microBox: { top: number; bottom: number } | null;
         macroBox: { top: number; bottom: number } | null;
     } {
         try {
             const wm = (window as any).WorkspaceManager;
-            const charts = wm?.charts || (wm?.getActiveChart ? [wm.getActiveChart()] : []);
+            const active = wm?.getActiveChart?.() || null;
+            const allCharts = Array.isArray(wm?.charts) ? wm.charts : (active ? [active] : []);
+            // Prefer the active pane first so split-view queries resolve to the user's focused pane
+            const charts = active
+                ? [active, ...allCharts.filter((c: any) => c && c !== active)]
+                : allCharts;
+            const normSym = symbol ? symbol.toUpperCase() : null;
+            const normTf = timeframe ? timeframe.toLowerCase() : null;
             for (const chart of charts) {
                 if (!chart) continue;
-                if (symbol && chart.currentSymbol.toUpperCase() !== symbol.toUpperCase()) continue;
+                if (normSym && chart.currentSymbol?.toUpperCase() !== normSym) continue;
+                if (normTf && chart.currentInterval?.toLowerCase() !== normTf) continue;
                 const inds = chart.indicatorManager?.activeIndicators || [];
                 for (const ind of inds) {
                     if (ind.name?.includes('Pullback')) {

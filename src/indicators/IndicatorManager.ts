@@ -6,22 +6,28 @@ import { Graphics } from 'pixi.js';
 export class IndicatorManager {
     public activeIndicators: BaseIndicator[] = [];
 
+    public paneId?: string;
+    public currentInterval?: string;
+
     public addIndicator(indicator: BaseIndicator) {
+        (indicator as any).currentSymbol = this.currentSymbol;
+        indicator.paneId = this.paneId;
+        indicator.currentInterval = this.currentInterval;
         this.activeIndicators.push(indicator);
     }
 
-    public removeIndicator(id: string) {
+    public removeIndicator(id: string, renderer?: ChartRenderer) {
         const ind = this.activeIndicators.find(i => i.id === id);
         if (ind && typeof (ind as any).destroy === 'function') {
-            (ind as any).destroy();
+            (ind as any).destroy(renderer);
         }
         this.activeIndicators = this.activeIndicators.filter(i => i.id !== id);
     }
 
-    public clearAll() {
+    public clearAll(renderer?: ChartRenderer) {
         for (const ind of this.activeIndicators) {
             if (typeof (ind as any).destroy === 'function') {
-                (ind as any).destroy();
+                (ind as any).destroy(renderer);
             }
         }
         this.activeIndicators = [];
@@ -52,8 +58,11 @@ export class IndicatorManager {
     public currentSymbol = 'BTCUSDT';
 
     public update(dataStore: DataStore, isClosed: boolean = true) {
+        const tf = this.currentInterval || dataStore.interval;
         for (const ind of this.activeIndicators) {
             (ind as any).currentSymbol = this.currentSymbol;
+            ind.paneId = this.paneId;
+            ind.currentInterval = tf;
             // ALWAYS calculate the math so it's ready if toggled visible
             ind.update(dataStore, isClosed);
         }

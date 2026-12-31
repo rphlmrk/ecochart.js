@@ -279,14 +279,14 @@ export class CBCFlipIndicator extends BaseIndicator {
                     flip = 1;
                     if (isClosed) {
                         window.dispatchEvent(new CustomEvent('ecochart-alert', {
-                            detail: { id: this.id, title: 'Bulls', message: `${this.name}: Bulls in Control` }
+                            detail: { id: this.id, paneId: this.paneId, timeframe: this.currentInterval, title: 'Bulls', message: `${this.name}: Bulls in Control` }
                         }));
                     }
                 } else if (bearSignal) {
                     flip = -1;
                     if (isClosed) {
                         window.dispatchEvent(new CustomEvent('ecochart-alert', {
-                            detail: { id: this.id, title: 'Bears', message: `${this.name}: Bears in Control` }
+                            detail: { id: this.id, paneId: this.paneId, timeframe: this.currentInterval, title: 'Bears', message: `${this.name}: Bears in Control` }
                         }));
                     }
                 }
@@ -372,12 +372,12 @@ export class CBCFlipIndicator extends BaseIndicator {
                 if (bullSignal) {
                     this.flips[index - 1] = 1;
                     window.dispatchEvent(new CustomEvent('ecochart-alert', {
-                        detail: { id: this.id, title: 'Bulls', message: `${this.name}: Bulls in Control` }
+                        detail: { id: this.id, paneId: this.paneId, timeframe: this.currentInterval, title: 'Bulls', message: `${this.name}: Bulls in Control` }
                     }));
                 } else if (bearSignal) {
                     this.flips[index - 1] = -1;
                     window.dispatchEvent(new CustomEvent('ecochart-alert', {
-                        detail: { id: this.id, title: 'Bears', message: `${this.name}: Bears in Control` }
+                        detail: { id: this.id, paneId: this.paneId, timeframe: this.currentInterval, title: 'Bears', message: `${this.name}: Bears in Control` }
                     }));
                 }
             }
@@ -466,12 +466,12 @@ export class CBCFlipIndicator extends BaseIndicator {
             if (bullSignal) {
                 this.flips[index] = 1;
                 window.dispatchEvent(new CustomEvent('ecochart-alert', {
-                    detail: { id: this.id, title: 'Bulls', message: `${this.name}: Bulls in Control` }
+                    detail: { id: this.id, paneId: this.paneId, timeframe: this.currentInterval, title: 'Bulls', message: `${this.name}: Bulls in Control` }
                 }));
             } else if (bearSignal) {
                 this.flips[index] = -1;
                 window.dispatchEvent(new CustomEvent('ecochart-alert', {
-                    detail: { id: this.id, title: 'Bears', message: `${this.name}: Bears in Control` }
+                    detail: { id: this.id, paneId: this.paneId, timeframe: this.currentInterval, title: 'Bears', message: `${this.name}: Bears in Control` }
                 }));
             }
         }

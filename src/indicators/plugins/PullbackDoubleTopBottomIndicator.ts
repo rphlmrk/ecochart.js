@@ -191,7 +191,8 @@ export class PullbackDoubleTopBottomIndicator extends BaseIndicator {
         const isEnabled = boxType === 'micro' ? this.getParam<boolean>('alertMicroBreakout', true) : this.getParam<boolean>('alertMacroBreakout', true);
         if (!isEnabled) return;
         const sym = this.currentSymbol || 'BTCUSDT';
-        const key = `${sym}_${boxType}_${direction}_${barTime || barIndex}`;
+        const tf = this.currentInterval || this.getParam<string>('timeframe', 'Current');
+        const key = `${sym}_${tf}_${this.paneId || 'global'}_${boxType}_${direction}_${barTime || barIndex}`;
         if (this.notifiedBreakouts.has(key)) return;
 
         this.notifiedBreakouts.add(key);
@@ -199,7 +200,7 @@ export class PullbackDoubleTopBottomIndicator extends BaseIndicator {
             const firstKey = this.notifiedBreakouts.values().next().value;
             if (firstKey) this.notifiedBreakouts.delete(firstKey);
         }
-        alertManager.triggerPullbackBreakout(sym, boxType, direction, price, top, bottom);
+        alertManager.triggerPullbackBreakout(sym, boxType, direction, price, top, bottom, tf, this.paneId);
     }
 
     protected override onParamsUpdated(): void {

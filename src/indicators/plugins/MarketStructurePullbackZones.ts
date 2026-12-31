@@ -146,7 +146,8 @@ export class MarketStructurePullbackZonesIndicator extends BaseIndicator {
         barTime: number
     ): void {
         const sym = this.currentSymbol || 'BTCUSDT';
-        const key = `${sym}_macro_${direction}_${barTime || barIndex}`;
+        const tf = this.currentInterval || this.getParam<string>('timeframe', 'Current');
+        const key = `${sym}_${tf}_${this.paneId || 'global'}_macro_${direction}_${barTime || barIndex}`;
         if (this.notifiedBreakouts.has(key)) return;
 
         this.notifiedBreakouts.add(key);
@@ -155,7 +156,7 @@ export class MarketStructurePullbackZonesIndicator extends BaseIndicator {
             if (firstKey) this.notifiedBreakouts.delete(firstKey);
         }
 
-        alertManager.triggerPullbackBreakout(sym, 'macro', direction, price, top, bottom);
+        alertManager.triggerPullbackBreakout(sym, 'macro', direction, price, top, bottom, tf, this.paneId);
     }
 
     protected override onParamsUpdated(): void {

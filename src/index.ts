@@ -148,6 +148,12 @@ export class EcoChart {
     private watchdogTimer: any = null;                   // <-- ADDED
     public requestRender: () => void = () => { };
 
+    private static nextPaneSeq = 1;
+    public readonly paneId: string;
+    private switchGen = 0;
+    public isPendingRestore = false;
+    private onIndicatorReady: ((e: Event) => void) | null = null;
+    private onKeyDown: ((e: KeyboardEvent) => void) | null = null;
     private lastThemeIsDark: boolean = true;
     private lastWatchdogRecovery = 0;
 
@@ -241,10 +247,14 @@ export class EcoChart {
         this.overlayLayer.className = 'pane-overlay-layer';
         this.container.appendChild(this.overlayLayer);
 
+        this.paneId = `pane_${EcoChart.nextPaneSeq++}`;
         this.dataStore = new DataStore();
         this.renderer = new ChartRenderer(this.dataStore);
         this.network = new BinanceClient(this.dataStore);
         this.indicatorManager = new IndicatorManager();
+        this.indicatorManager.paneId = this.paneId;
+        this.indicatorManager.currentInterval = this.currentInterval;
+        this.indicatorManager.currentSymbol = this.currentSymbol;
         this.drawingManager = new DrawingManager();
         this.renderer.indicatorManager = this.indicatorManager; // Link reference
 
@@ -282,11 +292,15 @@ export class EcoChart {
         });
         this.resizeObserver.observe(this.container);
 
-        // Listen for Web Worker math completions
-        window.addEventListener('ecochart-indicator-ready', () => {
+        // Listen for Web Worker math completions (scoped to this pane when detail.paneId is provided)
+        this.onIndicatorReady = (e: Event) => {
+            if (!this.isRunning) return;
+            const detailPaneId = (e as CustomEvent)?.detail?.paneId;
+            if (detailPaneId && detailPaneId !== this.paneId) return;
             this.renderer.forceNextRender = true;
             this.isDirty = true;
-        });
+        };
+        window.addEventListener('ecochart-indicator-ready', this.onIndicatorReady);
 
         // Initialize the tracking variable
         this.lastThemeIsDark = themeManager.getTheme().isDark;
@@ -526,6 +540,17 @@ export class EcoChart {
 
     public destroy() {
         this.isRunning = false;
+        this.switchGen++;
+
+        // Clean up global listeners to prevent destroyed-pane retention and cross-pane fanout
+        if (this.onIndicatorReady) {
+            window.removeEventListener('ecochart-indicator-ready', this.onIndicatorReady);
+            this.onIndicatorReady = null;
+        }
+        if (this.onKeyDown) {
+            document.removeEventListener('keydown', this.onKeyDown);
+            this.onKeyDown = null;
+        }
 
         // Clean up intervals and observers to allow JS Garbage Collection
         if (this.watchdogTimer) {
@@ -550,6 +575,13 @@ export class EcoChart {
 
         // STOP HTF OVERLAY BEFORE DESTROYING THE RENDERER
         this.stopHtfOverlay(false);
+
+        // Destroy all indicators cleanly while renderer is still alive so GPU meshes/containers detach
+        try {
+            this.indicatorManager.clearAll(this.renderer);
+        } catch (err) {
+            console.warn('Indicator cleanup warning:', err);
+        }
 
         try {
             this.renderer.destroy();
@@ -1684,8 +1716,12 @@ export class EcoChart {
             this.isDirty = true;
         }, { passive: false });
 
-        // Keyboard Delete for Drawings
-        document.addEventListener('keydown', (e) => {
+        // Keyboard Delete for Drawings (bound reference for clean teardown in destroy())
+        if (this.onKeyDown) {
+            document.removeEventListener('keydown', this.onKeyDown);
+        }
+        this.onKeyDown = (e: KeyboardEvent) => {
+            if (!this.isRunning) return;
             if (WorkspaceManager.getActiveChart() !== this) return; // Only process on active pane
             if (e.key === 'Delete' || e.key === 'Backspace') {
                 if (this.drawingManager.selectedDrawing) {
@@ -1696,7 +1732,8 @@ export class EcoChart {
                     WorkspaceManager.triggerAutoSave();
                 }
             }
-        });
+        };
+        document.addEventListener('keydown', this.onKeyDown);
 
         // ==========================================================
         // 📱 MOBILE MULTI-TOUCH ENGINE (Pinch-to-Zoom & Long-Press Crosshair)
@@ -2157,62 +2194,83 @@ export class EcoChart {
     }
 
     public async deserialize(state: SavedPaneState) {
-        this.currentSymbol = state.symbol || 'BTCUSDT';
-        this.currentInterval = state.timeframe || '1m';
+        const myGen = ++this.switchGen;
+        this.isPendingRestore = true;
+        try {
+            this.currentSymbol = state.symbol || 'BTCUSDT';
+            this.currentInterval = state.timeframe || '1m';
+            this.renderer.currentSymbol = this.currentSymbol;
+            this.renderer.currentInterval = this.currentInterval;
+            this.indicatorManager.currentSymbol = this.currentSymbol;
+            this.indicatorManager.currentInterval = this.currentInterval;
+            this.indicatorManager.paneId = this.paneId;
 
-        if (state.candleHtfTimeframe !== undefined) this.candleHtfTimeframe = state.candleHtfTimeframe;
-        if (state.candleHtfCustomMins !== undefined) this.candleHtfCustomMins = state.candleHtfCustomMins;
-        if (state.autoPeekCadence !== undefined) {
-            this.autoPeekCadence = state.autoPeekCadence;
-        } else if (state.autoPeekOnClose !== undefined) {
-            this.autoPeekCadence = state.autoPeekOnClose ? 'htf_close' : 'off';
+            if (state.candleHtfTimeframe !== undefined) this.candleHtfTimeframe = state.candleHtfTimeframe;
+            if (state.candleHtfCustomMins !== undefined) this.candleHtfCustomMins = state.candleHtfCustomMins;
+            if (state.autoPeekCadence !== undefined) {
+                this.autoPeekCadence = state.autoPeekCadence;
+            } else if (state.autoPeekOnClose !== undefined) {
+                this.autoPeekCadence = state.autoPeekOnClose ? 'htf_close' : 'off';
+            }
+            if (state.autoPeekCustomValue !== undefined) this.autoPeekCustomValue = state.autoPeekCustomValue;
+            this.autoPeekOnClose = this.autoPeekCadence !== 'off';
+            if (state.htfOverlayDurationSec !== undefined) this.htfOverlayDurationSec = state.htfOverlayDurationSec;
+            if (state.showHtfWicks !== undefined) this.showHtfWicks = state.showHtfWicks;
+            if (state.htfCandleOpacity !== undefined) this.htfCandleOpacity = state.htfCandleOpacity;
+            if (state.showHtfOverlayHud !== undefined) this.showHtfOverlayHud = state.showHtfOverlayHud;
+
+            await this.drawingManager.loadDrawings(this.currentSymbol);
+            if (!this.isRunning || myGen !== this.switchGen) return;
+
+            this.renderer.chartMode = (state.chartMode as any) || 'candles';
+            const savedAutoScale = state.isAutoScale ?? true;
+            const hasValidSavedBounds =
+                typeof state.minPrice === 'number' &&
+                typeof state.maxPrice === 'number' &&
+                Number.isFinite(state.minPrice) &&
+                Number.isFinite(state.maxPrice) &&
+                state.maxPrice > state.minPrice;
+            if (!savedAutoScale && hasValidSavedBounds) {
+                this.renderer.isAutoScale = false;
+                this.renderer.currentMinPrice = state.minPrice!;
+                this.renderer.currentMaxPrice = state.maxPrice!;
+            } else {
+                this.renderer.isAutoScale = true;
+            }
+
+            this.indicatorManager.clearAll(this.renderer);
+            if (state.indicators) {
+                state.indicators.forEach(indState => {
+                    const ind = IndicatorRegistry.deserialize(indState);
+                    if (ind) this.indicatorManager.addIndicator(ind);
+                });
+            }
+
+            await this.startLiveBinance(this.currentSymbol, this.currentInterval, true, myGen);
+            if (!this.isRunning || myGen !== this.switchGen) return;
+
+            this.updateLegend();
+            this.updateControlsLayout();
+            this.updateHtfOverlayControl();
+        } finally {
+            if (myGen === this.switchGen) {
+                this.isPendingRestore = false;
+            }
         }
-        if (state.autoPeekCustomValue !== undefined) this.autoPeekCustomValue = state.autoPeekCustomValue;
-        this.autoPeekOnClose = this.autoPeekCadence !== 'off';
-        if (state.htfOverlayDurationSec !== undefined) this.htfOverlayDurationSec = state.htfOverlayDurationSec;
-        if (state.showHtfWicks !== undefined) this.showHtfWicks = state.showHtfWicks;
-        if (state.htfCandleOpacity !== undefined) this.htfCandleOpacity = state.htfCandleOpacity;
-        if (state.showHtfOverlayHud !== undefined) this.showHtfOverlayHud = state.showHtfOverlayHud;
-
-        await this.drawingManager.loadDrawings(this.currentSymbol);
-
-        this.renderer.chartMode = (state.chartMode as any) || 'candles';
-        const savedAutoScale = state.isAutoScale ?? true;
-        const hasValidSavedBounds =
-            typeof state.minPrice === 'number' &&
-            typeof state.maxPrice === 'number' &&
-            Number.isFinite(state.minPrice) &&
-            Number.isFinite(state.maxPrice) &&
-            state.maxPrice > state.minPrice;
-        if (!savedAutoScale && hasValidSavedBounds) {
-            this.renderer.isAutoScale = false;
-            this.renderer.currentMinPrice = state.minPrice!;
-            this.renderer.currentMaxPrice = state.maxPrice!;
-        } else {
-            this.renderer.isAutoScale = true;
-        }
-
-        this.indicatorManager.activeIndicators = [];
-        if (state.indicators) {
-            state.indicators.forEach(indState => {
-                const ind = IndicatorRegistry.deserialize(indState);
-                if (ind) this.indicatorManager.addIndicator(ind);
-            });
-        }
-
-        await this.startLiveBinance(this.currentSymbol, this.currentInterval, true);
-        this.updateLegend();
-        this.updateControlsLayout();
-        this.updateHtfOverlayControl();
-        WorkspaceManager.syncSessions();
-        WorkspaceManager.syncSeparators();
-        WorkspaceManager.syncClock();
+        if (!this.isRunning || myGen !== this.switchGen) return;
+        WorkspaceManager.syncSessions(this);
+        WorkspaceManager.syncSeparators(this);
+        WorkspaceManager.syncClock(this);
     }
 
     public async switchTimeframe(newInterval: string) {
+        const myGen = ++this.switchGen;
         this.currentInterval = newInterval;
         this.renderer.currentInterval = newInterval;
         this.renderer.currentSymbol = this.currentSymbol;
+        this.indicatorManager.currentSymbol = this.currentSymbol;
+        this.indicatorManager.currentInterval = newInterval;
+        this.indicatorManager.paneId = this.paneId;
         this.network.disconnect();
         this.dataStore.clear();
         this.indicatorManager.resetAll();
@@ -2220,6 +2278,7 @@ export class EcoChart {
         this.priceAxisRenderer.render();
 
         await this.network.connect(this.currentSymbol, this.currentInterval, (prependedCount = 0, isClosed = true) => {
+            if (!this.isRunning || myGen !== this.switchGen) return;
             if (prependedCount > 0) {
                 if (!this.isLockedToEdge) {
                     const actualSpacing = this.renderer.candleSpacing * this.renderer.zoom;
@@ -2243,21 +2302,27 @@ export class EcoChart {
                 this.renderer.cameraX = maxScroll + 150;
             }
         }, (pct: number) => {
+            if (!this.isRunning || myGen !== this.switchGen) return;
             // ---> NEW ON TICKER CALLBACK <---
             this.currentChangePct = pct;
             if (WorkspaceManager.getActiveChart() === this) {
                 WorkspaceManager.syncTopBar();
             }
         });
+        if (!this.isRunning || myGen !== this.switchGen) return;
         this.jumpToLive();
         this.updateHtfOverlayControl();
         WorkspaceManager.triggerAutoSave();
     }
 
     public async switchSymbol(newSymbol: string) {
+        const myGen = ++this.switchGen;
         this.currentSymbol = newSymbol;
         this.renderer.currentSymbol = newSymbol;
+        this.renderer.currentInterval = this.currentInterval;
         this.indicatorManager.currentSymbol = newSymbol;
+        this.indicatorManager.currentInterval = this.currentInterval;
+        this.indicatorManager.paneId = this.paneId;
         this.drawingManager.loadDrawings(newSymbol); // Load DB drawings!
         this.network.disconnect();
         this.dataStore.clear();
@@ -2266,6 +2331,7 @@ export class EcoChart {
         this.priceAxisRenderer.render();
 
         await this.network.connect(this.currentSymbol, this.currentInterval, (prependedCount = 0, isClosed = true) => {
+            if (!this.isRunning || myGen !== this.switchGen) return;
             if (prependedCount > 0) {
                 if (!this.isLockedToEdge) {
                     const actualSpacing = this.renderer.candleSpacing * this.renderer.zoom;
@@ -2284,29 +2350,36 @@ export class EcoChart {
                 this.renderer.cameraX = maxScroll + 150;
             }
         }, (pct: number) => {
+            if (!this.isRunning || myGen !== this.switchGen) return;
             // ---> NEW ON TICKER CALLBACK <---
             this.currentChangePct = pct;
             if (WorkspaceManager.getActiveChart() === this) {
                 WorkspaceManager.syncTopBar();
             }
         });
+        if (!this.isRunning || myGen !== this.switchGen) return;
         this.jumpToLive();
         this.updateHtfOverlayControl();
         WorkspaceManager.triggerAutoSave();
     }
 
-    public async startLiveBinance(symbol: string, interval: string, skipLoadDrawings = false) {
+    public async startLiveBinance(symbol: string, interval: string, skipLoadDrawings = false, expectedGen?: number) {
+        const myGen = expectedGen ?? ++this.switchGen;
         this.currentSymbol = symbol;
         this.renderer.currentSymbol = symbol;
         this.indicatorManager.currentSymbol = symbol;
+        this.indicatorManager.currentInterval = interval;
+        this.indicatorManager.paneId = this.paneId;
         this.currentInterval = interval;
         this.renderer.currentInterval = interval;
 
         if (!skipLoadDrawings) {
             await this.drawingManager.loadDrawings(symbol);
+            if (!this.isRunning || myGen !== this.switchGen) return;
         }
 
         await this.renderer.init(this.canvas);
+        if (!this.isRunning || myGen !== this.switchGen) return;
 
         // Immediate layout sync so axes render immediately on startup
         const initRect = this.chartCanvas.getBoundingClientRect();
@@ -2317,6 +2390,7 @@ export class EcoChart {
         this.timeAxisRenderer.render();
 
         await this.network.connect(symbol, interval, (prependedCount = 0, isClosed = true) => {
+            if (!this.isRunning || myGen !== this.switchGen) return;
             if (prependedCount > 0) {
                 if (!this.isLockedToEdge) {
                     const actualSpacing = this.renderer.candleSpacing * this.renderer.zoom;
@@ -2341,12 +2415,14 @@ export class EcoChart {
                 this.renderer.cameraX = maxScroll + 150;
             }
         }, (pct: number) => {
+            if (!this.isRunning || myGen !== this.switchGen) return;
             // ---> NEW ON TICKER CALLBACK <---
             this.currentChangePct = pct;
             if (WorkspaceManager.getActiveChart() === this) {
                 WorkspaceManager.syncTopBar();
             }
         });
+        if (!this.isRunning || myGen !== this.switchGen) return;
 
         this.renderer.currentInterval = this.currentInterval;
         const actualSpacing = this.renderer.candleSpacing * this.renderer.zoom;
@@ -2391,11 +2467,11 @@ export class EcoChart {
         let actualDrawCount = 0;
         let lastFpsLog = performance.now();
 
-        // On-screen HUD for mobile & desktop
-        let hud = this.container.querySelector('#engine-hud') as HTMLElement;
+        // On-screen HUD for mobile & desktop (pane-scoped class, no duplicate DOM IDs)
+        let hud = this.container.querySelector('.engine-hud') as HTMLElement;
         if (!hud) {
             hud = document.createElement('div');
-            hud.id = 'engine-hud';
+            hud.className = 'engine-hud';
             hud.style.cssText = 'position: absolute; top: 42px; right: 70px; z-index: 999; background: rgba(0,0,0,0.7); color: #00F5D4; font-family: monospace; font-size: 11px; padding: 2px 6px; border-radius: 4px; pointer-events: none; border: 1px solid rgba(0,245,212,0.3);';
             hud.textContent = 'Paint: 0.0 FPS';
             this.container.appendChild(hud);
@@ -2411,11 +2487,12 @@ export class EcoChart {
             if (elapsed >= frameInterval) {
                 lastFrameTime = now - (elapsed % frameInterval);
 
-                // Live 1-second tick to update session box countdown & world clocks
+                // Live 1-second tick: refresh lightweight axis/clock countdowns ONLY
+                // (avoid unconditionally forcing isHistoricalDirty = true across all panes & heavy indicators)
                 if (now - lastSecTick >= 1000) {
                     lastSecTick = now;
-                    this.renderer.isHistoricalDirty = true;
-                    this.isDirty = true;
+                    this.priceAxisRenderer.updateCountdownOnly();
+                    this.timeAxisRenderer.updateClocksOnly();
                 }
 
                 if (this.isDirty) {
@@ -2516,7 +2593,7 @@ export class WorkspaceManager {
     public static showIndicatorSettingsFn: ((ind: any) => void) | null = null; // <-- Bridge to settings view
 
     public static updateHudVisibility() {
-        document.querySelectorAll('#engine-hud').forEach(el => {
+        document.querySelectorAll('.engine-hud').forEach(el => {
             (el as HTMLElement).style.display = this.showPaintFpsHud ? 'block' : 'none';
         });
     }
@@ -2710,8 +2787,9 @@ export class WorkspaceManager {
         return map[tz] || 'UTC';
     }
 
-    public static syncClock() {
-        this.charts.forEach(c => {
+    public static syncClock(target?: EcoChart) {
+        const targets = target ? [target] : this.charts.filter(c => !c.isPendingRestore);
+        targets.forEach(c => {
             c.renderer.clockConfig = {
                 enabled: this.clockConfig.enabled,
                 primaryTz: this.clockConfig.primaryTz,
@@ -2723,7 +2801,7 @@ export class WorkspaceManager {
         });
     }
 
-    public static syncSessions() {
+    public static syncSessions(target?: EcoChart) {
         this.ensureSessionConfig();
         const sc = this.sessionConfig;
 
@@ -2752,7 +2830,8 @@ export class WorkspaceManager {
             { enabled: sessD.enabled, hours: sessD.hours, ...parseSess(bgD) }
         ];
 
-        this.charts.forEach(c => {
+        const targets = target ? [target] : this.charts.filter(c => !c.isPendingRestore);
+        targets.forEach(c => {
             // 1. Sync GPU Session Mesh (Background Shading & Time Axis highlights)
             c.renderer.sessionConfig = {
                 enabled: sc.enabled,
@@ -2769,8 +2848,7 @@ export class WorkspaceManager {
             const indMgr = c.indicatorManager;
             let activeSessions = indMgr.activeIndicators.find(i => i instanceof MarketSessionsIndicator) as MarketSessionsIndicator | undefined;
             if (!sc.enabled || !sc.showRanges) {
-                if (activeSessions) indMgr.removeIndicator(activeSessions.id);
-                c.renderer.indicatorMainGraphics?.clear();
+                if (activeSessions) indMgr.removeIndicator(activeSessions.id, c.renderer);
             } else {
                 if (!activeSessions) {
                     activeSessions = new MarketSessionsIndicator();
@@ -2845,8 +2923,9 @@ export class WorkspaceManager {
         showFuture: true
     };
 
-    public static syncSeparators() {
-        this.charts.forEach(c => {
+    public static syncSeparators(target?: EcoChart) {
+        const targets = target ? [target] : this.charts.filter(c => !c.isPendingRestore);
+        targets.forEach(c => {
             const ind = c.indicatorManager.activeIndicators.find(i => i instanceof PeriodSeparatorIndicator) as PeriodSeparatorIndicator | undefined;
             if (ind) {
                 ind.visible = this.separatorConfig.enabled;
@@ -3335,6 +3414,7 @@ export class WorkspaceManager {
             const chart = new EcoChart(pane);
 
             if (savedPanes && savedPanes[i]) {
+                chart.isPendingRestore = true;
                 chart.deserialize(savedPanes[i]);
             } else {
                 const cfg = defaultConfigs[i] || defaultConfigs[0];

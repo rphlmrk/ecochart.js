@@ -61,6 +61,8 @@ export abstract class BaseIndicator {
     public params: ParamDef[] = [];
     protected lastCalculatedIdx = -1;
     public revision = 0;
+    public paneId?: string;
+    public currentInterval?: string;
 
     // Core State Machine variables
     public isCalculating = false;

@@ -45,7 +45,7 @@ export class SMAIndicator extends BaseIndicator {
                 this.revision++;
             } finally {
                 this.isCalculating = false;
-                window.dispatchEvent(new Event('ecochart-indicator-ready'));
+                window.dispatchEvent(new CustomEvent('ecochart-indicator-ready', { detail: { paneId: this.paneId } }));
             }
         } else {
             // Live fast-tick sync (no worker needed for 1 bar)
