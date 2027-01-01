@@ -39,7 +39,8 @@ export async function runAllChronosV5VerificationSuites(
                 ['V5.1 Stage B Part 1', async () => (await import('./test/phaseA-v51-mitigation-acceptance')).runPhaseAV51MitigationAcceptanceTests()],
                 ['V5.1 Stage B Part 2', async () => (await import('./test/phaseE-v51-export-acceptance')).runPhaseEV51ExportAcceptanceTests()],
                 ['V5.1 Stage C (Chart)', async () => (await import('./test/phaseC-v5-chart-acceptance')).runPhaseCV5ChartAcceptanceTests()],
-                ['V5.1 Stage D (Integration)', async () => (await import('./test/phaseF-v51-integration-acceptance')).runPhaseFV51IntegrationAcceptanceTests()]
+                ['V5.1 Stage D (Integration)', async () => (await import('./test/phaseF-v51-integration-acceptance')).runPhaseFV51IntegrationAcceptanceTests()],
+                ['V5.1 Phase G (Catalog Companion Split)', async () => (await import('./test/phaseG-catalog-split-export-acceptance')).runPhaseGCatalogSplitExportAcceptanceTests()]
             ] as ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>)
     ]);
     const res = await runSequentialVerificationSuites(suites);
@@ -64,7 +65,8 @@ async function runFastVerificationSuites(
                 ['V5 Phase B', async () => (await import('./test/phaseB-v5-phl-acceptance')).runPhaseBV5PhlAcceptanceTests()],
                 ['V5 Step 3A', async () => (await import('./test/phaseD-v5-pipeline-censoring-acceptance')).runPhaseDV5Step3AAcceptanceTests()],
                 ['V5.1 Stage A', async () => (await import('./test/phaseE-v51-stageA-contract-acceptance')).runPhaseEV51StageAContractAcceptanceTests()],
-                ['V5.1 Stage B Part 1', async () => (await import('./test/phaseA-v51-mitigation-acceptance')).runPhaseAV51MitigationAcceptanceTests()]
+                ['V5.1 Stage B Part 1', async () => (await import('./test/phaseA-v51-mitigation-acceptance')).runPhaseAV51MitigationAcceptanceTests()],
+                ['V5.1 Phase G (Catalog Companion Split)', async () => (await import('./test/phaseG-catalog-split-export-acceptance')).runPhaseGCatalogSplitExportAcceptanceTests()]
             ] as ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>)
     ]);
     const totalStarted = performance.now();

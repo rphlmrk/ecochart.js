@@ -26,17 +26,19 @@ export class AlertManager {
     }
 
     private load(): void {
-        try {
-            const rawAlerts = localStorage.getItem('ecochart_alerts_v1');
-            if (rawAlerts) {
-                this.alerts = JSON.parse(rawAlerts);
+        if (typeof localStorage !== 'undefined') {
+            try {
+                const rawAlerts = localStorage.getItem('ecochart_alerts_v1');
+                if (rawAlerts) {
+                    this.alerts = JSON.parse(rawAlerts);
+                }
+                const rawHistory = localStorage.getItem('ecochart_alert_history_v1');
+                if (rawHistory) {
+                    this.history = JSON.parse(rawHistory);
+                }
+            } catch (e) {
+                console.warn('[AlertManager] Failed to load alerts from storage:', e);
             }
-            const rawHistory = localStorage.getItem('ecochart_alert_history_v1');
-            if (rawHistory) {
-                this.history = JSON.parse(rawHistory);
-            }
-        } catch (e) {
-            console.warn('[AlertManager] Failed to load alerts from storage:', e);
         }
 
         // Seed default educational alerts if empty so the user immediately sees how it works!
@@ -78,17 +80,19 @@ export class AlertManager {
     }
 
     private save(): void {
-        try {
-            localStorage.setItem('ecochart_alerts_v1', JSON.stringify(this.alerts));
-            localStorage.setItem('ecochart_alert_history_v1', JSON.stringify(this.history.slice(0, 100)));
-        } catch (e) {
-            console.warn('[AlertManager] Failed to save alerts:', e);
+        if (typeof localStorage !== 'undefined') {
+            try {
+                localStorage.setItem('ecochart_alerts_v1', JSON.stringify(this.alerts));
+                localStorage.setItem('ecochart_alert_history_v1', JSON.stringify(this.history.slice(0, 100)));
+            } catch (e) {
+                console.warn('[AlertManager] Failed to save alerts:', e);
+            }
         }
         this.notifySubscribers();
     }
 
     public requestNotificationPermission(): void {
-        if ('Notification' in window && Notification.permission === 'default') {
+        if (typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'default') {
             try {
                 Notification.requestPermission().catch(() => {});
             } catch {}
@@ -108,7 +112,9 @@ export class AlertManager {
                 console.error('[AlertManager] Subscriber error:', err);
             }
         }
-        window.dispatchEvent(new CustomEvent('ecochart-alerts-updated'));
+        if (typeof window !== 'undefined' && typeof CustomEvent !== 'undefined') {
+            window.dispatchEvent(new CustomEvent('ecochart-alerts-updated'));
+        }
     }
 
     public getAlerts(): PriceAlert[] {

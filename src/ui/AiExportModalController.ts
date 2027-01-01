@@ -1,4 +1,5 @@
-import { INDICATOR_CATALOG } from '../indicators/IndicatorCatalog';
+import { INDICATOR_CATALOG, type IndicatorCatalogEntry } from '../indicators/IndicatorCatalog';
+import type { CompanionTeacherSelection, CompanionWarmupMode } from '../data/CatalogTeacherStreamRunner';
 import { BackgroundDataMiner } from '../data/BackgroundDataMiner';
 import { TimeframeResampler } from '../data/TimeframeResampler';
 
@@ -38,6 +39,13 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
     const dynamicTeacherContainer = document.getElementById('ai-dynamic-teacher-container');
     const splitSettings = document.getElementById('ai-split-settings');
     const mtfSettings = document.getElementById('ai-export-mtf-row');
+    const companionSection = document.getElementById('ai-companion-teachers-section');
+    const companionList = document.getElementById('ai-companion-teachers-list');
+    const btnCompanionAll = document.getElementById('btn-ai-companion-all');
+    const btnCompanionNone = document.getElementById('btn-ai-companion-none');
+    const syncChartParamsCheck = document.getElementById('check-ai-sync-chart-params') as HTMLInputElement | null;
+    const companionWarmupSelect = document.getElementById('select-ai-companion-warmup') as HTMLSelectElement | null;
+    const companionWarmupRow = document.getElementById('ai-companion-warmup-row');
     const v51PackageSection = document.getElementById('ai-v51-package-section');
     const splitStrategySelect = document.getElementById('select-ai-split-strategy') as HTMLSelectElement | null;
     const splitDateInput = document.getElementById('ai-split-date') as HTMLInputElement | null;
@@ -66,6 +74,143 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
         }
     }
 
+    const findMatchingActiveIndicator = (entry: IndicatorCatalogEntry): any | null => {
+        const activeIndicators: unknown = ctx.getActiveChart()?.indicatorManager?.activeIndicators;
+        if (!Array.isArray(activeIndicators)) return null;
+        let firstMatch: any | null = null;
+        for (const ind of activeIndicators) {
+            if (!ind || typeof ind !== 'object') continue;
+            if (!entry.matches(ind as any)) continue;
+            if ((ind as any).visible !== false) return ind;
+            if (!firstMatch) firstMatch = ind;
+        }
+        return firstMatch;
+    };
+
+    const serializeIndicatorParams = (indicator: any): Readonly<Record<string, unknown>> | undefined => {
+        if (!indicator || !Array.isArray(indicator.params)) return undefined;
+        const out: Record<string, unknown> = {};
+        for (const p of indicator.params) {
+            if (!p || typeof p.id !== 'string') continue;
+            const val = p.value;
+            if (val === null || typeof val === 'string' || typeof val === 'boolean') {
+                out[p.id] = val;
+            } else if (typeof val === 'number' && Number.isFinite(val)) {
+                out[p.id] = val;
+            }
+        }
+        return Object.keys(out).length > 0 ? out : undefined;
+    };
+
+    const companionCheckboxes = new Map<string, HTMLInputElement>();
+    const companionSyncBadges = new Map<string, HTMLSpanElement>();
+    if (companionList) {
+        companionList.replaceChildren();
+        for (const entry of dynamicTeacherEntries) {
+            const label = document.createElement('label');
+            label.style.display = 'flex';
+            label.style.alignItems = 'flex-start';
+            label.style.gap = '6px';
+            label.style.padding = '5px 7px';
+            label.style.borderRadius = '4px';
+            label.style.border = '1px solid var(--chart-grid, #363A45)';
+            label.style.background = 'rgba(19, 23, 34, 0.55)';
+            label.style.cursor = 'pointer';
+            label.style.fontSize = '11px';
+            label.style.color = 'var(--chart-text, #D1D4DC)';
+
+            const input = document.createElement('input');
+            input.type = 'checkbox';
+            input.className = 'ai-companion-teacher-check';
+            input.dataset.teacherType = entry.type;
+            input.value = entry.type;
+            input.style.cursor = 'pointer';
+            input.style.marginTop = '2px';
+            input.style.accentColor = 'var(--chart-accent, #2962FF)';
+            companionCheckboxes.set(entry.type, input);
+
+            const textWrap = document.createElement('span');
+            textWrap.style.display = 'flex';
+            textWrap.style.flexDirection = 'column';
+            textWrap.style.minWidth = '0';
+            textWrap.style.lineHeight = '1.25';
+
+            const nameSpan = document.createElement('span');
+            nameSpan.textContent = entry.name;
+            nameSpan.style.fontWeight = '600';
+            nameSpan.style.whiteSpace = 'nowrap';
+            nameSpan.style.overflow = 'hidden';
+            nameSpan.style.textOverflow = 'ellipsis';
+
+            const metaRow = document.createElement('span');
+            metaRow.style.display = 'flex';
+            metaRow.style.alignItems = 'center';
+            metaRow.style.gap = '4px';
+
+            const typeSpan = document.createElement('span');
+            typeSpan.textContent = entry.type;
+            typeSpan.style.fontSize = '9px';
+            typeSpan.style.fontFamily = 'monospace';
+            typeSpan.style.color = '#787B86';
+
+            const syncBadge = document.createElement('span');
+            syncBadge.textContent = 'chart';
+            syncBadge.style.display = 'none';
+            syncBadge.style.fontSize = '8px';
+            syncBadge.style.fontWeight = '700';
+            syncBadge.style.textTransform = 'uppercase';
+            syncBadge.style.padding = '0 4px';
+            syncBadge.style.borderRadius = '3px';
+            syncBadge.style.color = '#64B5F6';
+            syncBadge.style.background = 'rgba(41, 98, 255, 0.22)';
+            companionSyncBadges.set(entry.type, syncBadge);
+
+            metaRow.appendChild(typeSpan);
+            metaRow.appendChild(syncBadge);
+            textWrap.appendChild(nameSpan);
+            textWrap.appendChild(metaRow);
+            label.appendChild(input);
+            label.appendChild(textWrap);
+            companionList.appendChild(label);
+        }
+    }
+
+    const refreshCompanionSyncBadges = () => {
+        const shouldSync = syncChartParamsCheck?.checked ?? true;
+        for (const entry of dynamicTeacherEntries) {
+            const badge = companionSyncBadges.get(entry.type);
+            if (!badge) continue;
+            badge.style.display = shouldSync && findMatchingActiveIndicator(entry) ? 'inline-block' : 'none';
+        }
+    };
+
+    const getSelectedCompanionTeachers = (): CompanionTeacherSelection[] => {
+        const shouldSync = syncChartParamsCheck?.checked ?? true;
+        const selected: CompanionTeacherSelection[] = [];
+        for (const entry of dynamicTeacherEntries) {
+            const checkbox = companionCheckboxes.get(entry.type);
+            if (!checkbox?.checked) continue;
+            const matched = shouldSync ? findMatchingActiveIndicator(entry) : null;
+            const params = matched ? serializeIndicatorParams(matched) : undefined;
+            selected.push(params ? { type: entry.type, params } : { type: entry.type });
+        }
+        return selected;
+    };
+
+    const getSelectedCompanionWarmupMode = (): CompanionWarmupMode => {
+        return companionWarmupSelect?.value === 'COLD_TEACHER_ISOLATED'
+            ? 'COLD_TEACHER_ISOLATED'
+            : 'WARMED_SUPPRESSED';
+    };
+
+    btnCompanionAll?.addEventListener('click', () => {
+        for (const cb of companionCheckboxes.values()) cb.checked = true;
+    });
+    btnCompanionNone?.addEventListener('click', () => {
+        for (const cb of companionCheckboxes.values()) cb.checked = false;
+    });
+    syncChartParamsCheck?.addEventListener('change', refreshCompanionSyncBadges);
+
     const updateExportModeControls = () => {
         const mode = exportModeSelect?.value ?? 'split';
         const splitMode = mode === 'split';
@@ -74,6 +219,13 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
         if (splitSettings) splitSettings.style.display = splitMode ? 'grid' : 'none';
         if (dynamicTeacherContainer) dynamicTeacherContainer.style.display = dynamicMode ? 'block' : 'none';
         if (mtfSettings) mtfSettings.style.display = dynamicMode ? 'none' : 'flex';
+        if (companionSection) companionSection.style.display = dynamicMode ? 'none' : 'flex';
+        if (companionWarmupRow) {
+            companionWarmupRow.style.opacity = splitMode ? '1' : '0.5';
+        }
+        if (companionWarmupSelect) {
+            companionWarmupSelect.disabled = !splitMode;
+        }
         if (v51PackageSection) v51PackageSection.style.display = dynamicMode ? 'none' : 'block';
         if (splitDateInput) splitDateInput.style.display = splitMode && manualSplit ? 'block' : 'none';
         if (autoSplitNote) autoSplitNote.style.display = splitMode && !manualSplit ? 'block' : 'none';
@@ -86,6 +238,7 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
     exportModeSelect?.addEventListener('change', updateExportModeControls);
     splitStrategySelect?.addEventListener('change', updateExportModeControls);
     updateExportModeControls();
+    refreshCompanionSyncBadges();
 
     // Initialize default dates (today & 30 days prior)
     const nowIso = new Date().toISOString().split('T')[0];
@@ -146,6 +299,7 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
         if (aiSubtitle && activeChart) {
             aiSubtitle.textContent = `${activeChart.currentSymbol} • ${activeChart.currentInterval} • Ground truth signal outcomes & range detection`;
         }
+        refreshCompanionSyncBadges();
         if (modalAiExport && !modalAiExport.open) {
             modalAiExport.showModal();
         }
@@ -231,6 +385,11 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
             (document.getElementById('check-ai-3m5m-mtf') as HTMLInputElement | null)?.checked ?? true;
         const requireContiguous =
             (document.getElementById('check-ai-strict-contiguous') as HTMLInputElement | null)?.checked ?? false;
+        const companionTeachers = exportMode === 'teacher' ? [] : getSelectedCompanionTeachers();
+        const companionWarmupMode = getSelectedCompanionWarmupMode();
+        const companionSuffix = companionTeachers.length > 0
+            ? ` + ${companionTeachers.length} companion teacher${companionTeachers.length === 1 ? '' : 's'}`
+            : '';
         const expectedCandleCount = Math.max(1, Math.ceil(durationMs / intervalMs));
         const expectedEndOpenTimestamp = Math.floor(Date.now() / intervalMs) * intervalMs - intervalMs;
         const expectedStartOpenTimestamp =
@@ -376,7 +535,9 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
                     throw new Error('Split Date must leave at least one candle in Discovery and Holdout.');
                 }
                 const splitTimestampInclusive = rawCandleBuffer[splitIndex * 6];
-                if (loadingTitle) loadingTitle.textContent = 'Streaming V5.1 Discovery + Holdout';
+                if (loadingTitle) {
+                    loadingTitle.textContent = `Streaming V5.1${companionSuffix} (Discovery + Holdout)`;
+                }
                 const { exportV51SplitToFolderOrOpfs } = await import('../data/V51SplitBrowserExporter');
                 const splitResult = await exportV51SplitToFolderOrOpfs({
                     rawCandleBuffer,
@@ -389,18 +550,27 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
                     requirePositiveWarmup: true,
                     rootDirHandle: selectedDirHandle,
                     sourceTimestampBounds: sourceBounds,
+                    companionTeachers: companionTeachers.length > 0 ? companionTeachers : undefined,
+                    companionWarmupMode,
                     signal: exportAbortController.signal,
                     buildTimestamp: Date.now(),
-                    onProgress: onExportProgress
+                    onProgress: (pct, detail) => onExportProgress(
+                        pct,
+                        companionTeachers.length > 0 ? `V5.1${companionSuffix} • ${detail}` : detail
+                    )
                 });
                 if (loadingDetail) {
+                    const compCount = splitResult.result.holdout.companionExport?.manifest.teachers.length ?? 0;
+                    const compNote = compCount > 0 ? ` Companions: ${compCount} (${companionWarmupMode}).` : '';
                     loadingDetail.textContent = splitResult.destinationType === 'opfs'
-                        ? `Folder picker unavailable; Discovery__* & Holdout__* downloaded to browser Downloads (use Chrome/Edge folder picker for sub-folders). Holdout warm-up: ${splitResult.result.warmupCandleCount} candles (${splitResult.result.warmupContract}).`
-                        : `Exported '${splitResult.discoveryFolderName}' & '${splitResult.holdoutFolderName}'. Holdout warm-up: ${splitResult.result.warmupCandleCount} candles (${splitResult.result.warmupContract}).`;
+                        ? `Folder picker unavailable; Discovery__* & Holdout__* downloaded to browser Downloads (use Chrome/Edge folder picker for sub-folders). Holdout warm-up: ${splitResult.result.warmupCandleCount} candles (${splitResult.result.warmupContract}).${compNote}`
+                        : `Exported '${splitResult.discoveryFolderName}' & '${splitResult.holdoutFolderName}'. Holdout warm-up: ${splitResult.result.warmupCandleCount} candles (${splitResult.result.warmupContract}).${compNote}`;
                 }
                 console.info('V5.1 split export complete:', splitResult);
             } else {
-                if (loadingTitle) loadingTitle.textContent = 'Streaming V5.1 Single Folder';
+                if (loadingTitle) {
+                    loadingTitle.textContent = `Streaming V5.1${companionSuffix} Single Folder`;
+                }
                 const { exportV51BrowserToFolderOrOpfs } = await import('../data/StreamingDatasetExporter');
                 const streamResult = await exportV51BrowserToFolderOrOpfs({
                     rawCandleBuffer,
@@ -412,11 +582,18 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
                     requireContiguous,
                     rootDirHandle: selectedDirHandle,
                     sourceTimestampBounds: sourceBounds,
+                    companionTeachers: companionTeachers.length > 0 ? companionTeachers : undefined,
+                    companionWarmupMode,
                     signal: exportAbortController.signal,
-                    onProgress: onExportProgress
+                    onProgress: (pct, detail) => onExportProgress(
+                        pct,
+                        companionTeachers.length > 0 ? `V5.1${companionSuffix} • ${detail}` : detail
+                    )
                 });
                 if (loadingDetail) {
-                    loadingDetail.textContent = `V5.1 exported ${streamResult.telemetry.totalEvents} candidates in ${streamResult.telemetry.durationMs}ms.`;
+                    const compCount = streamResult.companionExport?.manifest.teachers.length ?? 0;
+                    const compNote = compCount > 0 ? ` + ${compCount} companion teacher(s)` : '';
+                    loadingDetail.textContent = `V5.1${compNote} exported ${streamResult.telemetry.totalEvents} candidates in ${streamResult.telemetry.durationMs}ms.`;
                 }
                 console.info('V5.1 single-folder export complete:', streamResult);
             }

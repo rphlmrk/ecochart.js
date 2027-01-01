@@ -719,6 +719,7 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
     readonly folderName: string;
     readonly manifest: DatasetManifest;
     readonly fileChecksums: Readonly<Record<string, string>>;
+    readonly companionExport?: CatalogTeacherStreamResult;
     readonly telemetry: {
         readonly durationMs: number;
         readonly peakHeapMB: number | null;
@@ -909,6 +910,7 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
             folderName,
             manifest: result.manifest,
             fileChecksums: result.fileChecksums,
+            ...(result.companionExport ? { companionExport: result.companionExport } : {}),
             telemetry: {
                 durationMs: Math.round(performance.now() - startPerf),
                 peakHeapMB,
