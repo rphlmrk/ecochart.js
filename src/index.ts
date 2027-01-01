@@ -3893,6 +3893,7 @@ export class WorkspaceManager {
         (window as any).runPhaseAV51MitigationAcceptanceTests = async () => (await import('./test/phaseA-v51-mitigation-acceptance')).runPhaseAV51MitigationAcceptanceTests();
         (window as any).runPhaseEV51ExportAcceptanceTests = async () => (await import('./test/phaseE-v51-export-acceptance')).runPhaseEV51ExportAcceptanceTests();
         (window as any).runPhaseFV51IntegrationAcceptanceTests = async () => (await import('./test/phaseF-v51-integration-acceptance')).runPhaseFV51IntegrationAcceptanceTests();
+        (window as any).runPhaseGCatalogSplitExportAcceptanceTests = async () => (await import('./test/phaseG-catalog-split-export-acceptance')).runPhaseGCatalogSplitExportAcceptanceTests();
         (window as any).runAllChronosV5VerificationSuites = runAllChronosV5VerificationSuites;
         (window as any).runFastVerificationSuites = runFastVerificationSuites;
         (window as any).runChronosV52SystemAcceptanceTests = async () => (await import('./test/chronos-v52-system-acceptance')).runChronosV52SystemAcceptanceTests();

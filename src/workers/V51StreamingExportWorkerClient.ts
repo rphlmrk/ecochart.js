@@ -159,7 +159,11 @@ export async function exportV51ToFolderOrOpfsInWorker(
         const requestedChunkSize = Math.max(256, Math.floor(workerRequest.chunkSizeBytes ?? 2 * 1024 * 1024));
         const boundedWorkerRequest = {
             ...workerRequest,
-            chunkSizeBytes: Math.min(requestedChunkSize, 2 * 1024 * 1024)
+            chunkSizeBytes: Math.min(requestedChunkSize, 2 * 1024 * 1024),
+            companionTeachers: workerRequest.companionTeachers?.map(sel => ({
+                type: sel.type,
+                ...(sel.params ? { params: { ...sel.params } } : {})
+            }))
         };
         const rawBuffer = copyBuffer(rawCandleBuffer);
         const warmupBuffer = warmupCandleBuffer ? copyBuffer(warmupCandleBuffer) : undefined;

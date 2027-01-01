@@ -1,5 +1,5 @@
 import { DataStore } from '../data/DataStore';
-import { exportDynamicTeacherToSinks } from '../data/DynamicTeacherExporter';
+import { assertZeroTierCLeakageRecursive, exportDynamicTeacherToSinks } from '../data/DynamicTeacherExporter';
 import { IncrementalSha256, type StreamingSink } from '../data/StreamingDatasetExporter';
 import type { Graphics } from 'pixi.js';
 import type { ChartRenderer } from '../renderer/ChartRenderer';
@@ -208,42 +208,6 @@ function makeMockRenderer(ds: DataStore): MockRendererSpy {
     };
 }
 
-const QUARANTINE_EXACT_LOWER = new Set(TIER_C_V5_1_QUARANTINE_LIST.map(k => k.toLowerCase()));
-const QUARANTINE_NO_UNDERSCORE = new Set(
-    TIER_C_V5_1_QUARANTINE_LIST.map(k => k.toLowerCase().replace(/_/g, ''))
-);
-
-function assertZeroTierCLeakageRecursive(
-    value: unknown,
-    path: string,
-    seen = new WeakSet<object>()
-): void {
-    if (value === null || typeof value !== 'object') return;
-    const obj = value as object;
-    if (seen.has(obj) || ArrayBuffer.isView(obj)) return;
-    seen.add(obj);
-
-    if (Array.isArray(obj)) {
-        for (let i = 0; i < obj.length; i++) {
-            assertZeroTierCLeakageRecursive(obj[i], `${path}[${i}]`, seen);
-        }
-        return;
-    }
-
-    for (const [key, val] of Object.entries(obj)) {
-        const lower = key.toLowerCase();
-        const stripped = lower.replace(/^tiera_|^v5_/, '');
-        const noUnderscore = lower.replace(/_/g, '');
-        if (
-            QUARANTINE_EXACT_LOWER.has(lower) ||
-            QUARANTINE_EXACT_LOWER.has(stripped) ||
-            QUARANTINE_NO_UNDERSCORE.has(noUnderscore)
-        ) {
-            throw new Error(`Tier-C Leakage Detected at '${path}.${key}'`);
-        }
-        assertZeroTierCLeakageRecursive(val, `${path}.${key}`, seen);
-    }
-}
 
 export interface HtfContractConfig<TConfig> {
     readonly label: string;
@@ -813,6 +777,16 @@ export function verifyTeacherIndicatorContract<TConfig, TState, TTelemetry>(
         assertZeroTierCLeakageRecursive(ind6.getCachedTelemetry(), 'cachedTelemetry');
         assertZeroTierCLeakageRecursive(ind6.getCachedEvents(), 'cachedEvents');
 
+        const spec6 = ind6.getExportSpec();
+        if (spec6.extractEvents) {
+            const byBar: CausalTeacherEvent[][] = Array.from({ length: N }, () => []);
+            for (const ev of run6.events) byBar[ev.confirmationBarIndex].push(ev);
+            for (let i = 0; i < N; i++) {
+                const extracted = spec6.extractEvents(byBar[i], i, candles[i]);
+                assertZeroTierCLeakageRecursive(extracted, `exportSpec.extractEvents[bar=${i}]`);
+            }
+        }
+
         return `Zero matches against ${TIER_C_V5_1_QUARANTINE_LIST.length} quarantined Tier-C keys`;
     });
 
@@ -1109,7 +1083,7 @@ function createCandlesForProfile(
     if (profile.candleProfile === 'chronos') {
         return makeChronosContractCandles(count, startTimeMs, intervalMs);
     }
-    if (profile.candleProfile === 'chronos') {
+    if (profile.candleProfile === 'strength8') {
         return makeStrength8DtfxContractCandles(count, startTimeMs, intervalMs);
     }
     return makeDefaultContractCandles(count, startTimeMs, intervalMs);
@@ -1140,6 +1114,16 @@ async function verifyDynamicTeacherExport(
                 extract: () => 'forbidden'
             }]
         }), `${name} Tier-C export column`);
+
+        if (spec.extractEvents) {
+            const runForScan = indicator.runTeacher(candles, undefined, { baseIntervalMs: intervalMs });
+            const byBar: CausalTeacherEvent[][] = Array.from({ length: candles.length }, () => []);
+            for (const ev of runForScan.events) byBar[ev.confirmationBarIndex].push(ev);
+            for (let i = 0; i < candles.length; i++) {
+                const extracted = spec.extractEvents(byBar[i], i, candles[i]);
+                assertZeroTierCLeakageRecursive(extracted, `exportSpec.extractEvents[bar=${i}]`);
+            }
+        }
 
         const rawCandleBuffer = new Float64Array(candles.length * 6);
         for (let i = 0; i < candles.length; i++) {
@@ -1246,6 +1230,243 @@ function makeProfileOptions(
     };
 }
 
+export async function verifyFullTeacherContract<TConfig, TState, TTelemetry>(
+    options: TeacherContractVerifyOptions<TConfig, TState, TTelemetry>
+): Promise<TeacherContractVerifyResult> {
+    const name = options.name ?? 'CausalTeacherIndicator';
+    const contractResult = verifyTeacherIndicatorContract({
+        ...options,
+        throwOnFailure: false
+    });
+    const indicator = options.createIndicator();
+    try {
+        if (options.nativeParams) indicator.updateParams(options.nativeParams);
+        const makeCandles = options.createCandles ?? makeDefaultContractCandles;
+        const intervalMs = options.baseIntervalMs ?? 60_000;
+        const exportCandles = makeCandles(
+            Math.min(options.barCount ?? 180, 48),
+            Date.UTC(2026, 9, 15, 0, 0, 0),
+            intervalMs
+        );
+        const gate8 = await verifyDynamicTeacherExport(
+            contractResult.name,
+            indicator as CausalTeacherIndicator<unknown, unknown, unknown>,
+            exportCandles,
+            intervalMs
+        );
+        const gateResults = [...contractResult.gateResults, gate8];
+        const passed = gateResults.every(g => g.passed);
+        if (!passed && options.throwOnFailure !== false) {
+            const failedSummary = gateResults
+                .filter(g => !g.passed)
+                .map(g => `${g.gate}: ${g.details}`)
+                .join(' | ');
+            throw new Error(`[TeacherContractFailed:${name}] ${failedSummary}`);
+        }
+        return { name: contractResult.name, passed, gateResults };
+    } finally {
+        indicator.destroy();
+    }
+}
+
+class ExtractEventsTestTeacher extends CausalTeacherIndicator<Record<string, never>, MockTeacherState, MockTeacherTelemetry> {
+    private readonly mode: 'leak_nested' | 'leak_map' | 'filter' | 'expand';
+
+    constructor(mode: 'leak_nested' | 'leak_map' | 'filter' | 'expand') {
+        super(`EXTRACT_EVENTS_${mode.toUpperCase()}`, `ExtractEvents Test (${mode})`);
+        this.mode = mode;
+    }
+
+    public createConfig(): Record<string, never> {
+        return {};
+    }
+
+    public createInitialTeacherState(): MockTeacherState {
+        return { eventCount: 0, lastTimestamp: null };
+    }
+
+    public stepBar(
+        candle: CausalTeacherBar,
+        barIndex: number,
+        prevState: MockTeacherState,
+        _config: Record<string, never>,
+        isDiscontinuity: boolean
+    ): CausalTeacherStepResult<MockTeacherState, MockTeacherTelemetry> {
+        const events: CausalTeacherEvent[] = [];
+        if (barIndex === 2) {
+            if (this.mode === 'filter') {
+                events.push(
+                    {
+                        eventType: 'FIRST_EVENT',
+                        direction: 'bull',
+                        sourceBarIndex: 0,
+                        sourceTimestamp: candle.time - 120_000,
+                        confirmationBarIndex: barIndex,
+                        confirmationTimestamp: candle.time
+                    },
+                    {
+                        eventType: 'SECOND_EVENT',
+                        direction: 'bear',
+                        sourceBarIndex: 1,
+                        sourceTimestamp: candle.time - 60_000,
+                        confirmationBarIndex: barIndex,
+                        confirmationTimestamp: candle.time
+                    }
+                );
+            } else {
+                events.push({
+                    eventType: 'SINGLE_EVENT',
+                    direction: 'bull',
+                    sourceBarIndex: 0,
+                    sourceTimestamp: candle.time - 120_000,
+                    confirmationBarIndex: barIndex,
+                    confirmationTimestamp: candle.time
+                });
+            }
+        }
+        const eventCount = isDiscontinuity ? 0 : prevState.eventCount;
+        return {
+            nextState: { eventCount: eventCount + events.length, lastTimestamp: candle.time },
+            telemetry: { barIndex, timestamp: candle.time, signal: events.length > 0 ? 1 : 0 },
+            events
+        };
+    }
+
+    public render(_renderer: ChartRenderer, _layout: IndicatorLayout, graphics: Graphics): void {
+        if (!this.visible) return;
+        graphics.beginPath();
+        graphics.circle(0, 0, 1);
+        graphics.fill({ color: 0xffffff, alpha: 1 });
+    }
+
+    public override getExportSpec(): CausalTeacherExportSpec<MockTeacherTelemetry> {
+        return {
+            exportId: `EXTRACT_EVENTS_${this.mode.toUpperCase()}`,
+            schemaVersion: '1.0.0',
+            role: 'TELEMETRY_ONLY',
+            columns: [
+                { name: 'bar_index', type: 'number', extract: t => t.barIndex },
+                { name: 'signal', type: 'number', extract: t => t.signal }
+            ],
+            extractEvents: (barEvents, _barIndex) => {
+                if (barEvents.length === 0) return [];
+                if (this.mode === 'leak_nested') {
+                    return [{
+                        eventType: 'LEAKY_EVENT',
+                        nested: { [TIER_C_V5_1_QUARANTINE_LIST[0]]: 123 }
+                    }];
+                }
+                if (this.mode === 'leak_map') {
+                    const m = new Map<string, unknown>([['net_r', 2.0]]);
+                    return [{ eventType: 'LEAKY_MAP_EVENT', details: m }];
+                }
+                if (this.mode === 'filter') {
+                    // Drop FIRST_EVENT (sourceBarIndex=0) and keep only SECOND_EVENT with explicit sourceBarIndex=1
+                    return [{
+                        sourceBarIndex: barEvents[1].sourceBarIndex,
+                        eventType: 'FILTERED_SECOND',
+                        direction: 'bear',
+                        keptFrom: 1
+                    }];
+                }
+                // Expand 1 event into 2 rows: explicit sourceBarIndex on row 0, omitted on row 1 (must fall back to barIndex=2)
+                return [
+                    { sourceBarIndex: 1, eventType: 'EXPANDED_A', direction: 'bull' },
+                    { eventType: 'EXPANDED_B', direction: 'bear' }
+                ];
+            }
+        };
+    }
+}
+
+async function verifyExtractEventsHardening(): Promise<void> {
+    const candles = makeDefaultContractCandles(8, Date.UTC(2026, 9, 15, 0, 0, 0), 60_000);
+    const rawCandleBuffer = new Float64Array(candles.length * 6);
+    for (let i = 0; i < candles.length; i++) {
+        const c = candles[i];
+        rawCandleBuffer.set([c.time, c.open, c.high, c.low, c.close, c.volume], i * 6);
+    }
+
+    // 1. Recursive Tier-C rejection in extractEvents (nested object + Map key) with full rollback
+    for (const leakMode of ['leak_nested', 'leak_map'] as const) {
+        const leaky = new ExtractEventsTestTeacher(leakMode);
+        const mem = makeMemorySink();
+        let threw = false;
+        try {
+            await exportDynamicTeacherToSinks({
+                indicator: leaky,
+                rawCandleBuffer,
+                symbol: 'TESTUSDT',
+                timeframe: '1m',
+                intervalMs: 60_000,
+                sink: mem.sink
+            });
+        } catch (err) {
+            threw = err instanceof Error && err.message.includes('Tier-C Leakage Detected');
+        }
+        assert(threw, `${leakMode}: extractEvents Tier-C leak must throw Tier-C Leakage Detected`);
+        assert(mem.files.size === 0, `${leakMode}: extractEvents Tier-C leak must roll back partial files`);
+        leaky.destroy();
+    }
+
+    // 2. Verify Gate 6 & Gate 8 both catch leaky extractEvents via verifyFullTeacherContract
+    const leakContract = await verifyFullTeacherContract({
+        name: 'EXTRACT_EVENTS_LEAK_GATE_CHECK',
+        createIndicator: () => new ExtractEventsTestTeacher('leak_nested'),
+        barCount: 16,
+        requireRegistryRoundTrip: false,
+        throwOnFailure: false
+    });
+    const gate6 = leakContract.gateResults.find(g => g.gate.startsWith('Gate 6:'));
+    const gate8 = leakContract.gateResults.find(g => g.gate.startsWith('Gate 8:'));
+    assert(gate6 !== undefined && !gate6.passed, 'Gate 6 must fail when extractEvents leaks Tier-C keys');
+    assert(gate8 !== undefined && !gate8.passed, 'Gate 8 must fail when extractEvents leaks Tier-C keys');
+
+    // 3. Cardinality filter: 2 events -> 1 row must NOT inherit barEvents[0] metadata
+    const filterTeacher = new ExtractEventsTestTeacher('filter');
+    const filterMem = makeMemorySink();
+    const filterRes = await exportDynamicTeacherToSinks({
+        indicator: filterTeacher,
+        rawCandleBuffer,
+        symbol: 'TESTUSDT',
+        timeframe: '1m',
+        intervalMs: 60_000,
+        sink: filterMem.sink,
+        buildTimestamp: 1_800_000_000_000
+    });
+    const filterRows = parseCsvDocumentCRLF(
+        new TextDecoder().decode(joinChunks(filterMem.files.get(filterRes.fileNames.events) ?? []))
+    );
+    assert(filterRows.length === 2, `Expected 1 filtered event row + header, got ${filterRows.length}`);
+    assert(filterRows[1][1] === '1', `Filtered row source_bar_index must be 1, got ${filterRows[1][1]}`);
+    assert(filterRows[1][2] === '2', `Filtered row confirmation_bar_index must be 2, got ${filterRows[1][2]}`);
+    assert(filterRows[1][4] === 'FILTERED_SECOND', `Filtered row event_type mismatch: ${filterRows[1][4]}`);
+    assert(filterRows[1][5] === 'bear', `Filtered row direction mismatch: ${filterRows[1][5]}`);
+    filterTeacher.destroy();
+
+    // 4. Cardinality expansion: 1 event -> 2 rows must preserve explicit sourceBarIndex and fallback to barIndex=2
+    const expandTeacher = new ExtractEventsTestTeacher('expand');
+    const expandMem = makeMemorySink();
+    const expandRes = await exportDynamicTeacherToSinks({
+        indicator: expandTeacher,
+        rawCandleBuffer,
+        symbol: 'TESTUSDT',
+        timeframe: '1m',
+        intervalMs: 60_000,
+        sink: expandMem.sink,
+        buildTimestamp: 1_800_000_000_000
+    });
+    const expandRows = parseCsvDocumentCRLF(
+        new TextDecoder().decode(joinChunks(expandMem.files.get(expandRes.fileNames.events) ?? []))
+    );
+    assert(expandRows.length === 3, `Expected 2 expanded event rows + header, got ${expandRows.length}`);
+    assert(expandRows[1][1] === '1' && expandRows[1][4] === 'EXPANDED_A' && expandRows[1][5] === 'bull',
+        `Expanded row 0 mismatch: ${JSON.stringify(expandRows[1])}`);
+    assert(expandRows[2][1] === '2' && expandRows[2][4] === 'EXPANDED_B' && expandRows[2][5] === 'bear',
+        `Expanded row 1 must fall back to barIndex=2 without inheriting barEvents[0]: ${JSON.stringify(expandRows[2])}`);
+    expandTeacher.destroy();
+}
+
 export async function runTeacherContractVerificationTests(): Promise<boolean> {
     console.log('\n======================================================');
     console.log('🧪 Running Catalog-Driven 8-Gate CausalTeacherIndicator Contract Suite');
@@ -1273,24 +1494,8 @@ export async function runTeacherContractVerificationTests(): Promise<boolean> {
         const profiles = entry.contractProfiles ?? [{ name: 'default', expectEvents: false }];
         for (const profile of profiles) {
             const options = makeProfileOptions(entry, profile);
-            const contractResult = verifyTeacherIndicatorContract(options);
-            const indicator = options.createIndicator() as CausalTeacherIndicator<unknown, unknown, unknown>;
-            const candles = createCandlesForProfile(
-                profile,
-                Math.min(options.barCount ?? 180, 48),
-                Date.UTC(2026, 9, 15, 0, 0, 0),
-                options.baseIntervalMs ?? 60_000
-            );
-            const gateResult = await verifyDynamicTeacherExport(
-                contractResult.name,
-                indicator,
-                candles,
-                options.baseIntervalMs ?? 60_000
-            );
-            results.push({
-                ...contractResult,
-                gateResults: [...contractResult.gateResults, gateResult]
-            });
+            const contractResult = await verifyFullTeacherContract(options);
+            results.push(contractResult);
         }
     }
 
@@ -1308,23 +1513,27 @@ export async function runTeacherContractVerificationTests(): Promise<boolean> {
         registryCatalog: mockCatalog,
         requireRegistryRoundTrip: true
     };
-    const mockResult = verifyTeacherIndicatorContract(mockOptions);
+    const mockFullResult = await verifyFullTeacherContract(mockOptions);
     const mockIndicator = mockOptions.createIndicator();
     const mockCandles = makeDefaultContractCandles(48, Date.UTC(2026, 9, 15, 0, 0, 0), 60_000);
     mockIndicator.calculate(toDataStore(mockCandles, '1m'));
     const serializedMock = IndicatorRegistry.serialize(mockIndicator, mockCatalog);
     const restoredMock = IndicatorRegistry.deserialize(serializedMock, mockCatalog);
     assert(restoredMock instanceof PlugAndPlayMockTeacher, 'Plug-and-play mock did not round-trip through registry');
-    const mockGateEight = await verifyDynamicTeacherExport('PLUG_PLAY_MOCK', mockIndicator, mockCandles, 60_000);
+    const calculatedTelemetryCount = mockIndicator.getCachedTelemetry().length;
+    mockIndicator.destroy();
     const chartGate: GateVerificationResult = {
         gate: 'Chart calculate() and catalog registry integration',
-        passed: mockIndicator.getCachedTelemetry().length === mockCandles.length,
-        details: `calculated ${mockIndicator.getCachedTelemetry().length} bars and restored ${serializedMock.type}`
+        passed: calculatedTelemetryCount === mockCandles.length && mockIndicator.getCachedTelemetry().length === 0 && restoredMock instanceof PlugAndPlayMockTeacher,
+        details: `calculated ${calculatedTelemetryCount} bars, destroyed cleanly, and restored ${serializedMock.type}`
     };
+    await verifyExtractEventsHardening();
+    const mockGatesWithoutGate8 = mockFullResult.gateResults.slice(0, -1);
+    const mockGateEight = mockFullResult.gateResults[mockFullResult.gateResults.length - 1];
     results.push({
-        ...mockResult,
+        ...mockFullResult,
         name: 'PLUG_PLAY_MOCK (single catalog entry)',
-        gateResults: [...mockResult.gateResults, chartGate, mockGateEight]
+        gateResults: [...mockGatesWithoutGate8, chartGate, mockGateEight]
     });
 
     let totalPassed = 0;

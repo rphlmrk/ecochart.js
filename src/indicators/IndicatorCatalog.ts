@@ -31,7 +31,7 @@ export interface IndicatorContractProfile {
     }>;
     readonly barCount?: number;
     readonly expectEvents?: boolean;
-    readonly candleProfile?: 'chronos' | 'chronos';
+    readonly candleProfile?: 'chronos' | 'strength8';
 }
 
 export interface IndicatorCatalogEntry {

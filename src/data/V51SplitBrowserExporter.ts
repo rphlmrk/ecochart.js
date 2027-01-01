@@ -1,5 +1,9 @@
 import type { RawSourceTimestampBounds } from '../indicators/mlr1/dataset/ObservationBackbone';
 import { getV51FileNames } from '../indicators/mlr1/pipeline/V5CsvSerializer';
+import type {
+    CompanionTeacherSelection,
+    CompanionWarmupMode
+} from './CatalogTeacherStreamRunner';
 import {
     StreamingDatasetExporter,
     exportV51SplitToSinks,
@@ -24,6 +28,8 @@ export async function exportV51SplitToFolderOrOpfs(params: {
     readonly buildTimestamp?: number;
     readonly onProgress?: (pct: number, detail: string) => void;
     readonly sourceTimestampBounds?: RawSourceTimestampBounds;
+    readonly companionTeachers?: readonly CompanionTeacherSelection[];
+    readonly companionWarmupMode?: CompanionWarmupMode;
     readonly signal?: AbortSignal;
 }): Promise<{
     readonly result: Awaited<ReturnType<typeof exportV51SplitToSinks>>;
@@ -158,6 +164,8 @@ export async function exportV51SplitToFolderOrOpfs(params: {
             buildTimestamp: params.buildTimestamp,
             onProgress: params.onProgress,
             sourceTimestampBounds: params.sourceTimestampBounds,
+            companionTeachers: params.companionTeachers,
+            companionWarmupMode: params.companionWarmupMode,
             signal: params.signal,
             runExport: typeof Worker === 'undefined' ? undefined : exportV51ToFolderOrOpfsInWorker,
             onBeforeCommit: requirePositiveWarmup
@@ -192,12 +200,20 @@ export async function exportV51SplitToFolderOrOpfs(params: {
                 fileNames.representationFileName,
                 fileNames.strategyEventsFileName
             ];
-            const splitTargets: ReadonlyArray<readonly ['Discovery' | 'Holdout', any]> = [
-                ['Discovery', discoveryHandle],
-                ['Holdout', holdoutHandle]
+            const splitTargets: ReadonlyArray<readonly ['Discovery' | 'Holdout', any, readonly string[]]> = [
+                [
+                    'Discovery',
+                    discoveryHandle,
+                    result.discovery.companionExport ? result.discovery.companionExport.fileNames : []
+                ],
+                [
+                    'Holdout',
+                    holdoutHandle,
+                    result.holdout.companionExport ? result.holdout.companionExport.fileNames : []
+                ]
             ];
-            for (const [splitTag, folderHandle] of splitTargets) {
-                for (const name of orderedNames) {
+            for (const [splitTag, folderHandle, companionFiles] of splitTargets) {
+                for (const name of [...orderedNames, ...companionFiles]) {
                     const fileHandle = await folderHandle.getFileHandle(name);
                     const diskFile: File = await fileHandle.getFile();
                     const url = URL.createObjectURL(diskFile);

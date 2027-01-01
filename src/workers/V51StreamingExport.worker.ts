@@ -16,6 +16,12 @@ type StartMessage = {
         readonly chunkSizeBytes?: number;
         readonly yieldIntervalCandles?: number;
         readonly requireFullAudit?: boolean;
+        readonly splitName?: 'single' | 'discovery' | 'holdout';
+        readonly companionTeachers?: readonly {
+            readonly type: string;
+            readonly params?: Readonly<Record<string, unknown>>;
+        }[];
+        readonly companionWarmupMode?: 'COLD_TEACHER_ISOLATED' | 'WARMED_SUPPRESSED';
     };
 };
 

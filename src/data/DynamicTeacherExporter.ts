@@ -12,6 +12,80 @@ import {
 } from '../indicators/CausalTeacherIndicator';
 import { getIndicatorCatalogEntry } from '../indicators/IndicatorCatalog';
 import type { BaseIndicator } from '../indicators/Indicator';
+import { TIER_C_V5_1_QUARANTINE_LIST } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
+
+const QUARANTINE_EXACT_LOWER = new Set(TIER_C_V5_1_QUARANTINE_LIST.map(k => k.toLowerCase()));
+const QUARANTINE_NO_UNDERSCORE = new Set(
+    TIER_C_V5_1_QUARANTINE_LIST.map(k => k.toLowerCase().replace(/_/g, ''))
+);
+
+function isQuarantinedKey(key: string): boolean {
+    const lower = key.toLowerCase();
+    const stripped = lower.replace(/^tiera_|^v5_/, '');
+    const noUnderscore = lower.replace(/_/g, '');
+    return (
+        QUARANTINE_EXACT_LOWER.has(lower) ||
+        QUARANTINE_EXACT_LOWER.has(stripped) ||
+        QUARANTINE_NO_UNDERSCORE.has(noUnderscore)
+    );
+}
+
+export function assertZeroTierCLeakageRecursive(
+    value: unknown,
+    path: string,
+    seen = new WeakSet<object>()
+): void {
+    if (value === null || typeof value !== 'object') return;
+    const obj = value as object;
+    if (seen.has(obj) || ArrayBuffer.isView(obj)) return;
+    seen.add(obj);
+
+    if (Array.isArray(obj)) {
+        for (let i = 0; i < obj.length; i++) {
+            assertZeroTierCLeakageRecursive(obj[i], `${path}[${i}]`, seen);
+        }
+        return;
+    }
+
+    if (obj instanceof Map) {
+        for (const [k, v] of obj.entries()) {
+            if (typeof k === 'string' && isQuarantinedKey(k)) {
+                throw new Error(`Tier-C Leakage Detected at '${path}[${k}]'`);
+            }
+            assertZeroTierCLeakageRecursive(k, `${path}.<key>`, seen);
+            assertZeroTierCLeakageRecursive(v, `${path}[${String(k)}]`, seen);
+        }
+        return;
+    }
+
+    if (obj instanceof Set) {
+        let idx = 0;
+        for (const v of obj.values()) {
+            assertZeroTierCLeakageRecursive(v, `${path}{${idx++}}`, seen);
+        }
+        return;
+    }
+
+    for (const [key, val] of Object.entries(obj)) {
+        if (isQuarantinedKey(key)) {
+            throw new Error(`Tier-C Leakage Detected at '${path}.${key}'`);
+        }
+        assertZeroTierCLeakageRecursive(val, `${path}.${key}`, seen);
+    }
+}
+
+function readValidatedBarIndex(
+    raw: unknown,
+    fallback: number,
+    label: string,
+    barIdx: number
+): number {
+    if (raw === undefined) return fallback;
+    if (typeof raw !== 'number' || !Number.isSafeInteger(raw)) {
+        throw new Error(`Dynamic Teacher Export Error: invalid ${label} (${String(raw)}) at bar ${barIdx}.`);
+    }
+    return raw;
+}
 
 export interface DynamicTeacherExportRequest<TConfig, TState, TTelemetry> {
     readonly indicator: CausalTeacherIndicator<TConfig, TState, TTelemetry> | string;
@@ -235,17 +309,56 @@ async function exportWithTeacher<TConfig, TState, TTelemetry>(
 
             const barEvents = eventsByConfirmationBar[i];
             const extracted = spec.extractEvents?.(barEvents, i, candle);
+            if (extracted !== undefined) {
+                if (!Array.isArray(extracted)) {
+                    throw new Error(`Dynamic Teacher Export Error: extractEvents must return an array at bar ${i}.`);
+                }
+                assertZeroTierCLeakageRecursive(extracted, `extractEvents[bar=${i}]`);
+            }
             const eventRows = extracted ?? barEvents.map(getEventPayload);
+            const isOneToOne = extracted === undefined || eventRows.length === barEvents.length;
             for (let j = 0; j < eventRows.length; j++) {
-                const event = barEvents[j];
                 const payload = eventRows[j];
+                if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) {
+                    throw new Error(`Dynamic Teacher Export Error: extractEvents[${j}] at bar ${i} must be an object.`);
+                }
+                assertZeroTierCLeakageRecursive(payload, `eventPayload[bar=${i}, row=${j}]`);
+                const event = isOneToOne ? barEvents[j] : undefined;
+                const sourceBarIndex = readValidatedBarIndex(
+                    event !== undefined ? event.sourceBarIndex : payload.sourceBarIndex,
+                    i,
+                    'sourceBarIndex',
+                    i
+                );
+                if (sourceBarIndex < 0 || sourceBarIndex > i) {
+                    throw new Error(
+                        `Dynamic Teacher Export Error: sourceBarIndex ${sourceBarIndex} out of bounds [0, ${i}] at bar ${i}.`
+                    );
+                }
+                const confirmationBarIndex = readValidatedBarIndex(
+                    event !== undefined ? event.confirmationBarIndex : payload.confirmationBarIndex,
+                    i,
+                    'confirmationBarIndex',
+                    i
+                );
+                if (confirmationBarIndex !== i) {
+                    throw new Error(
+                        `Dynamic Teacher Export Error: confirmationBarIndex ${confirmationBarIndex} does not match bar ${i}.`
+                    );
+                }
+                const confirmationTimestamp = readValidatedBarIndex(
+                    event !== undefined ? event.confirmationTimestamp : payload.confirmationTimestamp,
+                    candle.time,
+                    'confirmationTimestamp',
+                    i
+                );
                 const row = [
                     String(eventIndex++),
-                    String(event?.sourceBarIndex ?? i),
-                    String(event?.confirmationBarIndex ?? i),
-                    String(event?.confirmationTimestamp ?? candle.time),
-                    String(event?.eventType ?? String(payload.eventType ?? 'TEACHER_EVENT')),
-                    String(event?.direction ?? String(payload.direction ?? '')),
+                    String(sourceBarIndex),
+                    String(confirmationBarIndex),
+                    String(confirmationTimestamp),
+                    String(event !== undefined ? event.eventType : (payload.eventType ?? 'TEACHER_EVENT')),
+                    String(event !== undefined ? (event.direction ?? '') : (payload.direction ?? '')),
                     stableSerializeState(payload)
                 ];
                 eventBatch.push(`${serializeCsvRecord(row)}\r\n`);

@@ -26,6 +26,12 @@ import {
     validateV51ManifestCompatibility,
     type V5ZoneTimeframe
 } from '../indicators/mlr1/pipeline/V5OutcomeContracts';
+import type {
+    CatalogTeacherStreamResult,
+    CompanionSplitName,
+    CompanionTeacherSelection,
+    CompanionWarmupMode
+} from './CatalogTeacherStreamRunner';
 
 const STREAMING_BATCH_ROWS = 500;
 
@@ -270,6 +276,9 @@ export interface V5StreamingExportRequest {
     readonly chunkSizeBytes?: number;
     readonly yieldIntervalCandles?: number;
     readonly requireFullAudit?: boolean;
+    readonly splitName?: CompanionSplitName;
+    readonly companionTeachers?: readonly CompanionTeacherSelection[];
+    readonly companionWarmupMode?: CompanionWarmupMode;
     readonly signal?: AbortSignal;
     readonly onProgress?: (processed: number, total: number) => void;
 }
@@ -293,6 +302,7 @@ export interface V51StreamingExportResult {
     readonly candidateCount: number;
     readonly auditStatus: V5StreamingAuditStatus;
     readonly auditRemarks: readonly string[];
+    readonly companionExport?: CatalogTeacherStreamResult;
 }
 
 export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest): Promise<V51StreamingExportResult> {
@@ -574,7 +584,7 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
         // Manifest is written strictly LAST after all 5 CSVs close, respecting chunkLimit bytes
         const manifestWriter = await mkByteStreamWriter(fileNames.manifestFileName);
         await manifestWriter.writeHeader(manifestJson);
-        await manifestWriter.close();
+        const v51ManifestSha256 = await manifestWriter.close();
 
         let auditStatus: V5StreamingAuditStatus = 'CHECKSUM_AND_MANIFEST_VALIDATED_ONLY';
         let auditRemarks: readonly string[] = Object.freeze([]);
@@ -626,6 +636,34 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
             auditRemarks = res.remarks;
         }
 
+        let companionExport: CatalogTeacherStreamResult | undefined;
+        if (request.companionTeachers && request.companionTeachers.length > 0) {
+            const { runCatalogTeacherStreamExport } = await import('./CatalogTeacherStreamRunner');
+            companionExport = await runCatalogTeacherStreamExport({
+                sink,
+                symbol,
+                timeframe: interval,
+                baseIntervalMs: intervalMs,
+                candleBuffer: rawCandleBuffer,
+                warmupBuffer: request.warmupCandleBuffer,
+                splitName: request.splitName ?? 'single',
+                splitStartTimestamp: startTimestamp,
+                companionTeachers: request.companionTeachers,
+                companionWarmupMode: request.companionWarmupMode ?? 'COLD_TEACHER_ISOLATED',
+                linkedV51ManifestSha256: v51ManifestSha256,
+                chunkSizeBytes: chunkLimit,
+                yieldIntervalCandles: yieldEvery,
+                buildTimestamp: request.buildTimestamp,
+                signal: request.signal,
+                onProgress: (processed, total) => {
+                    request.onProgress?.(processed, total);
+                }
+            });
+            for (const f of companionExport.fileNames) {
+                createdFiles.add(f);
+            }
+        }
+
         request.onProgress?.(totalCandles, totalCandles);
 
         return {
@@ -638,7 +676,8 @@ export async function exportV51ToFolderOrOpfs(request: V5StreamingExportRequest)
             dtfxZoneSummaryCount,
             candidateCount,
             auditStatus,
-            auditRemarks
+            auditRemarks,
+            ...(companionExport ? { companionExport } : {})
         };
     } catch (err) {
         await Promise.allSettled(drainWriters.map(drain => drain()));
@@ -671,6 +710,8 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
     readonly buildTimestamp?: number;
     readonly requireContiguous?: boolean;
     readonly sourceTimestampBounds?: RawSourceTimestampBounds;
+    readonly companionTeachers?: readonly CompanionTeacherSelection[];
+    readonly companionWarmupMode?: CompanionWarmupMode;
     readonly signal?: AbortSignal;
     readonly onProgress?: (pct: number, detail: string) => void;
 }): Promise<{
@@ -796,6 +837,9 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
             requireContiguous: params.requireContiguous,
             sourceTimestampBounds: params.sourceTimestampBounds,
             buildTimestamp: params.buildTimestamp,
+            splitName: 'single',
+            companionTeachers: params.companionTeachers,
+            companionWarmupMode: params.companionWarmupMode,
             signal: params.signal,
             onProgress: (processed: number, total: number) => {
                 updatePeakHeap();
@@ -810,7 +854,8 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
             fileNames.dtfxZoneSummaryFileName,
             fileNames.representationFileName,
             fileNames.strategyEventsFileName,
-            fileNames.manifestFileName
+            fileNames.manifestFileName,
+            ...(result.companionExport ? result.companionExport.fileNames : [])
         ];
 
         if (destinationType === 'directory_picker') {
@@ -834,7 +879,11 @@ export async function exportV51BrowserToFolderOrOpfs(params: {
                 await params.rootDirHandle.removeEntry(stagingDirName, { recursive: true }).catch(() => { });
             }
         } else if (opfsRoot) {
-            for (const name of [fileNames.manifestFileName, ...allFiles.slice(0, 5)]) {
+            const downloadOrder = [
+                fileNames.manifestFileName,
+                ...allFiles.filter(name => name !== fileNames.manifestFileName)
+            ];
+            for (const name of downloadOrder) {
                 const h = await targetDirHandle.getFileHandle(name);
                 const diskFile: File = await h.getFile();
                 const url = URL.createObjectURL(diskFile);
@@ -982,6 +1031,8 @@ export async function exportV51SplitToSinks(params: {
     readonly buildTimestamp?: number;
     readonly onProgress?: (pct: number, detail: string) => void;
     readonly sourceTimestampBounds?: RawSourceTimestampBounds;
+    readonly companionTeachers?: readonly CompanionTeacherSelection[];
+    readonly companionWarmupMode?: CompanionWarmupMode;
     readonly signal?: AbortSignal;
     readonly runExport?: (request: V5StreamingExportRequest) => Promise<V51StreamingExportResult>;
     readonly onBeforeCommit?: (res: {
@@ -1061,12 +1112,16 @@ export async function exportV51SplitToSinks(params: {
     const cleanupErrors: unknown[] = [];
     const cleanupSink = async (
         sink: StreamingSink,
-        names: ReturnType<typeof getV51FileNames>
+        names: ReturnType<typeof getV51FileNames>,
+        extraFiles: readonly string[] = []
     ) => {
-        for (const f of [
+        const filesToDelete = [
+            ...extraFiles.filter(f => f.endsWith('_Manifest.json')),
+            ...extraFiles.filter(f => !f.endsWith('_Manifest.json')),
             names.manifestFileName, names.continuousFileName, names.lifecycleFileName,
             names.dtfxZoneSummaryFileName, names.representationFileName, names.strategyEventsFileName
-        ]) {
+        ];
+        for (const f of filesToDelete) {
             try {
                 await sink.deleteFile!(f);
             } catch (delErr) {
@@ -1090,6 +1145,9 @@ export async function exportV51SplitToSinks(params: {
             requireFullAudit: params.requireFullAudit,
             buildTimestamp: params.buildTimestamp,
             sourceTimestampBounds: params.sourceTimestampBounds,
+            splitName: 'discovery',
+            companionTeachers: params.companionTeachers,
+            companionWarmupMode: 'COLD_TEACHER_ISOLATED',
             signal: params.signal,
             onProgress: (processed, totalProcessed) => {
                 params.onProgress?.(
@@ -1110,6 +1168,9 @@ export async function exportV51SplitToSinks(params: {
             requireFullAudit: params.requireFullAudit,
             buildTimestamp: params.buildTimestamp,
             sourceTimestampBounds: params.sourceTimestampBounds,
+            splitName: 'holdout',
+            companionTeachers: params.companionTeachers,
+            companionWarmupMode: params.companionWarmupMode ?? 'COLD_TEACHER_ISOLATED',
             signal: params.signal,
             onProgress: (processed, totalProcessed) => {
                 params.onProgress?.(
@@ -1134,13 +1195,17 @@ export async function exportV51SplitToSinks(params: {
                 runParallel(holdoutRequest)
             ]);
             params.signal?.removeEventListener('abort', abortParallel);
+            if (discoveryResult.status === 'fulfilled') discovery = discoveryResult.value;
+            if (holdoutResult.status === 'fulfilled') holdout = holdoutResult.value;
             if (discoveryResult.status === 'rejected') throw discoveryResult.reason;
             if (holdoutResult.status === 'rejected') throw holdoutResult.reason;
-            discovery = discoveryResult.value;
-            holdout = holdoutResult.value;
         } else {
             discovery = await exportV51ToFolderOrOpfs(discoveryRequest);
             holdout = await exportV51ToFolderOrOpfs(holdoutRequest);
+        }
+
+        if (!discovery || !holdout) {
+            throw new Error('V5.1 Split Error: Discovery or Holdout export did not return a result.');
         }
 
         if (discovery.manifest.endTimestamp >= holdout.manifest.startTimestamp) {
@@ -1159,9 +1224,13 @@ export async function exportV51SplitToSinks(params: {
             warmupCandleCount: warmupCandles
         });
     } catch (err) {
-        await cleanupSink(params.holdoutSink, fileNames);
+        if (holdout !== null) {
+            await cleanupSink(params.holdoutSink, holdout.fileNames, holdout.companionExport?.fileNames);
+        } else {
+            await cleanupSink(params.holdoutSink, fileNames);
+        }
         if (discovery !== null) {
-            await cleanupSink(params.discoverySink, discovery.fileNames);
+            await cleanupSink(params.discoverySink, discovery.fileNames, discovery.companionExport?.fileNames);
         } else {
             await cleanupSink(params.discoverySink, fileNames);
         }
