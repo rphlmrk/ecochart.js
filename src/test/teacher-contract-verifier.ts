@@ -1467,7 +1467,12 @@ async function verifyExtractEventsHardening(): Promise<void> {
         `Expanded row 1 must fall back to barIndex=2 without inheriting barEvents[0]: ${JSON.stringify(expandRows[2])}`);
     expandTeacher.destroy();
 
-    // 5. Teacher-only catalog contracts accept an explicit null V5.1 link and emit only teacher artifacts
+    // 5. Teacher-only catalog contracts accept an explicit null V5.1 link and emit category metadata with only teacher artifacts
+    const validCategories = new Set(['TECHNICAL', 'USER_TEACHER', 'VISUAL']);
+    for (const entry of INDICATOR_CATALOG) {
+        assert(validCategories.has(entry.category),
+            `Catalog entry '${entry.type}' has invalid category '${String(entry.category)}'`);
+    }
     const catalogMem = makeMemorySink();
     const catalogRes = await runCatalogTeacherStreamExport({
         sink: catalogMem.sink,
@@ -1483,9 +1488,23 @@ async function verifyExtractEventsHardening(): Promise<void> {
     });
     const catalogManifest = JSON.parse(new TextDecoder().decode(
         joinChunks(catalogMem.files.get(catalogRes.manifestFileName) ?? [])
-    )) as { linkedV51ManifestSha256?: string | null };
+    )) as {
+        linkedV51ManifestSha256?: string | null;
+        includedCategories?: readonly string[];
+        includesTechnicalFeatures?: boolean;
+        technicalFeatureConfigVersion?: string | null;
+        teachers?: ReadonlyArray<{ type: string; category: string }>;
+    };
     assert(catalogManifest.linkedV51ManifestSha256 === null,
         'Teacher-only catalog manifest must preserve an explicit null V5.1 link');
+    assert(catalogManifest.includesTechnicalFeatures === false && catalogManifest.technicalFeatureConfigVersion === null,
+        'Default teacher-only catalog manifest must keep technical features disabled');
+    assert(Array.isArray(catalogManifest.includedCategories) &&
+        catalogManifest.includedCategories.length === 1 &&
+        catalogManifest.includedCategories[0] === 'TECHNICAL',
+        `Expected includedCategories=['TECHNICAL'], got ${JSON.stringify(catalogManifest.includedCategories)}`);
+    assert(catalogManifest.teachers?.[0]?.category === 'TECHNICAL',
+        `Expected CVD_PROXY category 'TECHNICAL', got '${String(catalogManifest.teachers?.[0]?.category)}'`);
     assert(catalogRes.fileNames.every(name => name.includes('_TEACHER_') || name.endsWith('_CatalogTeachers_Manifest.json')),
         'Teacher-only catalog runner must emit no V5.1 artifacts');
 }
@@ -1525,6 +1544,8 @@ export async function runTeacherContractVerificationTests(): Promise<boolean> {
     const mockEntry: IndicatorCatalogEntry = {
         type: 'PLUG_PLAY_MOCK',
         name: 'Plug-and-Play Mock Teacher',
+        category: 'USER_TEACHER',
+        exportSource: 'CATALOG_TEACHER',
         showInPicker: true,
         factory: () => new PlugAndPlayMockTeacher(),
         matches: indicator => indicator instanceof PlugAndPlayMockTeacher,

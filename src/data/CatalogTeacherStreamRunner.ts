@@ -11,7 +11,14 @@ import {
     type TeacherExportRole,
     type TeacherTelemetryColumnDef
 } from '../indicators/CausalTeacherIndicator';
-import { getIndicatorCatalogEntry } from '../indicators/IndicatorCatalog';
+import { getIndicatorCatalogEntry, type IndicatorCategory } from '../indicators/IndicatorCatalog';
+import { ML1_CONFIG_D, ML1_CONFIG_D_VERSION } from '../indicators/mlr1/ML1FeatureConfigs';
+import {
+    createInitialML1FeatureStateV6,
+    stepML1FeaturesV6,
+    validateML1ConfigV6
+} from '../indicators/mlr1/ML1FeatureEngine';
+import type { ML1Candle } from '../indicators/mlr1/ML1FeatureTypes';
 import type { BaseIndicator } from '../indicators/Indicator';
 
 const DEFAULT_SLAB_BYTES = 2 * 1024 * 1024;
@@ -44,6 +51,7 @@ export interface CompanionTeacherFileNames {
 export interface CompanionTeacherManifestEntry {
     readonly type: string;
     readonly name: string;
+    readonly category: IndicatorCategory;
     readonly exportId: string;
     readonly schemaVersion: string;
     readonly role: TeacherExportRole;
@@ -62,6 +70,9 @@ export interface CatalogTeachersManifest {
     readonly warmupCandleCount: number;
     readonly linkedV51ManifestSha256: string | null;
     readonly holdoutEventIdPrefix: 'HOLD_' | null;
+    readonly includedCategories: readonly IndicatorCategory[];
+    readonly includesTechnicalFeatures: boolean;
+    readonly technicalFeatureConfigVersion: string | null;
     readonly teachers: readonly CompanionTeacherManifestEntry[];
     readonly fileChecksums: Readonly<Record<string, string>>;
     readonly buildTimestamp: number;
@@ -78,6 +89,7 @@ export interface CatalogTeacherStreamRequest {
     readonly splitStartTimestamp: number;
     readonly companionTeachers: readonly CompanionTeacherSelection[];
     readonly companionWarmupMode?: CompanionWarmupMode;
+    readonly includeTechnicalFeatures?: boolean;
     readonly linkedV51ManifestSha256: string | null;
     readonly chunkSizeBytes?: number;
     readonly yieldIntervalCandles?: number;
@@ -91,6 +103,7 @@ export interface CatalogTeacherStreamResult {
     readonly manifestJson: string;
     readonly manifestFileName: string;
     readonly teacherFiles: readonly CompanionTeacherFileNames[];
+    readonly technicalFileName: string | null;
     readonly fileNames: readonly string[];
     readonly fileChecksums: Readonly<Record<string, string>>;
 }
@@ -105,6 +118,27 @@ function safeFilePart(value: string, label: string): string {
 
 export function getCatalogTeachersManifestFileName(symbol: string, timeframe: string): string {
     return `MLR1_${safeFilePart(symbol, 'symbol')}_${safeFilePart(timeframe, 'timeframe')}_CatalogTeachers_Manifest.json`;
+}
+
+export function getCatalogTechnicalCsvFileName(symbol: string, timeframe: string): string {
+    return `MLR1_${safeFilePart(symbol, 'symbol')}_${safeFilePart(timeframe, 'timeframe')}_TECH_ML1_CONFIG_D_Observations.csv`;
+}
+
+let cachedMl1ConfigDKeys: readonly string[] | null = null;
+function getMl1ConfigDFeatureKeys(): readonly string[] {
+    if (cachedMl1ConfigDKeys) return cachedMl1ConfigDKeys;
+    const probe = stepML1FeaturesV6(
+        { time: 0, open: 100, high: 101, low: 99, close: 100, volume: 100, isSynthetic: false },
+        0,
+        createInitialML1FeatureStateV6(ML1_CONFIG_D),
+        ML1_CONFIG_D
+    );
+    const keys = Object.keys(probe.observation.features).sort();
+    if (keys.length !== 150) {
+        throw new Error(`Catalog Teacher Export Error: expected 150 canonical ML1_CONFIG_D features, got ${keys.length}.`);
+    }
+    cachedMl1ConfigDKeys = Object.freeze(keys);
+    return cachedMl1ConfigDKeys;
 }
 
 export function getCatalogTeacherCsvFileNames(
@@ -362,9 +396,13 @@ export async function runCatalogTeacherStreamExport(
         throw new Error(`Catalog Teacher Export Error: unsupported companionWarmupMode '${String(warmupMode)}'.`);
     }
 
+    const includeTechnicalFeatures = request.includeTechnicalFeatures === true;
     const selections = normalizeSelectedTeachers(request.companionTeachers);
-    if (selections.length === 0) {
-        throw new Error('Catalog Teacher Export Error: companionTeachers must be non-empty.');
+    if (selections.length === 0 && !includeTechnicalFeatures) {
+        throw new Error('Catalog Teacher Export Error: companionTeachers must be non-empty unless includeTechnicalFeatures is true.');
+    }
+    if (includeTechnicalFeatures && timeframe !== '1m') {
+        throw new Error(`Catalog Teacher Export Error: includeTechnicalFeatures (ML1_CONFIG_D, 150 features) requires a 1m timeframe, got '${timeframe}'.`);
     }
 
     const candleCount = candleBuffer.length / 6;
@@ -450,7 +488,7 @@ export async function runCatalogTeacherStreamExport(
     const teacherFiles: CompanionTeacherFileNames[] = [];
     const allFileNames: string[] = [];
 
-    const totalWorkUnits = selections.length * candleCount;
+    const totalWorkUnits = (selections.length + (includeTechnicalFeatures ? 1 : 0)) * candleCount;
     let completedWorkUnits = 0;
 
     try {
@@ -692,6 +730,7 @@ export async function runCatalogTeacherStreamExport(
                 teacherEntries.push(Object.freeze({
                     type: meta.selection.type,
                     name: indicator.name,
+                    category: entry.category,
                     exportId: spec.exportId,
                     schemaVersion: spec.schemaVersion,
                     role: spec.role,
@@ -706,7 +745,135 @@ export async function runCatalogTeacherStreamExport(
             }
         }
 
+        let technicalFileName: string | null = null;
+        if (includeTechnicalFeatures) {
+            assertNotAborted(signal);
+            const featureKeys = getMl1ConfigDFeatureKeys();
+            const techConfig = validateML1ConfigV6({
+                ...ML1_CONFIG_D,
+                symbol,
+                timeframe,
+                expectedIntervalMs: baseIntervalMs,
+                gapDiscontinuityThresholdMs: Math.max(ML1_CONFIG_D.gapDiscontinuityThresholdMs, baseIntervalMs * 5),
+                emaPeriods: [...ML1_CONFIG_D.emaPeriods],
+                atrPeriods: [...ML1_CONFIG_D.atrPeriods],
+                rollingRangePeriods: [...ML1_CONFIG_D.rollingRangePeriods],
+                momentumPeriods: [...ML1_CONFIG_D.momentumPeriods],
+                volumeSmaPeriods: [...ML1_CONFIG_D.volumeSmaPeriods],
+                cciPeriods: [...ML1_CONFIG_D.cciPeriods],
+                volumeCandleSizePeriods: [...ML1_CONFIG_D.volumeCandleSizePeriods],
+                smaPeriods: [...ML1_CONFIG_D.smaPeriods]
+            });
+
+            technicalFileName = getCatalogTechnicalCsvFileName(symbol, timeframe);
+            const techHeader = [
+                'source_timestamp', 'open', 'high', 'low', 'close', 'volume',
+                ...featureKeys,
+                ...featureKeys.map(k => `valid_${k}`)
+            ];
+            const techWriter = await createByteStreamWriter({
+                sink,
+                fileName: technicalFileName,
+                chunkLimit,
+                encoder,
+                openFiles,
+                createdFiles,
+                drainWriters
+            });
+            await techWriter.appendText(`${serializeCsvRecord(techHeader)}\r\n`);
+
+            let techState = createInitialML1FeatureStateV6(techConfig);
+            let techBarIndex = 0;
+
+            if (shouldApplyWarmup && warmupBuffer) {
+                for (let w = 0; w < rawWarmupCount; w++) {
+                    assertNotAborted(signal);
+                    const wc = readCandleAt(warmupBuffer, w);
+                    const mlCandle: ML1Candle = {
+                        time: wc.time,
+                        open: wc.open,
+                        high: wc.high,
+                        low: wc.low,
+                        close: wc.close,
+                        volume: wc.volume,
+                        isSynthetic: false
+                    };
+                    techState = stepML1FeaturesV6(mlCandle, techBarIndex, techState, techConfig).nextState;
+                    techBarIndex++;
+                    if ((w + 1) % yieldEvery === 0) {
+                        await new Promise(resolve => setTimeout(resolve, 0));
+                    }
+                }
+            }
+
+            for (let i = 0; i < candleCount; i++) {
+                assertNotAborted(signal);
+                const candle = readCandleAt(candleBuffer, i);
+                const mlCandle: ML1Candle = {
+                    time: candle.time,
+                    open: candle.open,
+                    high: candle.high,
+                    low: candle.low,
+                    close: candle.close,
+                    volume: candle.volume,
+                    isSynthetic: false
+                };
+                const stepOut = stepML1FeaturesV6(mlCandle, techBarIndex, techState, techConfig);
+                techState = stepOut.nextState;
+
+                if (!shouldApplyWarmup || candle.time >= splitStartTimestamp) {
+                    const row: string[] = [
+                        String(candle.time),
+                        String(candle.open),
+                        String(candle.high),
+                        String(candle.low),
+                        String(candle.close),
+                        String(candle.volume)
+                    ];
+                    for (let k = 0; k < featureKeys.length; k++) {
+                        const key = featureKeys[k];
+                        const value = stepOut.observation.features[key];
+                        if (!Number.isFinite(value)) {
+                            throw new Error(`Catalog Teacher Export Error: non-finite ML1_CONFIG_D feature '${key}' at bar ${techBarIndex}.`);
+                        }
+                        row.push(String(value));
+                    }
+                    for (let k = 0; k < featureKeys.length; k++) {
+                        const key = featureKeys[k];
+                        const valid = stepOut.observation.validity[key];
+                        if (typeof valid !== 'boolean') {
+                            throw new Error(`Catalog Teacher Export Error: non-boolean ML1_CONFIG_D validity '${key}' at bar ${techBarIndex}.`);
+                        }
+                        row.push(String(valid));
+                    }
+                    await techWriter.appendText(`${serializeCsvRecord(row)}\r\n`);
+                }
+
+                techBarIndex++;
+                completedWorkUnits++;
+                if ((i + 1) % yieldEvery === 0) {
+                    request.onProgress?.(
+                        completedWorkUnits,
+                        totalWorkUnits,
+                        `Technical ML1_CONFIG_D: ${i + 1} / ${candleCount} candles`
+                    );
+                    await new Promise(resolve => setTimeout(resolve, 0));
+                }
+            }
+
+            const techSha = await techWriter.close();
+            fileChecksums[technicalFileName] = techSha;
+            allFileNames.push(technicalFileName);
+        }
+
         assertNotAborted(signal);
+
+        const categorySet = new Set<IndicatorCategory>();
+        if (includeTechnicalFeatures) categorySet.add('TECHNICAL');
+        for (const teacher of teacherEntries) {
+            categorySet.add(teacher.category);
+        }
+        const includedCategories = Object.freeze(Array.from(categorySet));
 
         const manifest: CatalogTeachersManifest = Object.freeze({
             symbol,
@@ -716,6 +883,9 @@ export async function runCatalogTeacherStreamExport(
             warmupCandleCount: effectiveWarmupCount,
             linkedV51ManifestSha256,
             holdoutEventIdPrefix: applyHoldoutPrefix ? 'HOLD_' : null,
+            includedCategories,
+            includesTechnicalFeatures: includeTechnicalFeatures,
+            technicalFeatureConfigVersion: includeTechnicalFeatures ? ML1_CONFIG_D_VERSION : null,
             teachers: Object.freeze(teacherEntries),
             fileChecksums: Object.freeze({ ...fileChecksums }),
             buildTimestamp: request.buildTimestamp ?? Date.now()
@@ -736,13 +906,17 @@ export async function runCatalogTeacherStreamExport(
         await manifestWriter.close();
         allFileNames.push(manifestFileName);
 
-        request.onProgress?.(totalWorkUnits, totalWorkUnits, `Companion export complete (${teacherEntries.length} teacher(s))`);
+        const doneSummary = includeTechnicalFeatures
+            ? `Companion export complete (${teacherEntries.length} teacher(s) + ML1_CONFIG_D)`
+            : `Companion export complete (${teacherEntries.length} teacher(s))`;
+        request.onProgress?.(totalWorkUnits, totalWorkUnits, doneSummary);
 
         return Object.freeze({
             manifest,
             manifestJson,
             manifestFileName,
             teacherFiles: Object.freeze(teacherFiles),
+            technicalFileName,
             fileNames: Object.freeze(allFileNames),
             fileChecksums: Object.freeze({ ...fileChecksums })
         });

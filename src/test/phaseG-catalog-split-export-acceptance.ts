@@ -1,6 +1,7 @@
 import {
     getCatalogTeacherCsvFileNames,
     getCatalogTeachersManifestFileName,
+    getCatalogTechnicalCsvFileName,
     runCatalogTeacherStreamExport,
     type CatalogTeachersManifest,
     type CompanionTeacherSelection
@@ -15,8 +16,14 @@ import {
     IncrementalSha256,
     type StreamingSink
 } from '../data/StreamingDatasetExporter';
-import { getIndicatorCatalogEntry } from '../indicators/IndicatorCatalog';
+import { getIndicatorCatalogEntry, INDICATOR_CATALOG } from '../indicators/IndicatorCatalog';
 import { CausalTeacherIndicator } from '../indicators/CausalTeacherIndicator';
+import { ML1_CONFIG_D, ML1_CONFIG_D_VERSION } from '../indicators/mlr1/ML1FeatureConfigs';
+import {
+    createInitialML1FeatureStateV6,
+    stepML1FeaturesV6,
+    validateML1ConfigV6
+} from '../indicators/mlr1/ML1FeatureEngine';
 import { parseCsvDocumentCRLF } from '../indicators/mlr1/pipeline/CsvRecords';
 import { getV51FileNames } from '../indicators/mlr1/pipeline/V5CsvSerializer';
 
@@ -102,18 +109,20 @@ class MemoryBrowserDirectory {
     public readonly directories = new Map<string, MemoryBrowserDirectory>();
     public readonly files = new Map<string, { bytes: Uint8Array }>();
     public readonly name: string;
-    private readonly failHoldoutCvdWrite: boolean;
+    private readonly failHoldoutSubstring: string | null;
 
-    public constructor(name: string, failHoldoutCvdWrite = false) {
+    public constructor(name: string, failHoldoutSubstring: boolean | string = false) {
         this.name = name;
-        this.failHoldoutCvdWrite = failHoldoutCvdWrite;
+        this.failHoldoutSubstring = typeof failHoldoutSubstring === 'string'
+            ? failHoldoutSubstring
+            : (failHoldoutSubstring ? 'TEACHER_CVD_PROXY_Observations.csv' : null);
     }
 
     public async getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<MemoryBrowserDirectory> {
         const existing = this.directories.get(name);
         if (existing) return existing;
         if (!options?.create) throw new DOMException('Missing directory', 'NotFoundError');
-        const created = new MemoryBrowserDirectory(name, this.failHoldoutCvdWrite);
+        const created = new MemoryBrowserDirectory(name, this.failHoldoutSubstring ?? false);
         this.directories.set(name, created);
         return created;
     }
@@ -130,8 +139,8 @@ class MemoryBrowserDirectory {
                 const chunks: Uint8Array[] = [];
                 return {
                     write: async (data: Uint8Array) => {
-                        if (this.failHoldoutCvdWrite && this.name.toLowerCase().includes('holdout') &&
-                            name.includes('TEACHER_CVD_PROXY_Observations.csv')) {
+                        if (this.failHoldoutSubstring !== null && this.name.toLowerCase().includes('holdout') &&
+                            name.includes(this.failHoldoutSubstring)) {
                             throw new Error('Injected teacher-only Holdout failure');
                         }
                         chunks.push(data.slice());
@@ -691,7 +700,172 @@ export async function runPhaseGCatalogSplitExportAcceptanceTests(): Promise<bool
             assert(propagated === rootCause, 'split exporter must throw the first real worker failure, not sibling cancellation');
         });
 
-        console.log(`\nPhase G Acceptance Total: ${passed}/8 passed, 0 failed.\n`);
+        await runTest('9. Category taxonomy, manifest metadata, and teacher split export with ML1_CONFIG_D technical features', async () => {
+            const validCategories = new Set(['TECHNICAL', 'USER_TEACHER', 'VISUAL']);
+            assert(INDICATOR_CATALOG.length === 19, `Expected 19 catalog entries, got ${INDICATOR_CATALOG.length}`);
+            for (const entry of INDICATOR_CATALOG) {
+                assert(validCategories.has(entry.category),
+                    `Catalog entry '${entry.type}' missing valid category: '${String(entry.category)}'`);
+            }
+            const techCount = INDICATOR_CATALOG.filter(e => e.category === 'TECHNICAL').length;
+            const userCount = INDICATOR_CATALOG.filter(e => e.category === 'USER_TEACHER').length;
+            const visualCount = INDICATOR_CATALOG.filter(e => e.category === 'VISUAL').length;
+            assert(techCount === 11 && userCount === 6 && visualCount === 2,
+                `Unexpected category distribution: TECHNICAL=${techCount}, USER_TEACHER=${userCount}, VISUAL=${visualCount}`);
+
+            const candles = makeSynthetic1mCandles(600, startTs);
+            const splitIndex = 419;
+            const holdoutStart = candles[(splitIndex + 1) * 6];
+            const techFileName = getCatalogTechnicalCsvFileName(symbol, interval);
+            const root = new MemoryBrowserDirectory('teacher-tech-root');
+
+            // 9a. Combined teacher split + ML1_CONFIG_D under WARMED_SUPPRESSED
+            const split = await exportCatalogTeachersSplitToFolderOrOpfs({
+                rawCandleBuffer: candles,
+                symbol,
+                interval,
+                intervalMs,
+                splitTimestampInclusive: candles[splitIndex * 6],
+                rootDirHandle: root,
+                discoveryFolderName: 'tech-discovery',
+                holdoutFolderName: 'tech-holdout',
+                maxWarmupCandles: 1050,
+                companionTeachers: [
+                    { type: 'STRICT_CBC_WAVE', params: { timeframe: 'Current', largeCandleSplit: '0.40% (Synth3)' } },
+                    { type: 'CVD_PROXY', params: { displayMode: 'Ratio 20m (-1..+1)', timeframe: 'Current' } }
+                ],
+                companionWarmupMode: 'WARMED_SUPPRESSED',
+                includeTechnicalFeatures: true,
+                buildTimestamp: 1_800_000_000_000
+            });
+
+            const discDir = root.directories.get(split.discoveryFolderName)!;
+            const holdDir = root.directories.get(split.holdoutFolderName)!;
+            assert(discDir.files.size === 6 && holdDir.files.size === 6,
+                `Expected 6 files per split (4 teacher CSVs + 1 tech CSV + 1 manifest), got disc=${discDir.files.size}, hold=${holdDir.files.size}`);
+            assert(split.discovery.technicalFileName === techFileName && split.holdout.technicalFileName === techFileName,
+                'technicalFileName mismatch');
+
+            for (const [dir, manifest] of [
+                [discDir, split.discovery.manifest],
+                [holdDir, split.holdout.manifest]
+            ] as const) {
+                assert(manifest.linkedV51ManifestSha256 === null, 'teacher+tech manifest must keep linkedV51ManifestSha256 === null');
+                assert(manifest.includesTechnicalFeatures === true, 'manifest must mark includesTechnicalFeatures === true');
+                assert(manifest.technicalFeatureConfigVersion === ML1_CONFIG_D_VERSION,
+                    `Expected technicalFeatureConfigVersion=${ML1_CONFIG_D_VERSION}, got ${String(manifest.technicalFeatureConfigVersion)}`);
+                assert(manifest.includedCategories.includes('TECHNICAL') && manifest.includedCategories.includes('USER_TEACHER'),
+                    `Expected both TECHNICAL and USER_TEACHER in includedCategories, got ${JSON.stringify(manifest.includedCategories)}`);
+                const waveMeta = manifest.teachers.find(t => t.type === 'STRICT_CBC_WAVE');
+                const cvdMeta = manifest.teachers.find(t => t.type === 'CVD_PROXY');
+                assert(waveMeta?.category === 'USER_TEACHER', `STRICT_CBC_WAVE category mismatch: ${String(waveMeta?.category)}`);
+                assert(cvdMeta?.category === 'TECHNICAL', `CVD_PROXY category mismatch: ${String(cvdMeta?.category)}`);
+                for (const [fn, expected] of Object.entries(manifest.fileChecksums)) {
+                    assert(sha256HexBytes(dir.files.get(fn)!.bytes) === expected, `${fn}: checksum mismatch`);
+                }
+            }
+
+            // Verify 306 columns (6 OHLCV + 150 features + 150 valid masks), 0 pre-Holdout rows, warmed bar 0 & exact parity
+            const holdTechRows = parseCsvDocumentCRLF(new TextDecoder().decode(holdDir.files.get(techFileName)!.bytes));
+            const header = holdTechRows[0];
+            assert(header.length === 306, `Expected 306 columns in ${techFileName}, got ${header.length}`);
+            assert(holdTechRows.length === 1 + (600 - (splitIndex + 1)),
+                `Expected ${600 - (splitIndex + 1)} Holdout tech rows, got ${holdTechRows.length - 1}`);
+            assert(holdTechRows.slice(1).every(row => Number(row[0]) >= holdoutStart),
+                'Holdout TECH_ML1_CONFIG_D CSV leaked pre-Holdout rows');
+
+            const validAtr14Idx = header.indexOf('valid_ATR_14');
+            const atr14Idx = header.indexOf('ATR_14');
+            const ema200Idx = header.indexOf('EMA_200_Distance');
+            assert(validAtr14Idx >= 0 && atr14Idx >= 0 && ema200Idx >= 0, 'Missing ATR_14/EMA_200 columns in tech CSV');
+            assert(holdTechRows[1][validAtr14Idx] === 'true',
+                `Holdout bar 0 must be warmed (valid_ATR_14 === 'true'), got '${holdTechRows[1][validAtr14Idx]}'`);
+
+            // Direct ML1FeatureEngine parity on Holdout bar 0 using the exact same warmup start
+            const warmupStartIdx = splitIndex + 1 - split.warmupCandleCount;
+            const refCfg = validateML1ConfigV6({
+                ...ML1_CONFIG_D,
+                symbol,
+                timeframe: interval,
+                expectedIntervalMs: intervalMs,
+                gapDiscontinuityThresholdMs: Math.max(ML1_CONFIG_D.gapDiscontinuityThresholdMs, intervalMs * 5),
+                emaPeriods: [...ML1_CONFIG_D.emaPeriods],
+                atrPeriods: [...ML1_CONFIG_D.atrPeriods],
+                rollingRangePeriods: [...ML1_CONFIG_D.rollingRangePeriods],
+                momentumPeriods: [...ML1_CONFIG_D.momentumPeriods],
+                volumeSmaPeriods: [...ML1_CONFIG_D.volumeSmaPeriods],
+                cciPeriods: [...ML1_CONFIG_D.cciPeriods],
+                volumeCandleSizePeriods: [...ML1_CONFIG_D.volumeCandleSizePeriods],
+                smaPeriods: [...ML1_CONFIG_D.smaPeriods]
+            });
+            let refState = createInitialML1FeatureStateV6(refCfg);
+            let refHoldout0 = null;
+            for (let i = warmupStartIdx; i <= splitIndex + 1; i++) {
+                const off = i * 6;
+                const step = stepML1FeaturesV6(
+                    {
+                        time: candles[off], open: candles[off + 1], high: candles[off + 2],
+                        low: candles[off + 3], close: candles[off + 4], volume: candles[off + 5],
+                        isSynthetic: false
+                    },
+                    i - warmupStartIdx,
+                    refState,
+                    refCfg
+                );
+                refState = step.nextState;
+                if (i === splitIndex + 1) refHoldout0 = step.observation;
+            }
+            assert(refHoldout0 !== null, 'Reference ML1FeatureEngine step missing');
+            assert(Number(holdTechRows[1][atr14Idx]) === refHoldout0!.features['ATR_14'],
+                'TECH CSV ATR_14 does not match ML1FeatureEngine warmed parity');
+            assert(Number(holdTechRows[1][ema200Idx]) === refHoldout0!.features['EMA_200_Distance'],
+                'TECH CSV EMA_200_Distance does not match ML1FeatureEngine warmed parity');
+
+            // 9b. Technical-only export (companionTeachers: [], includeTechnicalFeatures: true)
+            const techOnly = await exportCatalogTeachersToFolderOrOpfs({
+                rawCandleBuffer: candles,
+                symbol,
+                interval,
+                intervalMs,
+                rootDirHandle: root,
+                folderName: 'tech-only-single',
+                companionTeachers: [],
+                includeTechnicalFeatures: true,
+                buildTimestamp: 1_800_000_000_000
+            });
+            const techOnlyDir = root.directories.get(techOnly.folderName)!;
+            assert(techOnlyDir.files.size === 2, `Expected 2 files in technical-only export, got ${techOnlyDir.files.size}`);
+            assert(techOnly.result.manifest.includesTechnicalFeatures === true &&
+                techOnly.result.manifest.teachers.length === 0 &&
+                techOnly.result.manifest.includedCategories.length === 1 &&
+                techOnly.result.manifest.includedCategories[0] === 'TECHNICAL',
+                'Technical-only manifest mismatch');
+
+            // 9c. Rollback both split folders if TECH_ML1_CONFIG_D_Observations.csv fails during Holdout
+            const rollbackRoot = new MemoryBrowserDirectory('tech-rollback-root', 'TECH_ML1_CONFIG_D_Observations.csv');
+            let rolledBackWithError = false;
+            try {
+                await exportCatalogTeachersSplitToFolderOrOpfs({
+                    rawCandleBuffer: candles,
+                    symbol,
+                    interval,
+                    intervalMs,
+                    splitTimestampInclusive: candles[splitIndex * 6],
+                    rootDirHandle: rollbackRoot,
+                    discoveryFolderName: 'tech-rb-discovery',
+                    holdoutFolderName: 'tech-rb-holdout',
+                    companionTeachers: [{ type: 'CVD_PROXY' }],
+                    companionWarmupMode: 'WARMED_SUPPRESSED',
+                    includeTechnicalFeatures: true
+                });
+            } catch (error) {
+                rolledBackWithError = error instanceof Error && error.message.includes('Injected teacher-only Holdout failure');
+            }
+            assert(rolledBackWithError, 'Expected injected Holdout TECH write failure to surface');
+            assert(rollbackRoot.directories.size === 0, 'Holdout TECH write failure must roll back both split directories');
+        });
+
+        console.log(`\nPhase G Acceptance Total: ${passed}/9 passed, 0 failed.\n`);
         return true;
     } catch (err) {
         console.error('Phase G Acceptance FAILED:', err);

@@ -34,9 +34,14 @@ export interface IndicatorContractProfile {
     readonly candleProfile?: 'chronos' | 'strength8';
 }
 
+export type IndicatorCategory = 'TECHNICAL' | 'USER_TEACHER' | 'VISUAL';
+export type IndicatorExportSource = 'ML1_CONFIG_D' | 'CATALOG_TEACHER' | 'NONE';
+
 export interface IndicatorCatalogEntry {
     readonly type: string;
     readonly name: string;
+    readonly category: IndicatorCategory;
+    readonly exportSource?: IndicatorExportSource;
     readonly showInPicker: boolean;
     readonly isCausalTeacher?: boolean;
     readonly factory: () => BaseIndicator;
@@ -49,6 +54,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'SMA',
         name: 'SMA',
+        category: 'TECHNICAL',
+        exportSource: 'ML1_CONFIG_D',
         showInPicker: true,
         factory: () => new SMAIndicator(20),
         matches: indicator => indicator instanceof SMAIndicator && !(indicator instanceof EmaSmaCrossIndicator)
@@ -56,6 +63,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'EMA',
         name: 'EMA',
+        category: 'TECHNICAL',
+        exportSource: 'ML1_CONFIG_D',
         showInPicker: true,
         factory: () => new EMAIndicator(20),
         matches: indicator => indicator instanceof EMAIndicator && !(indicator instanceof EmaSmaCrossIndicator)
@@ -63,6 +72,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'EMA_SMA_CROSS',
         name: 'EMA 10 & SMA 30 Cross (Alerts & Shapes)',
+        category: 'TECHNICAL',
+        exportSource: 'NONE',
         showInPicker: true,
         factory: () => new EmaSmaCrossIndicator(10, 30),
         matches: indicator => indicator instanceof EmaSmaCrossIndicator || indicator.id.includes('CROSS')
@@ -70,6 +81,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'VOL',
         name: 'Volume',
+        category: 'TECHNICAL',
+        exportSource: 'ML1_CONFIG_D',
         showInPicker: true,
         factory: () => new VolumeIndicator(),
         matches: indicator => indicator instanceof VolumeIndicator
@@ -77,6 +90,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'EXHAUST',
         name: 'Exhaustion (CCI)',
+        category: 'TECHNICAL',
+        exportSource: 'ML1_CONFIG_D',
         showInPicker: true,
         factory: () => new ExhaustionIndicator(),
         matches: indicator => indicator instanceof ExhaustionIndicator
@@ -84,6 +99,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'VCS_360',
         name: 'Volume Candle Size (360)',
+        category: 'TECHNICAL',
+        exportSource: 'ML1_CONFIG_D',
         showInPicker: true,
         factory: () => new VolumeCandleSizeIndicator(),
         matches: indicator => indicator instanceof VolumeCandleSizeIndicator
@@ -91,6 +108,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'CVD_PROXY',
         name: 'CVD (OHLCV Proxy)',
+        category: 'TECHNICAL',
+        exportSource: 'CATALOG_TEACHER',
         showInPicker: true,
         isCausalTeacher: true,
         factory: () => new CVDIndicator(),
@@ -109,6 +128,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'VAM',
         name: 'Volatility Adjusted Mean (VAM)',
+        category: 'TECHNICAL',
+        exportSource: 'ML1_CONFIG_D',
         showInPicker: true,
         factory: () => new VolatilityAdjustedMeanIndicator(),
         matches: indicator => indicator instanceof VolatilityAdjustedMeanIndicator
@@ -116,6 +137,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'PHL_BOS_MSS',
         name: 'Protected Highs/Lows (BOS/MSS)',
+        category: 'USER_TEACHER',
+        exportSource: 'CATALOG_TEACHER',
         showInPicker: true,
         isCausalTeacher: true,
         factory: () => new ProtectedHighsLowsIndicator(),
@@ -136,6 +159,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'DTFX_STRICTCBC_ZONES',
         name: 'DTFX Algo Zones (StrictCBC)',
+        category: 'USER_TEACHER',
+        exportSource: 'CATALOG_TEACHER',
         showInPicker: true,
         isCausalTeacher: true,
         factory: () => new DTFXStrictCBCIndicator(),
@@ -156,6 +181,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'CHRONOS_V52_SYSTEM',
         name: 'Chronos V5.2 System [5m]',
+        category: 'USER_TEACHER',
+        exportSource: 'CATALOG_TEACHER',
         showInPicker: true,
         isCausalTeacher: true,
         factory: () => new ChronosV52SystemIndicator(),
@@ -171,6 +198,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'HTF_BOX',
         name: 'HTF Box',
+        category: 'TECHNICAL',
+        exportSource: 'NONE',
         showInPicker: true,
         factory: () => new HTFBoxIndicator(60),
         matches: indicator => indicator instanceof HTFBoxIndicator
@@ -178,6 +207,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'HTF_BIAS',
         name: 'HTF Bias',
+        category: 'TECHNICAL',
+        exportSource: 'NONE',
         showInPicker: true,
         factory: () => new HTFBiasIndicator(60),
         matches: indicator => indicator instanceof HTFBiasIndicator
@@ -185,6 +216,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'HTF_PROJ',
         name: 'HTF Projections',
+        category: 'TECHNICAL',
+        exportSource: 'NONE',
         showInPicker: true,
         factory: () => new HTFProjectionsIndicator('Custom', 21),
         matches: indicator => indicator instanceof HTFProjectionsIndicator
@@ -192,6 +225,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'STRICT_CBC_ZIGZAG',
         name: 'Strict CBC ZigZag',
+        category: 'USER_TEACHER',
+        exportSource: 'CATALOG_TEACHER',
         showInPicker: true,
         isCausalTeacher: true,
         factory: () => new StrictCBCZigZagIndicator(),
@@ -217,6 +252,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'STRICT_CBC_WAVE',
         name: 'Strict CBC Wave',
+        category: 'USER_TEACHER',
+        exportSource: 'CATALOG_TEACHER',
         showInPicker: true,
         isCausalTeacher: true,
         factory: () => new StrictCBCWaveIndicator(),
@@ -243,6 +280,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'PERIOD_SEP',
         name: 'Period Separator',
+        category: 'VISUAL',
+        exportSource: 'NONE',
         showInPicker: false,
         factory: () => new PeriodSeparatorIndicator(),
         matches: indicator => indicator instanceof PeriodSeparatorIndicator
@@ -250,6 +289,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'MARKET_SESSIONS',
         name: 'Market Sessions',
+        category: 'VISUAL',
+        exportSource: 'NONE',
         showInPicker: false,
         factory: () => new MarketSessionsIndicator(),
         matches: indicator => indicator instanceof MarketSessionsIndicator,
@@ -258,6 +299,8 @@ export const INDICATOR_CATALOG: readonly IndicatorCatalogEntry[] = Object.freeze
     {
         type: 'TEMPLATE_TEACHER',
         name: 'Template Causal Teacher',
+        category: 'USER_TEACHER',
+        exportSource: 'CATALOG_TEACHER',
         showInPicker: false,
         isCausalTeacher: true,
         factory: () => new TemplateTeacherIndicator(),

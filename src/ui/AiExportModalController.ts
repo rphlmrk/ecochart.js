@@ -66,13 +66,19 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
     btnAiExportClose?.addEventListener('click', () => modalAiExport?.close());
     btnAiExportCancel?.addEventListener('click', () => modalAiExport?.close());
 
-    const dynamicTeacherEntries = INDICATOR_CATALOG.filter(entry => entry.showInPicker && entry.isCausalTeacher === true);
+    const technicalTeacherEntries = INDICATOR_CATALOG.filter(
+        entry => entry.showInPicker && entry.category === 'TECHNICAL' && entry.isCausalTeacher === true && entry.exportSource !== 'NONE'
+    );
+    const userTeacherEntries = INDICATOR_CATALOG.filter(
+        entry => entry.showInPicker && entry.category === 'USER_TEACHER' && entry.isCausalTeacher === true && entry.exportSource !== 'NONE'
+    );
+    const dynamicTeacherEntries = [...technicalTeacherEntries, ...userTeacherEntries];
     if (dynamicTeacherSelect) {
         dynamicTeacherSelect.replaceChildren();
         for (const entry of dynamicTeacherEntries) {
             const option = document.createElement('option');
             option.value = entry.type;
-            option.textContent = entry.name;
+            option.textContent = `${entry.name} [${entry.category === 'TECHNICAL' ? 'Technical' : 'User'}]`;
             dynamicTeacherSelect.appendChild(option);
         }
     }
@@ -107,75 +113,176 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
 
     const companionCheckboxes = new Map<string, HTMLInputElement>();
     const companionSyncBadges = new Map<string, HTMLSpanElement>();
+    let includeTechnicalRow: HTMLLabelElement | null = null;
+    let includeTechnicalCheck: HTMLInputElement | null = null;
+    let technicalSectionEl: HTMLDivElement | null = null;
+
+    const createTeacherCheckboxCard = (entry: IndicatorCatalogEntry): HTMLLabelElement => {
+        const label = document.createElement('label');
+        label.style.display = 'flex';
+        label.style.alignItems = 'flex-start';
+        label.style.gap = '6px';
+        label.style.padding = '5px 7px';
+        label.style.borderRadius = '4px';
+        label.style.border = '1px solid var(--chart-grid, #363A45)';
+        label.style.background = 'rgba(19, 23, 34, 0.55)';
+        label.style.cursor = 'pointer';
+        label.style.fontSize = '11px';
+        label.style.color = 'var(--chart-text, #D1D4DC)';
+
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.className = 'ai-companion-teacher-check';
+        input.dataset.teacherType = entry.type;
+        input.dataset.category = entry.category;
+        input.value = entry.type;
+        input.style.cursor = 'pointer';
+        input.style.marginTop = '2px';
+        input.style.accentColor = 'var(--chart-accent, #2962FF)';
+        companionCheckboxes.set(entry.type, input);
+
+        const textWrap = document.createElement('span');
+        textWrap.style.display = 'flex';
+        textWrap.style.flexDirection = 'column';
+        textWrap.style.minWidth = '0';
+        textWrap.style.lineHeight = '1.25';
+
+        const nameSpan = document.createElement('span');
+        nameSpan.textContent = entry.name;
+        nameSpan.style.fontWeight = '600';
+        nameSpan.style.whiteSpace = 'nowrap';
+        nameSpan.style.overflow = 'hidden';
+        nameSpan.style.textOverflow = 'ellipsis';
+
+        const metaRow = document.createElement('span');
+        metaRow.style.display = 'flex';
+        metaRow.style.alignItems = 'center';
+        metaRow.style.gap = '4px';
+
+        const typeSpan = document.createElement('span');
+        typeSpan.textContent = entry.type;
+        typeSpan.style.fontSize = '9px';
+        typeSpan.style.fontFamily = 'monospace';
+        typeSpan.style.color = '#787B86';
+
+        const syncBadge = document.createElement('span');
+        syncBadge.textContent = 'chart';
+        syncBadge.style.display = 'none';
+        syncBadge.style.fontSize = '8px';
+        syncBadge.style.fontWeight = '700';
+        syncBadge.style.textTransform = 'uppercase';
+        syncBadge.style.padding = '0 4px';
+        syncBadge.style.borderRadius = '3px';
+        syncBadge.style.color = '#64B5F6';
+        syncBadge.style.background = 'rgba(41, 98, 255, 0.22)';
+        companionSyncBadges.set(entry.type, syncBadge);
+
+        metaRow.appendChild(typeSpan);
+        metaRow.appendChild(syncBadge);
+        textWrap.appendChild(nameSpan);
+        textWrap.appendChild(metaRow);
+        label.appendChild(input);
+        label.appendChild(textWrap);
+        return label;
+    };
+
     if (companionList) {
         companionList.replaceChildren();
-        for (const entry of dynamicTeacherEntries) {
-            const label = document.createElement('label');
-            label.style.display = 'flex';
-            label.style.alignItems = 'flex-start';
-            label.style.gap = '6px';
-            label.style.padding = '5px 7px';
-            label.style.borderRadius = '4px';
-            label.style.border = '1px solid var(--chart-grid, #363A45)';
-            label.style.background = 'rgba(19, 23, 34, 0.55)';
-            label.style.cursor = 'pointer';
-            label.style.fontSize = '11px';
-            label.style.color = 'var(--chart-text, #D1D4DC)';
 
-            const input = document.createElement('input');
-            input.type = 'checkbox';
-            input.className = 'ai-companion-teacher-check';
-            input.dataset.teacherType = entry.type;
-            input.value = entry.type;
-            input.style.cursor = 'pointer';
-            input.style.marginTop = '2px';
-            input.style.accentColor = 'var(--chart-accent, #2962FF)';
-            companionCheckboxes.set(entry.type, input);
+        // Subsection 1: Technical Indicators (ML1_CONFIG_D toggle + Technical Causal Teachers)
+        technicalSectionEl = document.createElement('div');
+        technicalSectionEl.id = 'ai-tech-indicators-section';
+        technicalSectionEl.style.display = 'flex';
+        technicalSectionEl.style.flexDirection = 'column';
+        technicalSectionEl.style.gap = '5px';
 
-            const textWrap = document.createElement('span');
-            textWrap.style.display = 'flex';
-            textWrap.style.flexDirection = 'column';
-            textWrap.style.minWidth = '0';
-            textWrap.style.lineHeight = '1.25';
+        const techHeader = document.createElement('div');
+        techHeader.textContent = 'Technical Indicators';
+        techHeader.style.fontSize = '9px';
+        techHeader.style.fontWeight = '700';
+        techHeader.style.color = '#8A93A5';
+        techHeader.style.textTransform = 'uppercase';
+        techHeader.style.letterSpacing = '0.4px';
+        technicalSectionEl.appendChild(techHeader);
 
-            const nameSpan = document.createElement('span');
-            nameSpan.textContent = entry.name;
-            nameSpan.style.fontWeight = '600';
-            nameSpan.style.whiteSpace = 'nowrap';
-            nameSpan.style.overflow = 'hidden';
-            nameSpan.style.textOverflow = 'ellipsis';
+        includeTechnicalRow = document.createElement('label');
+        includeTechnicalRow.id = 'ai-include-technical-ml1-row';
+        includeTechnicalRow.style.display = 'none';
+        includeTechnicalRow.style.alignItems = 'flex-start';
+        includeTechnicalRow.style.gap = '6px';
+        includeTechnicalRow.style.padding = '6px 8px';
+        includeTechnicalRow.style.borderRadius = '4px';
+        includeTechnicalRow.style.border = '1px solid rgba(41, 98, 255, 0.45)';
+        includeTechnicalRow.style.background = 'rgba(41, 98, 255, 0.12)';
+        includeTechnicalRow.style.cursor = 'pointer';
+        includeTechnicalRow.style.fontSize = '11px';
+        includeTechnicalRow.style.color = 'var(--chart-text, #D1D4DC)';
 
-            const metaRow = document.createElement('span');
-            metaRow.style.display = 'flex';
-            metaRow.style.alignItems = 'center';
-            metaRow.style.gap = '4px';
+        includeTechnicalCheck = document.createElement('input');
+        includeTechnicalCheck.type = 'checkbox';
+        includeTechnicalCheck.id = 'check-ai-include-technical-ml1';
+        includeTechnicalCheck.checked = false;
+        includeTechnicalCheck.style.cursor = 'pointer';
+        includeTechnicalCheck.style.marginTop = '2px';
+        includeTechnicalCheck.style.accentColor = 'var(--chart-accent, #2962FF)';
 
-            const typeSpan = document.createElement('span');
-            typeSpan.textContent = entry.type;
-            typeSpan.style.fontSize = '9px';
-            typeSpan.style.fontFamily = 'monospace';
-            typeSpan.style.color = '#787B86';
+        const techCheckText = document.createElement('span');
+        techCheckText.style.display = 'flex';
+        techCheckText.style.flexDirection = 'column';
+        techCheckText.style.lineHeight = '1.25';
 
-            const syncBadge = document.createElement('span');
-            syncBadge.textContent = 'chart';
-            syncBadge.style.display = 'none';
-            syncBadge.style.fontSize = '8px';
-            syncBadge.style.fontWeight = '700';
-            syncBadge.style.textTransform = 'uppercase';
-            syncBadge.style.padding = '0 4px';
-            syncBadge.style.borderRadius = '3px';
-            syncBadge.style.color = '#64B5F6';
-            syncBadge.style.background = 'rgba(41, 98, 255, 0.22)';
-            companionSyncBadges.set(entry.type, syncBadge);
+        const techTitle = document.createElement('span');
+        techTitle.textContent = 'Include 150 ML1_CONFIG_D Technical Indicators';
+        techTitle.style.fontWeight = '600';
 
-            metaRow.appendChild(typeSpan);
-            metaRow.appendChild(syncBadge);
-            textWrap.appendChild(nameSpan);
-            textWrap.appendChild(metaRow);
-            label.appendChild(input);
-            label.appendChild(textWrap);
-            companionList.appendChild(label);
+        const techMeta = document.createElement('span');
+        techMeta.textContent = 'TECH_ML1_CONFIG_D_Observations.csv (1m only, 6 OHLCV + 150 features + 150 valid masks)';
+        techMeta.style.fontSize = '9px';
+        techMeta.style.color = '#9AA3B5';
+
+        techCheckText.appendChild(techTitle);
+        techCheckText.appendChild(techMeta);
+        includeTechnicalRow.appendChild(includeTechnicalCheck);
+        includeTechnicalRow.appendChild(techCheckText);
+        technicalSectionEl.appendChild(includeTechnicalRow);
+
+        const techGrid = document.createElement('div');
+        techGrid.style.display = 'grid';
+        techGrid.style.gridTemplateColumns = 'repeat(2, minmax(0, 1fr))';
+        techGrid.style.gap = '6px';
+        for (const entry of technicalTeacherEntries) {
+            techGrid.appendChild(createTeacherCheckboxCard(entry));
         }
+        if (technicalTeacherEntries.length > 0) {
+            technicalSectionEl.appendChild(techGrid);
+        }
+        companionList.appendChild(technicalSectionEl);
+
+        // Subsection 2: User / Strategy Teachers
+        const userSectionEl = document.createElement('div');
+        userSectionEl.id = 'ai-user-teachers-section';
+        userSectionEl.style.display = 'flex';
+        userSectionEl.style.flexDirection = 'column';
+        userSectionEl.style.gap = '5px';
+
+        const userHeader = document.createElement('div');
+        userHeader.textContent = 'User / Strategy Teachers';
+        userHeader.style.fontSize = '9px';
+        userHeader.style.fontWeight = '700';
+        userHeader.style.color = '#8A93A5';
+        userHeader.style.textTransform = 'uppercase';
+        userHeader.style.letterSpacing = '0.4px';
+        userSectionEl.appendChild(userHeader);
+
+        const userGrid = document.createElement('div');
+        userGrid.style.display = 'grid';
+        userGrid.style.gridTemplateColumns = 'repeat(2, minmax(0, 1fr))';
+        userGrid.style.gap = '6px';
+        for (const entry of userTeacherEntries) {
+            userGrid.appendChild(createTeacherCheckboxCard(entry));
+        }
+        userSectionEl.appendChild(userGrid);
+        companionList.appendChild(userSectionEl);
     }
 
     const refreshCompanionSyncBadges = () => {
@@ -218,10 +325,14 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
 
     btnCompanionAll?.addEventListener('click', () => {
         for (const cb of companionCheckboxes.values()) cb.checked = true;
+        if ((exportModeSelect?.value ?? 'split') === 'teacher' && includeTechnicalCheck) {
+            includeTechnicalCheck.checked = true;
+        }
         updateExportModeControls();
     });
     btnCompanionNone?.addEventListener('click', () => {
         for (const cb of companionCheckboxes.values()) cb.checked = false;
+        if (includeTechnicalCheck) includeTechnicalCheck.checked = false;
         updateExportModeControls();
     });
     syncChartParamsCheck?.addEventListener('change', refreshCompanionSyncBadges);
@@ -233,13 +344,19 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
         const teacherSplitMode = dynamicMode && (teacherSplitCheck?.checked ?? false);
         const splitControlsVisible = splitMode || teacherSplitMode;
         const hasCompanionSelection = Array.from(companionCheckboxes.values()).some(cb => cb.checked);
+        const hasTechnicalSelection = dynamicMode && (includeTechnicalCheck?.checked ?? false);
+        const hasAnyTeacherModeSelection = hasCompanionSelection || hasTechnicalSelection;
         const manualSplit = (splitStrategySelect?.value ?? 'auto') === 'manual';
         if (splitSettings) splitSettings.style.display = splitControlsVisible ? 'grid' : 'none';
         if (dynamicTeacherContainer) dynamicTeacherContainer.style.display = dynamicMode ? 'block' : 'none';
-        if (dynamicTeacherSelectRow) dynamicTeacherSelectRow.style.display = dynamicMode && !hasCompanionSelection ? 'block' : 'none';
+        if (dynamicTeacherSelectRow) dynamicTeacherSelectRow.style.display = dynamicMode && !hasAnyTeacherModeSelection ? 'block' : 'none';
+        if (includeTechnicalRow) includeTechnicalRow.style.display = dynamicMode ? 'flex' : 'none';
+        if (technicalSectionEl) {
+            technicalSectionEl.style.display = (dynamicMode || technicalTeacherEntries.length > 0) ? 'flex' : 'none';
+        }
         if (mtfSettings) mtfSettings.style.display = dynamicMode ? 'none' : 'flex';
         if (companionSection) companionSection.style.display = 'flex';
-        if (companionTitle) companionTitle.textContent = dynamicMode ? 'Catalog Teachers' : 'Companion Catalog Teachers';
+        if (companionTitle) companionTitle.textContent = dynamicMode ? 'Catalog Indicators & Teachers' : 'Companion Catalog Teachers';
         if (companionWarmupRow) {
             companionWarmupRow.style.opacity = splitControlsVisible ? '1' : '0.5';
         }
@@ -258,6 +375,7 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
     for (const checkbox of companionCheckboxes.values()) {
         checkbox.addEventListener('change', updateExportModeControls);
     }
+    includeTechnicalCheck?.addEventListener('change', updateExportModeControls);
     exportModeSelect?.addEventListener('change', updateExportModeControls);
     splitStrategySelect?.addEventListener('change', updateExportModeControls);
     teacherSplitCheck?.addEventListener('change', updateExportModeControls);
@@ -439,10 +557,17 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
         }
         const include3m5mMtf =
             (document.getElementById('check-ai-3m5m-mtf') as HTMLInputElement | null)?.checked ?? true;
-        const requireContiguous =
-            (document.getElementById('check-ai-strict-contiguous') as HTMLInputElement | null)?.checked ?? false;
+        // Strict Contiguous lives in #ai-export-mtf-row (hidden in teacher mode), so force false in teacher mode.
+        const requireContiguous = exportMode === 'teacher'
+            ? false
+            : ((document.getElementById('check-ai-strict-contiguous') as HTMLInputElement | null)?.checked ?? false);
+        const includeTechnicalFeatures = exportMode === 'teacher' && (includeTechnicalCheck?.checked ?? false);
+        if (includeTechnicalFeatures && exportInterval !== '1m') {
+            alert('ML1_CONFIG_D Technical Indicators (150 features) require a 1m base chart.');
+            return;
+        }
         const selectedCompanionTeachers = getSelectedCompanionTeachers();
-        const teacherSelections = selectedCompanionTeachers.length > 0
+        const teacherSelections = selectedCompanionTeachers.length > 0 || includeTechnicalFeatures
             ? selectedCompanionTeachers
             : [getSingleTeacherFallback()].filter((selection): selection is CompanionTeacherSelection => selection !== undefined);
         const companionTeachers = exportMode === 'teacher' ? teacherSelections : selectedCompanionTeachers;
@@ -538,9 +663,10 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
             };
 
             if (exportMode === 'teacher') {
-                if (teacherSelections.length === 0) {
-                    throw new Error('Choose a catalog CausalTeacherIndicator or select one from the checklist.');
+                if (teacherSelections.length === 0 && !includeTechnicalFeatures) {
+                    throw new Error('Choose a catalog CausalTeacherIndicator or enable ML1_CONFIG_D Technical Indicators.');
                 }
+                const techSuffix = includeTechnicalFeatures ? ' + ML1_CONFIG_D' : '';
                 if (teacherSplitEnabled) {
                     const candleCount = rawCandleBuffer.length / 6;
                     if (candleCount < 2) throw new Error('Teacher split export requires at least two candles.');
@@ -549,7 +675,7 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
                         throw new Error('Split Date must leave at least one candle in Discovery and Holdout.');
                     }
                     const splitTimestampInclusive = rawCandleBuffer[splitIndex * 6];
-                    if (loadingTitle) loadingTitle.textContent = `Streaming ${teacherSelections.length} Catalog Teacher(s) (Discovery + Holdout)`;
+                    if (loadingTitle) loadingTitle.textContent = `Streaming ${teacherSelections.length} Catalog Teacher(s)${techSuffix} (Discovery + Holdout)`;
                     const { exportCatalogTeachersSplitToFolderOrOpfs } = await import('../data/V51SplitBrowserExporter');
                     const teacherSplit = await exportCatalogTeachersSplitToFolderOrOpfs({
                         rawCandleBuffer,
@@ -560,18 +686,19 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
                         rootDirHandle: selectedDirHandle ?? undefined,
                         companionTeachers: teacherSelections,
                         companionWarmupMode,
+                        includeTechnicalFeatures,
                         signal: exportAbortController.signal,
                         buildTimestamp: Date.now(),
                         onProgress: onExportProgress
                     });
                     if (loadingDetail) {
                         loadingDetail.textContent = teacherSplit.destinationType === 'opfs'
-                            ? `Catalog teacher files downloaded as Discovery__* and Holdout__*. Holdout warm-up: ${teacherSplit.warmupCandleCount} bars (${companionWarmupMode}).`
-                            : `Exported '${teacherSplit.discoveryFolderName}' and '${teacherSplit.holdoutFolderName}'. Holdout warm-up: ${teacherSplit.warmupCandleCount} bars (${companionWarmupMode}).`;
+                            ? `Catalog teacher files${techSuffix} downloaded as Discovery__* and Holdout__*. Holdout warm-up: ${teacherSplit.warmupCandleCount} bars (${companionWarmupMode}).`
+                            : `Exported '${teacherSplit.discoveryFolderName}' and '${teacherSplit.holdoutFolderName}'${techSuffix}. Holdout warm-up: ${teacherSplit.warmupCandleCount} bars (${companionWarmupMode}).`;
                     }
                     console.info('Catalog teacher split export complete:', teacherSplit);
                 } else {
-                    if (loadingTitle) loadingTitle.textContent = `Streaming ${teacherSelections.length} Catalog Teacher(s)`;
+                    if (loadingTitle) loadingTitle.textContent = `Streaming ${teacherSelections.length} Catalog Teacher(s)${techSuffix}`;
                     const { exportCatalogTeachersToFolderOrOpfs } = await import('../data/V51SplitBrowserExporter');
                     const teacherResult = await exportCatalogTeachersToFolderOrOpfs({
                         rawCandleBuffer,
@@ -581,6 +708,7 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
                         rootDirHandle: selectedDirHandle ?? undefined,
                         companionTeachers: teacherSelections,
                         companionWarmupMode,
+                        includeTechnicalFeatures,
                         signal: exportAbortController.signal,
                         onProgress: onExportProgress
                     });
@@ -588,7 +716,7 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
                     const observationCount = teacherResult.result.manifest.teachers.reduce((sum, teacher) => sum + teacher.candleCount, 0);
                     const eventCount = teacherResult.result.manifest.teachers.reduce((sum, teacher) => sum + teacher.eventCount, 0);
                     if (loadingDetail) {
-                        loadingDetail.textContent = `Exported ${teacherCount} catalog teacher(s): ${observationCount.toLocaleString()} observations and ${eventCount.toLocaleString()} events to '${teacherResult.folderName}'.`;
+                        loadingDetail.textContent = `Exported ${teacherCount} catalog teacher(s)${techSuffix}: ${observationCount.toLocaleString()} observations and ${eventCount.toLocaleString()} events to '${teacherResult.folderName}'.`;
                     }
                     console.info('Catalog teacher export complete:', teacherResult);
                 }

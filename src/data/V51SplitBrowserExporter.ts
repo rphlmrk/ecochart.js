@@ -110,6 +110,7 @@ export async function exportCatalogTeachersToFolderOrOpfs(params: {
     readonly folderName?: string;
     readonly companionTeachers: readonly CompanionTeacherSelection[];
     readonly companionWarmupMode?: CompanionWarmupMode;
+    readonly includeTechnicalFeatures?: boolean;
     readonly signal?: AbortSignal;
     readonly buildTimestamp?: number;
     readonly onProgress?: (pct: number, detail: string) => void;
@@ -133,11 +134,12 @@ export async function exportCatalogTeachersToFolderOrOpfs(params: {
             splitStartTimestamp: params.rawCandleBuffer[0],
             companionTeachers: params.companionTeachers,
             companionWarmupMode: params.companionWarmupMode,
+            includeTechnicalFeatures: params.includeTechnicalFeatures,
             linkedV51ManifestSha256: null,
             signal: params.signal,
             buildTimestamp: params.buildTimestamp,
             onProgress: (processed, total, detail) => {
-                params.onProgress?.(Math.floor(processed / total * 100), detail);
+                params.onProgress?.(Math.floor(processed / Math.max(1, total) * 100), detail);
             }
         });
         if (destinationType === 'opfs') {
@@ -174,6 +176,7 @@ export async function exportCatalogTeachersSplitToFolderOrOpfs(params: {
     readonly maxWarmupCandles?: number;
     readonly companionTeachers: readonly CompanionTeacherSelection[];
     readonly companionWarmupMode?: CompanionWarmupMode;
+    readonly includeTechnicalFeatures?: boolean;
     readonly signal?: AbortSignal;
     readonly buildTimestamp?: number;
     readonly onProgress?: (pct: number, detail: string) => void;
@@ -223,7 +226,7 @@ export async function exportCatalogTeachersSplitToFolderOrOpfs(params: {
     const { parentHandle, destinationType } = await getCatalogExportParent(params.rootDirHandle);
     await assertDirectoryAbsent(parentHandle, discoveryFolderName);
     await assertDirectoryAbsent(parentHandle, holdoutFolderName);
-    const teacherCount = params.companionTeachers.length;
+    const includeTechnicalFeatures = params.includeTechnicalFeatures === true;
     try {
         const discoveryHandle = await parentHandle.getDirectoryHandle(discoveryFolderName, { create: true });
         const holdoutHandle = await parentHandle.getDirectoryHandle(holdoutFolderName, { create: true });
@@ -239,11 +242,12 @@ export async function exportCatalogTeachersSplitToFolderOrOpfs(params: {
             splitStartTimestamp: discoveryBuffer[0],
             companionTeachers: params.companionTeachers,
             companionWarmupMode: 'COLD_TEACHER_ISOLATED',
+            includeTechnicalFeatures,
             linkedV51ManifestSha256: null,
             signal: params.signal,
             buildTimestamp: params.buildTimestamp,
-            onProgress: (processed, totalBars, detail) => params.onProgress?.(
-                Math.floor(processed / Math.max(1, totalBars * teacherCount) * 50),
+            onProgress: (processed, totalWork, detail) => params.onProgress?.(
+                Math.floor(processed / Math.max(1, totalWork) * 50),
                 `Discovery: ${detail}`
             )
         });
@@ -258,11 +262,12 @@ export async function exportCatalogTeachersSplitToFolderOrOpfs(params: {
             splitStartTimestamp: holdoutBuffer[0],
             companionTeachers: params.companionTeachers,
             companionWarmupMode: warmupMode,
+            includeTechnicalFeatures,
             linkedV51ManifestSha256: null,
             signal: params.signal,
             buildTimestamp: params.buildTimestamp,
-            onProgress: (processed, totalBars, detail) => params.onProgress?.(
-                50 + Math.floor(processed / Math.max(1, totalBars * teacherCount) * 50),
+            onProgress: (processed, totalWork, detail) => params.onProgress?.(
+                50 + Math.floor(processed / Math.max(1, totalWork) * 50),
                 `Holdout: ${detail}`
             )
         });
