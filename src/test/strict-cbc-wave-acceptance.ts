@@ -1976,5 +1976,115 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         indM1.destroy();
     }
 
-    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (16/16 suites)');
+    // 17. minSlPct stop-size guard, roundTripFeePct real-fee BE math, pending preview guard, legacy fallback, journal & legend SL%
+    {
+        const indCfg = new StrictCBCWaveIndicator();
+        const defaultTradeCfg = indCfg.getTradeConfig();
+        approxEq(defaultTradeCfg.minSlPct ?? -1, 0.20, 1e-9, 'Default minSlPct must be 0.20');
+        approxEq(defaultTradeCfg.roundTripFeePct ?? -1, 0.04, 1e-9, 'Default roundTripFeePct must be 0.04');
+        assert(indCfg.getExportSpec().columns.length === 44, 'getExportSpec().columns must remain unchanged at 44');
+
+        // 17a: minSlPct = 0.20 skips 0.14% SL (filteredByMinSlCount === 1) and takes 0.28% SL with exact 0.04% RT fee-in-R
+        const openPx = 100_000;
+        const quietAtr = (140 / 1.5);   // slAtrMult=1.5 => stopDist=140 => 0.14% SL
+        const validAtr = (280 / 1.5);   // slAtrMult=1.5 => stopDist=280 => 0.28% SL
+        const bars17 = packOhlc([
+            [tGolden,              openPx, openPx + 10,  openPx - 10,  openPx],        // bar 0: quiet signal (0.14% SL)
+            [tGolden + baseMs,     openPx, openPx + 10,  openPx - 10,  openPx],        // bar 1: quiet open skipped
+            [tGolden + 2 * baseMs, openPx, openPx + 10,  openPx - 10,  openPx],        // bar 2: valid signal (0.28% SL)
+            [tGolden + 3 * baseMs, openPx, openPx + 420, openPx - 20,  openPx + 360],  // bar 3: entry @ 100000, close=+1.286R arms BE
+            [tGolden + 4 * baseMs, openPx + 200, openPx + 220, openPx, openPx + 20]    // bar 4: retraces to BE_HIT
+        ]);
+        const tel17 = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, atr14: quietAtr, waveNodesOnBar: [makeMacroSweepNode(101, 0, tGolden, openPx, 1, 1, 0, true)] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, atr14: quietAtr }),
+            makeTelemetry({ barIndex: 2, timestamp: tGolden + 2 * baseMs, atr14: validAtr, waveNodesOnBar: [makeMacroSweepNode(102, 2, tGolden + 2 * baseMs, openPx, 1, 1, 0, true)] }),
+            makeTelemetry({ barIndex: 3, timestamp: tGolden + 3 * baseMs, atr14: validAtr }),
+            makeTelemetry({ barIndex: 4, timestamp: tGolden + 4 * baseMs, atr14: validAtr })
+        ];
+        const cfgRealFee: StrictCBCWaveTradeConfig = {
+            ...DEFAULT_CFG,
+            minSlPct: 0.20,
+            roundTripFeePct: 0.04,
+            slAtrMult: 1.5,
+            tpRMult: 3.0,
+            beTriggerR: 1.25,
+            feeCostR: 0.05
+        };
+        const res17 = stepMacroSweepTrades(bars17, tel17, baseMs, cfgRealFee);
+        assert(res17.summary.filteredByMinSlCount === 1, `Expected filteredByMinSlCount === 1, got ${res17.summary.filteredByMinSlCount}`);
+        assert(res17.historyTrades.length === 1, `Expected exactly 1 taken trade, got ${res17.historyTrades.length}`);
+        const tr17 = res17.historyTrades[0];
+        const expectedFeeR = (0.0004 * openPx) / 280;
+        const expectedBePrice = openPx + 280 * expectedFeeR;
+        approxEq(tr17.slPct ?? -1, 0.28, 1e-9, 'Taken trade slPct must be 0.28%');
+        approxEq(tr17.feeR ?? -1, expectedFeeR, 1e-9, 'Taken trade feeR must equal (0.0004 * openPx) / stopDist');
+        approxEq(tr17.bePrice, expectedBePrice, 1e-6, 'bePrice must sit at entry + stopDist * tradeFeeR');
+        assert(tr17.status === 'BE_HIT', `Expected BE_HIT, got ${tr17.status}`);
+        approxEq(tr17.realizedR, 0.0, 1e-9, 'BE_HIT with roundTripFeePct must yield exact 0.00R net');
+
+        // 17b: minSlPct = 0 & roundTripFeePct = 0 preserve exact legacy fixed feeCostR behavior
+        const cfgLegacy: StrictCBCWaveTradeConfig = {
+            ...DEFAULT_CFG,
+            minSlPct: 0,
+            roundTripFeePct: 0,
+            slAtrMult: 1.5,
+            tpRMult: 3.0,
+            beTriggerR: 1.25,
+            feeCostR: 0.05
+        };
+        const barsLegacy = packOhlc([
+            [tGolden,              openPx, openPx + 10,  openPx - 10, openPx],
+            [tGolden + baseMs,     openPx, openPx + 500, openPx - 10, openPx + 450] // hits TP @ +3.0R on 0.14% SL (stopDist=140, tp=100420)
+        ]);
+        const telLegacy = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, atr14: quietAtr, waveNodesOnBar: [makeMacroSweepNode(103, 0, tGolden, openPx, 1, 1, 0, true)] }),
+            makeTelemetry({ barIndex: 1, timestamp: tGolden + baseMs, atr14: quietAtr })
+        ];
+        const resLegacy = stepMacroSweepTrades(barsLegacy, telLegacy, baseMs, cfgLegacy);
+        assert(resLegacy.summary.filteredByMinSlCount === 0, 'minSlPct=0 must not skip quiet entries');
+        assert(resLegacy.historyTrades.length === 1, 'Legacy config must take quiet 0.14% SL entry');
+        const trLeg = resLegacy.historyTrades[0];
+        approxEq(trLeg.feeR ?? -1, 0.05, 1e-9, 'roundTripFeePct=0 must fall back to fixed feeCostR');
+        approxEq(trLeg.bePrice, openPx + 140 * 0.05, 1e-6, 'Legacy bePrice must use fixed feeCostR');
+        assert(trLeg.status === 'TP_HIT', `Expected TP_HIT, got ${trLeg.status}`);
+        approxEq(trLeg.realizedR, 3.0 - 0.05, 1e-9, 'Legacy TP_HIT realizedR must equal tpRMult - feeCostR');
+
+        // 17c: pendingSignal preview on last bar honors minSlPct (no fake PEND box on quiet bar)
+        const barsPendQuiet = packOhlc([[tGolden, openPx, openPx + 5, openPx - 5, openPx]]);
+        const telPendQuiet = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, atr14: quietAtr, waveNodesOnBar: [makeMacroSweepNode(104, 0, tGolden, openPx, 1, 1, 0, true)] })
+        ];
+        const resPendQuiet = stepMacroSweepTrades(barsPendQuiet, telPendQuiet, baseMs, cfgRealFee);
+        assert(resPendQuiet.activeTrades.length === 0, 'Quiet pending signal (< minSlPct) must not emit PEND preview box');
+
+        const telPendValid = [
+            makeTelemetry({ barIndex: 0, timestamp: tGolden, atr14: validAtr, waveNodesOnBar: [makeMacroSweepNode(105, 0, tGolden, openPx, 1, 1, 0, true)] })
+        ];
+        const resPendValid = stepMacroSweepTrades(barsPendQuiet, telPendValid, baseMs, cfgRealFee);
+        assert(resPendValid.activeTrades.length === 1 && resPendValid.activeTrades[0].isPendingEntry, 'Valid pending signal (>= minSlPct) must emit PEND preview box');
+        approxEq(resPendValid.activeTrades[0].slPct ?? -1, 0.28, 1e-9, 'PEND preview slPct must be 0.28%');
+        approxEq(resPendValid.activeTrades[0].feeR ?? -1, expectedFeeR, 1e-9, 'PEND preview feeR must use roundTripFeePct');
+
+        // 17d: Journal markdown shows SL%, Min SL%, RT Fee%, and skipped count
+        const journalMd = exportMacroSweepJournalMarkdown('BTCUSDT', resPendValid.activeTrades, res17.historyTrades, res17.summary, cfgRealFee);
+        assert(journalMd.includes('Min SL%=0.20%'), 'Journal must show Min SL%=0.20%');
+        assert(journalMd.includes('RT Fee=0.04%'), 'Journal must show RT Fee=0.04%');
+        assert(journalMd.includes('| Skipped (SL < Min %) | 1 |'), 'Journal must show skipped min-SL count');
+        assert(journalMd.includes('| SL% |') && journalMd.includes('0.28%'), 'Journal tables must display SL% column and 0.28%');
+
+        // 17e: getValueAt() shows sl<: and active sl: when present
+        const ds17 = new DataStore();
+        ds17.interval = '1m';
+        ds17.setAll([[tGolden, openPx, openPx + 5, openPx - 5, openPx, 100]]);
+        indCfg.calculate(ds17);
+        indCfg.tradeSummary = res17.summary;
+        indCfg.activeTrades = resPendValid.activeTrades;
+        const legendVal = indCfg.getValueAt(0, ds17, false, 0x334155);
+        assert(legendVal.valueStr.includes('sl<:1'), `Expected getValueAt to include sl<:1, got ${legendVal.valueStr}`);
+        assert(legendVal.valueStr.includes('sl:0.28%'), `Expected getValueAt to include sl:0.28%, got ${legendVal.valueStr}`);
+        indCfg.destroy();
+    }
+
+    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (17/17 suites)');
 }

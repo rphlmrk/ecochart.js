@@ -242,6 +242,8 @@ export interface StrictCBCWaveTradeConfig {
     readonly tpRMult: number;
     readonly beTriggerR: number;
     readonly feeCostR: number;
+    readonly minSlPct?: number;
+    readonly roundTripFeePct?: number;
     readonly accountBalance: number;
     readonly riskPct: number;
     readonly sweepSessionFilter: StrictCBCWaveSessionFilter;
@@ -273,6 +275,8 @@ export interface StrictCBCWaveActiveTrade {
     readonly tpPrice: number;
     readonly bePrice: number;
     readonly stopDist: number;
+    readonly slPct?: number;
+    readonly feeR?: number;
     readonly atr14: number;
     readonly beArmed: boolean;
     readonly beArmedBar: number;
@@ -312,6 +316,8 @@ export interface StrictCBCWaveHistoryTrade {
     readonly tpPrice: number;
     readonly bePrice: number;
     readonly stopDist: number;
+    readonly slPct?: number;
+    readonly feeR?: number;
     readonly atr14: number;
     readonly beArmed: boolean;
     readonly status: Exclude<StrictCBCWaveTradeStatus, 'ACTIVE'>;
@@ -345,6 +351,7 @@ export interface StrictCBCWaveTradeSummary {
     readonly activeCount: number;
     readonly maxDrawdownR: number;
     readonly filteredBy1mIndicatorsCount?: number;
+    readonly filteredByMinSlCount?: number;
 }
 
 export interface StrictCBCMacroRefAnnotation {
@@ -745,6 +752,8 @@ interface OpenMacroSweepTrade {
     tpPrice: number;
     bePrice: number;
     stopDist: number;
+    slPct: number;
+    feeR: number;
     atr14: number;
     beArmed: boolean;
     beArmedBar: number;
@@ -768,7 +777,8 @@ interface OpenMacroSweepTrade {
 export function computeMacroSweepTradeSummary(
     activeTrades: readonly StrictCBCWaveActiveTrade[],
     historyTrades: readonly StrictCBCWaveHistoryTrade[],
-    filteredBy1mIndicatorsCount = 0
+    filteredBy1mIndicatorsCount = 0,
+    filteredByMinSlCount = 0
 ): StrictCBCWaveTradeSummary {
     const totalTrades = historyTrades.length;
     let wins = 0;
@@ -813,7 +823,8 @@ export function computeMacroSweepTradeSummary(
         totalNetR,
         activeCount: activeTrades.length,
         maxDrawdownR,
-        filteredBy1mIndicatorsCount
+        filteredBy1mIndicatorsCount,
+        filteredByMinSlCount
     };
 }
 
@@ -843,6 +854,8 @@ export function stepMacroSweepTrades(
     const tpRMult = Math.max(0.1, Number.isFinite(config.tpRMult) ? config.tpRMult : 3.0);
     const beTriggerR = Math.max(0, Number.isFinite(config.beTriggerR) ? config.beTriggerR : 1.25);
     const feeCostR = Math.max(0, Number.isFinite(config.feeCostR) ? config.feeCostR : 0.05);
+    const minSlPct = Math.max(0, Number.isFinite(config.minSlPct ?? 0) ? (config.minSlPct ?? 0) : 0);
+    const roundTripFeePct = Math.max(0, Number.isFinite(config.roundTripFeePct ?? 0) ? (config.roundTripFeePct ?? 0) : 0);
     const minVcsRatio360 = Math.max(0, Number.isFinite(config.minVcsRatio360 ?? 0) ? (config.minVcsRatio360 ?? 0) : 0);
     const maxDirEff10 = Math.max(0, Number.isFinite(config.maxDirEff10 ?? 0) ? (config.maxDirEff10 ?? 0) : 0);
     const legacyMaxDirExhaust14 = Math.max(0, Number.isFinite(config.maxDirExhaust14 ?? 0) ? (config.maxDirExhaust14 ?? 0) : 0);
@@ -859,6 +872,7 @@ export function stepMacroSweepTrades(
     let pendingSignal: PendingMacroSweepSignal | null = null;
     let tradeSeq = 0;
     let filteredBy1mIndicatorsCount = 0;
+    let filteredByMinSlCount = 0;
 
     const finalizeTrade = (
         trade: OpenMacroSweepTrade,
@@ -870,7 +884,7 @@ export function stepMacroSweepTrades(
         const grossR = trade.dir === 1
             ? (exitPrice - trade.entryPrice) / trade.stopDist
             : (trade.entryPrice - exitPrice) / trade.stopDist;
-        const realizedR = grossR - feeCostR;
+        const realizedR = grossR - trade.feeR;
         historyTrades.push({
             id: trade.id,
             sweepId: trade.sweepId,
@@ -889,6 +903,8 @@ export function stepMacroSweepTrades(
             tpPrice: trade.tpPrice,
             bePrice: trade.bePrice,
             stopDist: trade.stopDist,
+            slPct: trade.slPct,
+            feeR: trade.feeR,
             atr14: trade.atr14,
             beArmed: trade.beArmed,
             status,
@@ -935,42 +951,52 @@ export function stepMacroSweepTrades(
         if (openTrade === null && pendingSignal !== null) {
             const stopDist = pendingSignal.atr14 * slAtrMult;
             if (Number.isFinite(openPx) && Number.isFinite(stopDist) && stopDist > 0) {
-                tradeSeq += 1;
-                const dir = pendingSignal.dir;
-                openTrade = {
-                    id: `msw_${tradeSeq}_${pendingSignal.signalBar}`,
-                    sweepId: pendingSignal.sweepId,
-                    setupKind: pendingSignal.setupKind,
-                    dir,
-                    waveLabel: pendingSignal.waveLabel,
-                    signalBar: pendingSignal.signalBar,
-                    signalTime: pendingSignal.signalTime,
-                    entryBar: i,
-                    entryTime: time,
-                    entryPrice: openPx,
-                    slPrice: dir === 1 ? openPx - stopDist : openPx + stopDist,
-                    tpPrice: dir === 1 ? openPx + stopDist * tpRMult : openPx - stopDist * tpRMult,
-                    bePrice: dir === 1 ? openPx + stopDist * feeCostR : openPx - stopDist * feeCostR,
-                    stopDist,
-                    atr14: pendingSignal.atr14,
-                    beArmed: false,
-                    beArmedBar: -1,
-                    pendingInvExit: false,
-                    sessionTag: pendingSignal.sessionTag,
-                    isGolden: pendingSignal.isGolden,
-                    microAligned: pendingSignal.microAligned,
-                    vcsRatio360: pendingSignal.vcsRatio360,
-                    dirEff10: pendingSignal.dirEff10,
-                    dirExhaust14: pendingSignal.dirExhaust14,
-                    dirCvd20: pendingSignal.dirCvd20,
-                    qualityScore: pendingSignal.qualityScore,
-                    microPivotCount: pendingSignal.microPivotCount,
-                    microFlipCount: pendingSignal.microFlipCount,
-                    extRatio: pendingSignal.extRatio,
-                    extZone: pendingSignal.extZone,
-                    mfeR: 0,
-                    maeR: 0
-                };
+                const slPct = openPx > 0 ? (stopDist / openPx) * 100 : 0;
+                if (minSlPct > 0 && slPct < minSlPct) {
+                    filteredByMinSlCount += 1;
+                } else {
+                    const tradeFeeR = roundTripFeePct > 0 && openPx > 0
+                        ? ((roundTripFeePct / 100) * openPx) / stopDist
+                        : feeCostR;
+                    tradeSeq += 1;
+                    const dir = pendingSignal.dir;
+                    openTrade = {
+                        id: `msw_${tradeSeq}_${pendingSignal.signalBar}`,
+                        sweepId: pendingSignal.sweepId,
+                        setupKind: pendingSignal.setupKind,
+                        dir,
+                        waveLabel: pendingSignal.waveLabel,
+                        signalBar: pendingSignal.signalBar,
+                        signalTime: pendingSignal.signalTime,
+                        entryBar: i,
+                        entryTime: time,
+                        entryPrice: openPx,
+                        slPrice: dir === 1 ? openPx - stopDist : openPx + stopDist,
+                        tpPrice: dir === 1 ? openPx + stopDist * tpRMult : openPx - stopDist * tpRMult,
+                        bePrice: dir === 1 ? openPx + stopDist * tradeFeeR : openPx - stopDist * tradeFeeR,
+                        stopDist,
+                        slPct,
+                        feeR: tradeFeeR,
+                        atr14: pendingSignal.atr14,
+                        beArmed: false,
+                        beArmedBar: -1,
+                        pendingInvExit: false,
+                        sessionTag: pendingSignal.sessionTag,
+                        isGolden: pendingSignal.isGolden,
+                        microAligned: pendingSignal.microAligned,
+                        vcsRatio360: pendingSignal.vcsRatio360,
+                        dirEff10: pendingSignal.dirEff10,
+                        dirExhaust14: pendingSignal.dirExhaust14,
+                        dirCvd20: pendingSignal.dirCvd20,
+                        qualityScore: pendingSignal.qualityScore,
+                        microPivotCount: pendingSignal.microPivotCount,
+                        microFlipCount: pendingSignal.microFlipCount,
+                        extRatio: pendingSignal.extRatio,
+                        extZone: pendingSignal.extZone,
+                        mfeR: 0,
+                        maeR: 0
+                    };
+                }
             }
             pendingSignal = null;
         }
@@ -1202,6 +1228,8 @@ export function stepMacroSweepTrades(
             tpPrice: openTrade.tpPrice,
             bePrice: openTrade.bePrice,
             stopDist: openTrade.stopDist,
+            slPct: openTrade.slPct,
+            feeR: openTrade.feeR,
             atr14: openTrade.atr14,
             beArmed: openTrade.beArmed,
             beArmedBar: openTrade.beArmedBar,
@@ -1225,49 +1253,57 @@ export function stepMacroSweepTrades(
     } else if (pendingSignal !== null) {
         const stopDist = pendingSignal.atr14 * slAtrMult;
         if (Number.isFinite(lastClose) && Number.isFinite(stopDist) && stopDist > 0) {
-            const dir = pendingSignal.dir;
-            activeTrades.push({
-                id: `pending_${pendingSignal.signalBar}`,
-                sweepId: pendingSignal.sweepId,
-                setupKind: pendingSignal.setupKind,
-                dir,
-                waveLabel: pendingSignal.waveLabel,
-                signalBar: pendingSignal.signalBar,
-                signalTime: pendingSignal.signalTime,
-                entryBar: lastIdx,
-                entryTime: lastTime,
-                entryPrice: lastClose,
-                slPrice: dir === 1 ? lastClose - stopDist : lastClose + stopDist,
-                tpPrice: dir === 1 ? lastClose + stopDist * tpRMult : lastClose - stopDist * tpRMult,
-                bePrice: dir === 1 ? lastClose + stopDist * feeCostR : lastClose - stopDist * feeCostR,
-                stopDist,
-                atr14: pendingSignal.atr14,
-                beArmed: false,
-                beArmedBar: -1,
-                isPendingEntry: true,
-                sessionTag: pendingSignal.sessionTag,
-                isGolden: pendingSignal.isGolden,
-                microAligned: pendingSignal.microAligned,
-                vcsRatio360: pendingSignal.vcsRatio360,
-                dirEff10: pendingSignal.dirEff10,
-                dirExhaust14: pendingSignal.dirExhaust14,
-                dirCvd20: pendingSignal.dirCvd20,
-                qualityScore: pendingSignal.qualityScore,
-                microPivotCount: pendingSignal.microPivotCount,
-                microFlipCount: pendingSignal.microFlipCount,
-                extRatio: pendingSignal.extRatio,
-                extZone: pendingSignal.extZone,
-                unrealizedR: 0,
-                mfeR: 0,
-                maeR: 0
-            });
+            const slPct = lastClose > 0 ? (stopDist / lastClose) * 100 : 0;
+            if (!(minSlPct > 0 && slPct < minSlPct)) {
+                const tradeFeeR = roundTripFeePct > 0 && lastClose > 0
+                    ? ((roundTripFeePct / 100) * lastClose) / stopDist
+                    : feeCostR;
+                const dir = pendingSignal.dir;
+                activeTrades.push({
+                    id: `pending_${pendingSignal.signalBar}`,
+                    sweepId: pendingSignal.sweepId,
+                    setupKind: pendingSignal.setupKind,
+                    dir,
+                    waveLabel: pendingSignal.waveLabel,
+                    signalBar: pendingSignal.signalBar,
+                    signalTime: pendingSignal.signalTime,
+                    entryBar: lastIdx,
+                    entryTime: lastTime,
+                    entryPrice: lastClose,
+                    slPrice: dir === 1 ? lastClose - stopDist : lastClose + stopDist,
+                    tpPrice: dir === 1 ? lastClose + stopDist * tpRMult : lastClose - stopDist * tpRMult,
+                    bePrice: dir === 1 ? lastClose + stopDist * tradeFeeR : lastClose - stopDist * tradeFeeR,
+                    stopDist,
+                    slPct,
+                    feeR: tradeFeeR,
+                    atr14: pendingSignal.atr14,
+                    beArmed: false,
+                    beArmedBar: -1,
+                    isPendingEntry: true,
+                    sessionTag: pendingSignal.sessionTag,
+                    isGolden: pendingSignal.isGolden,
+                    microAligned: pendingSignal.microAligned,
+                    vcsRatio360: pendingSignal.vcsRatio360,
+                    dirEff10: pendingSignal.dirEff10,
+                    dirExhaust14: pendingSignal.dirExhaust14,
+                    dirCvd20: pendingSignal.dirCvd20,
+                    qualityScore: pendingSignal.qualityScore,
+                    microPivotCount: pendingSignal.microPivotCount,
+                    microFlipCount: pendingSignal.microFlipCount,
+                    extRatio: pendingSignal.extRatio,
+                    extZone: pendingSignal.extZone,
+                    unrealizedR: 0,
+                    mfeR: 0,
+                    maeR: 0
+                });
+            }
         }
     }
 
     return {
         activeTrades,
         historyTrades,
-        summary: computeMacroSweepTradeSummary(activeTrades, historyTrades, filteredBy1mIndicatorsCount)
+        summary: computeMacroSweepTradeSummary(activeTrades, historyTrades, filteredBy1mIndicatorsCount, filteredByMinSlCount)
     };
 }
 
@@ -1307,12 +1343,21 @@ export function exportMacroSweepJournalMarkdown(
     const fmtEx14 = (v: number | null | undefined) => (v !== undefined && v !== null && Number.isFinite(v) ? v.toFixed(0) : 'N/A');
     const fmtCvd = (v: number | null | undefined) => (v !== undefined && v !== null && Number.isFinite(v) ? `${v >= 0 ? '+' : ''}${v.toFixed(2)}` : 'N/A');
     const fmtQ = (q: number | undefined) => `${q ?? 0}/3`;
+    const fmtSlPct = (t: { slPct?: number; stopDist: number; entryPrice: number }) => {
+        const pct = t.slPct !== undefined && Number.isFinite(t.slPct)
+            ? t.slPct
+            : (t.entryPrice > 0 ? (t.stopDist / t.entryPrice) * 100 : 0);
+        return pct > 0 ? `${pct.toFixed(2)}%` : 'N/A';
+    };
+    const minSlPctVal = config.minSlPct ?? 0;
+    const rtFeePctVal = config.roundTripFeePct ?? 0;
+    const feeLabel = rtFeePctVal > 0 ? `RT Fee=${rtFeePctVal.toFixed(2)}%` : `Fee=${config.feeCostR}R`;
 
     const lines: string[] = [
         `# Strict CBC Wave MACRO_SWEEP Trade Journal — ${symbol}`,
         '',
         `**Exit Mode:** ${config.exitMode} | **Session:** ${config.sweepSessionFilter} | **Only 0-Flip:** ${config.onlyZeroMicroFlips ? 'Yes' : 'No'} | **Only Micro-Aligned (E5a):** ${config.onlyMicroAligned ? 'Yes' : 'No'} | **1m Filter Preset:** ${presetLabel} | **Min VCS360 (1m):** ${minVcs > 0 ? minVcs.toFixed(2) : 'Off'} | **Max DE10:** ${maxDe > 0 ? maxDe.toFixed(2) : 'Off'} | **EX14 (1m):** ${exModeLabel} | **CVD (1m):** ${cvdModeLabel}`,
-        `**Risk Params:** SL=${config.slAtrMult}xATR14 | TP=${config.tpRMult}R | BE@${config.beTriggerR}R (Close) | Fee=${config.feeCostR}R | Bal=$${config.accountBalance} | Risk=${config.riskPct}%`,
+        `**Risk Params:** SL=${config.slAtrMult}xATR14 | Min SL%=${minSlPctVal > 0 ? `${minSlPctVal.toFixed(2)}%` : 'Off'} | TP=${config.tpRMult}R | BE@${config.beTriggerR}R (Close) | ${feeLabel} | Bal=$${config.accountBalance} | Risk=${config.riskPct}%`,
         '',
         '## Summary',
         '| Metric | Value |',
@@ -1323,17 +1368,20 @@ export function exportMacroSweepJournalMarkdown(
         `| Profit Factor | ${pfStr} |`,
         `| Total Net R | ${summary.totalNetR >= 0 ? '+' : ''}${summary.totalNetR.toFixed(2)}R |`,
         `| Max Drawdown R | -${summary.maxDrawdownR.toFixed(2)}R |`,
-        `| Active / Pending | ${summary.activeCount} |`,
-        ''
+        `| Active / Pending | ${summary.activeCount} |`
     ];
+    if ((summary.filteredByMinSlCount ?? 0) > 0) {
+        lines.push(`| Skipped (SL < Min %) | ${summary.filteredByMinSlCount} |`);
+    }
+    lines.push('');
 
     if (activeTrades.length > 0) {
         lines.push('## Active & Pending Trades');
-        lines.push('| State | Side | Wave | Session | Q | VCS360 | EX14 | CVD20 | DE10 | mc/flips | Entry Time | Entry | SL | TP | BE | uR |');
-        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+        lines.push('| State | Side | Wave | Session | Q | VCS360 | EX14 | CVD20 | DE10 | mc/flips | Entry Time | Entry | SL | SL% | TP | BE | uR |');
+        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
         for (const t of activeTrades) {
             lines.push(
-                `| ${t.isPendingEntry ? 'PEND' : 'LIVE'} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${fmtSess(t)} | ${fmtQ(t.qualityScore)} | ${fmtOpt(t.vcsRatio360)} | ${fmtEx14(t.dirExhaust14)} | ${fmtCvd(t.dirCvd20)} | ${fmtOpt(t.dirEff10)} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtPx(t.entryPrice)} | ${fmtPx(t.slPrice)} | ${fmtPx(t.tpPrice)} | ${t.beArmed ? 'ARMED' : '—'} | ${t.unrealizedR >= 0 ? '+' : ''}${t.unrealizedR.toFixed(2)}R |`
+                `| ${t.isPendingEntry ? 'PEND' : 'LIVE'} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${fmtSess(t)} | ${fmtQ(t.qualityScore)} | ${fmtOpt(t.vcsRatio360)} | ${fmtEx14(t.dirExhaust14)} | ${fmtCvd(t.dirCvd20)} | ${fmtOpt(t.dirEff10)} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtPx(t.entryPrice)} | ${fmtPx(t.slPrice)} | ${fmtSlPct(t)} | ${fmtPx(t.tpPrice)} | ${t.beArmed ? 'ARMED' : '—'} | ${t.unrealizedR >= 0 ? '+' : ''}${t.unrealizedR.toFixed(2)}R |`
             );
         }
         lines.push('');
@@ -1343,11 +1391,11 @@ export function exportMacroSweepJournalMarkdown(
     if (historyTrades.length === 0) {
         lines.push('_No closed MACRO_SWEEP trades under current filters._');
     } else {
-        lines.push('| # | Side | Wave | Status | Session | Q | VCS360 | EX14 | CVD20 | DE10 | mc/flips | Entry Time | Exit Time | Entry | Exit | Net R | PnL ($) |');
-        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
+        lines.push('| # | Side | Wave | Status | Session | Q | VCS360 | EX14 | CVD20 | DE10 | mc/flips | Entry Time | Exit Time | Entry | SL% | Exit | Net R | PnL ($) |');
+        lines.push('| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |');
         historyTrades.forEach((t, idx) => {
             lines.push(
-                `| ${idx + 1} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${t.status} | ${fmtSess(t)} | ${fmtQ(t.qualityScore)} | ${fmtOpt(t.vcsRatio360)} | ${fmtEx14(t.dirExhaust14)} | ${fmtCvd(t.dirCvd20)} | ${fmtOpt(t.dirEff10)} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtTime(t.exitTime)} | ${fmtPx(t.entryPrice)} | ${fmtPx(t.exitPrice)} | ${t.realizedR >= 0 ? '+' : ''}${t.realizedR.toFixed(2)}R | ${t.pnlDollars >= 0 ? '+' : ''}$${t.pnlDollars.toFixed(2)} |`
+                `| ${idx + 1} | ${t.dir === 1 ? 'LONG' : 'SHORT'} | ${t.waveLabel} | ${t.status} | ${fmtSess(t)} | ${fmtQ(t.qualityScore)} | ${fmtOpt(t.vcsRatio360)} | ${fmtEx14(t.dirExhaust14)} | ${fmtCvd(t.dirCvd20)} | ${fmtOpt(t.dirEff10)} | ${t.microPivotCount}/${t.microFlipCount} | ${fmtTime(t.entryTime)} | ${fmtTime(t.exitTime)} | ${fmtPx(t.entryPrice)} | ${fmtSlPct(t)} | ${fmtPx(t.exitPrice)} | ${t.realizedR >= 0 ? '+' : ''}${t.realizedR.toFixed(2)}R | ${t.pnlDollars >= 0 ? '+' : ''}$${t.pnlDollars.toFixed(2)} |`
             );
         });
     }
@@ -2731,6 +2779,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             { id: 'tpRMult', name: 'TP R-Multiple', type: 'number', value: 3.0, min: 0.5, max: 20, step: 0.25 },
             { id: 'beTriggerR', name: 'BE Trigger R (Close)', type: 'number', value: 1.25, min: 0, max: 10, step: 0.05 },
             { id: 'feeCostR', name: 'Fee Cost (R)', type: 'number', value: 0.05, min: 0, max: 1, step: 0.01 },
+            { id: 'minSlPct', name: 'Min SL % (Skip Quiet, 0=Off)', type: 'number', value: 0.20, min: 0, max: 2.0, step: 0.05 },
+            { id: 'roundTripFeePct', name: 'Est. Round-Trip Fee (%)', type: 'number', value: 0.04, min: 0, max: 0.5, step: 0.01 },
             { id: 'accountBalance', name: 'Account Balance ($)', type: 'number', value: 10000, min: 100, max: 100000000, step: 100 },
             { id: 'riskPct', name: 'Risk Per Trade (%)', type: 'number', value: 1.0, min: 0.05, max: 20, step: 0.05 },
             { id: 'showWickRevWarnings', name: 'Show Wick Rev Warnings', type: 'boolean', value: true },
@@ -2783,6 +2833,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             tpRMult: this.getParam<number>('tpRMult', 3.0),
             beTriggerR: this.getParam<number>('beTriggerR', 1.25),
             feeCostR: this.getParam<number>('feeCostR', 0.05),
+            minSlPct: this.getParam<number>('minSlPct', 0.20),
+            roundTripFeePct: this.getParam<number>('roundTripFeePct', 0.04),
             accountBalance: this.getParam<number>('accountBalance', 10000),
             riskPct: this.getParam<number>('riskPct', 1.0),
             sweepSessionFilter,
@@ -5635,10 +5687,20 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             }
         }
         const filteredBy1mCount = baseIntervalMs === 60_000 ? (this.tradeSummary.filteredBy1mIndicatorsCount ?? 0) : 0;
-        if (this.tradeSummary.totalTrades > 0 || this.activeTrades.length > 0 || filteredBy1mCount > 0) {
+        const filteredByMinSlCount = this.tradeSummary.filteredByMinSlCount ?? 0;
+        if (this.tradeSummary.totalTrades > 0 || this.activeTrades.length > 0 || filteredBy1mCount > 0 || filteredByMinSlCount > 0) {
             const netSign = this.tradeSummary.totalNetR >= 0 ? '+' : '';
             const fltSuffix = filteredBy1mCount > 0 ? ` · flt:${filteredBy1mCount}` : '';
-            parts.push(`${this.tradeSummary.totalTrades}T (${netSign}${this.tradeSummary.totalNetR.toFixed(2)}R)${fltSuffix}`);
+            const slSkipSuffix = filteredByMinSlCount > 0 ? ` · sl<:${filteredByMinSlCount}` : '';
+            let activeSlSuffix = '';
+            if (this.activeTrades.length > 0) {
+                const a = this.activeTrades[0];
+                const aSlPct = a.slPct !== undefined && Number.isFinite(a.slPct)
+                    ? a.slPct
+                    : (a.entryPrice > 0 ? (a.stopDist / a.entryPrice) * 100 : 0);
+                if (aSlPct > 0) activeSlSuffix = ` · sl:${aSlPct.toFixed(2)}%`;
+            }
+            parts.push(`${this.tradeSummary.totalTrades}T (${netSign}${this.tradeSummary.totalNetR.toFixed(2)}R)${activeSlSuffix}${fltSuffix}${slSkipSuffix}`);
         }
 
         return {
