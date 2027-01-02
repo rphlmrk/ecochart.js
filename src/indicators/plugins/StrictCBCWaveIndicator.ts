@@ -491,6 +491,22 @@ export interface StrictCBCWaveTeacherState {
     readonly cvdProxyState: CVDProxyState | null;
     readonly closeHistory: readonly number[];
     readonly prevClose: number | null;
+    readonly m1CbcState: StrictCBCState | null;
+    readonly m1PrevPivot: StrictZigZagPivot | null;
+    readonly m1SubIdx: number;
+    readonly m1ResetPending: boolean;
+    readonly m1PhaseHighClose: number;
+    readonly m1PhaseLowClose: number;
+    readonly m1WaveState: StrictCBCWaveLabelerState;
+    readonly m1LegPivots: number;
+    readonly m1LegMssFlips: number;
+    readonly m1LegMacSweepsBull: number;
+    readonly m1LegMacSweepsBear: number;
+    readonly m1LegMicSweeps: number;
+    readonly m1LegHlCount: number;
+    readonly m1LegLhCount: number;
+    readonly m1LegBrkTotal: number;
+    readonly m1LegBrkBody: number;
 }
 
 export interface StrictCBCWaveTelemetry {
@@ -509,6 +525,16 @@ export interface StrictCBCWaveTelemetry {
     readonly rawCvd20Ratio?: number | null;
     readonly cvdDiv30Dir?: 1 | -1 | 0 | null;
     readonly cvdDiv60Dir?: 1 | -1 | 0 | null;
+    readonly m1Mode?: StrictCBCWaveMode | null;
+    readonly m1InRange?: boolean | null;
+    readonly m1LegPivots?: number | null;
+    readonly m1LegMssFlips?: number | null;
+    readonly m1LegMacSweepsBull?: number | null;
+    readonly m1LegMacSweepsBear?: number | null;
+    readonly m1LegMicSweeps?: number | null;
+    readonly m1LegHlCount?: number | null;
+    readonly m1LegLhCount?: number | null;
+    readonly m1LegBodyCloseRatio?: number | null;
     readonly rangeTop: number | null;
     readonly rangeBot: number | null;
     readonly prevLegFib50: number | null;
@@ -2833,7 +2859,18 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 { name: 'confirmed_wave_event', type: 'string', extract: t => t.confirmedWaveEvent },
                 { name: 'pivot_bar_index', type: 'number', nullable: true, extract: t => t.confirmedPivotsOnBar.length > 0 ? t.confirmedPivotsOnBar[t.confirmedPivotsOnBar.length - 1].barIndex : null },
                 { name: 'pivot_price', type: 'number', nullable: true, extract: t => t.confirmedPivotsOnBar.length > 0 ? t.confirmedPivotsOnBar[t.confirmedPivotsOnBar.length - 1].price : null },
-                { name: 'pivot_type', type: 'string', nullable: true, extract: t => t.confirmedPivotsOnBar.length > 0 ? t.confirmedPivotsOnBar[t.confirmedPivotsOnBar.length - 1].type : null }
+                { name: 'pivot_type', type: 'string', nullable: true, extract: t => t.confirmedPivotsOnBar.length > 0 ? t.confirmedPivotsOnBar[t.confirmedPivotsOnBar.length - 1].type : null },
+                { name: 'atr_14', type: 'number', nullable: true, extract: t => t.atr14 > 0 ? t.atr14 : null },
+                { name: 'm1_mode', type: 'string', nullable: true, extract: t => t.m1Mode ?? null },
+                { name: 'm1_in_range', type: 'boolean', nullable: true, extract: t => t.m1InRange ?? null },
+                { name: 'm1_leg_pivots', type: 'number', nullable: true, extract: t => t.m1LegPivots ?? null },
+                { name: 'm1_leg_mss_flips', type: 'number', nullable: true, extract: t => t.m1LegMssFlips ?? null },
+                { name: 'm1_leg_mac_sweeps_bull', type: 'number', nullable: true, extract: t => t.m1LegMacSweepsBull ?? null },
+                { name: 'm1_leg_mac_sweeps_bear', type: 'number', nullable: true, extract: t => t.m1LegMacSweepsBear ?? null },
+                { name: 'm1_leg_mic_sweeps', type: 'number', nullable: true, extract: t => t.m1LegMicSweeps ?? null },
+                { name: 'm1_leg_hl_count', type: 'number', nullable: true, extract: t => t.m1LegHlCount ?? null },
+                { name: 'm1_leg_lh_count', type: 'number', nullable: true, extract: t => t.m1LegLhCount ?? null },
+                { name: 'm1_leg_body_close_ratio', type: 'number', nullable: true, extract: t => t.m1LegBodyCloseRatio ?? null }
             ]
         };
     }
@@ -2926,7 +2963,23 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             exhaustState: null,
             cvdProxyState: createInitialCVDProxyState(),
             closeHistory: Object.freeze([]),
-            prevClose: null
+            prevClose: null,
+            m1CbcState: null,
+            m1PrevPivot: null,
+            m1SubIdx: 0,
+            m1ResetPending: true,
+            m1PhaseHighClose: NaN,
+            m1PhaseLowClose: NaN,
+            m1WaveState: createInitialWaveLabelerState(),
+            m1LegPivots: 0,
+            m1LegMssFlips: 0,
+            m1LegMacSweepsBull: 0,
+            m1LegMacSweepsBear: 0,
+            m1LegMicSweeps: 0,
+            m1LegHlCount: 0,
+            m1LegLhCount: 0,
+            m1LegBrkTotal: 0,
+            m1LegBrkBody: 0
         };
     }
 
@@ -2940,7 +2993,20 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
         confirmationBarIndex: number,
         confirmationTimestamp: number,
         config: StrictCBCWaveConfig,
-        seq: number
+        seq: number,
+        atr14: number,
+        m1Context: {
+            readonly m1Mode: StrictCBCWaveMode | null;
+            readonly m1InRange: boolean | null;
+            readonly m1LegPivots: number | null;
+            readonly m1LegMssFlips: number | null;
+            readonly m1LegMacSweepsBull: number | null;
+            readonly m1LegMacSweepsBear: number | null;
+            readonly m1LegMicSweeps: number | null;
+            readonly m1LegHlCount: number | null;
+            readonly m1LegLhCount: number | null;
+            readonly m1LegBodyCloseRatio: number | null;
+        }
     ): CausalTeacherEvent {
         return {
             eventId: `${this.id}_${config.symbol}_${config.timeframe}_${confirmationTimestamp}_${seq}`,
@@ -2977,6 +3043,17 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 inRange: waveState.inRange,
                 rangeTop: waveState.rangeTop,
                 rangeBot: waveState.rangeBot,
+                atr14: atr14 > 0 ? atr14 : null,
+                m1Mode: m1Context.m1Mode,
+                m1InRange: m1Context.m1InRange,
+                m1LegPivots: m1Context.m1LegPivots,
+                m1LegMssFlips: m1Context.m1LegMssFlips,
+                m1LegMacSweepsBull: m1Context.m1LegMacSweepsBull,
+                m1LegMacSweepsBear: m1Context.m1LegMacSweepsBear,
+                m1LegMicSweeps: m1Context.m1LegMicSweeps,
+                m1LegHlCount: m1Context.m1LegHlCount,
+                m1LegLhCount: m1Context.m1LegLhCount,
+                m1LegBodyCloseRatio: m1Context.m1LegBodyCloseRatio,
                 timeframe: config.timeframe,
                 largeCandleSplit: config.largeCandleSplit,
                 sweepLabelMode: config.sweepLabelMode
@@ -3072,6 +3149,145 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
             close: candle.close
         };
 
+        const trackM1 = config.isHTF && config.baseIntervalMs === 60_000;
+        let nextM1CbcState: StrictCBCState | null = null;
+        let nextM1PrevPivot: StrictZigZagPivot | null = null;
+        let nextM1SubIdx = 0;
+        let nextM1ResetPending = true;
+        let nextM1PhaseHighClose = NaN;
+        let nextM1PhaseLowClose = NaN;
+        let nextM1WaveState: StrictCBCWaveLabelerState = prevState.m1WaveState;
+        let m1LegPivots = 0;
+        let m1LegMssFlips = 0;
+        let m1LegMacSweepsBull = 0;
+        let m1LegMacSweepsBear = 0;
+        let m1LegMicSweeps = 0;
+        let m1LegHlCount = 0;
+        let m1LegLhCount = 0;
+        let m1LegBrkTotal = 0;
+        let m1LegBrkBody = 0;
+
+        if (trackM1) {
+            const m1UseReset = resetActive || prevState.m1CbcState == null || prevState.m1ResetPending !== false;
+            const m1Step: {
+                readonly nextState: StrictCBCState;
+                readonly confirmedPivot: StrictZigZagPivot | null;
+            } = m1UseReset
+                ? stepStrictCBCWithReset(
+                    cbcCandleBase,
+                    barIndex,
+                    prevState.m1CbcState ?? null,
+                    prevState.m1PrevPivot ?? null,
+                    isDiscontinuity || hasMissingBaseBar
+                )
+                : stepStrictCBC(cbcCandleBase, barIndex, prevState.m1CbcState!);
+
+            nextM1CbcState = m1Step.nextState;
+            const m1ConfirmedPivot = m1Step.confirmedPivot;
+            nextM1PrevPivot = m1ConfirmedPivot
+                ? m1ConfirmedPivot
+                : (m1UseReset ? null : (prevState.m1PrevPivot ?? null));
+            nextM1SubIdx = barIndex + 1;
+            nextM1ResetPending = false;
+
+            const m1Close = Number.isFinite(candle.close) ? candle.close : NaN;
+            const m1PreFlipHighClose = (!m1UseReset && prevState.m1CbcState!.isBullish && candle.high > prevState.m1CbcState!.phaseHigh)
+                ? m1Close
+                : (m1UseReset ? m1Close : prevState.m1PhaseHighClose);
+            const m1PreFlipLowClose = (!m1UseReset && !prevState.m1CbcState!.isBullish && candle.low < prevState.m1CbcState!.phaseLow)
+                ? m1Close
+                : (m1UseReset ? m1Close : prevState.m1PhaseLowClose);
+            nextM1PhaseHighClose = nextM1CbcState.phaseHighIdx === barIndex
+                ? m1Close
+                : (m1UseReset ? m1Close : prevState.m1PhaseHighClose);
+            nextM1PhaseLowClose = nextM1CbcState.phaseLowIdx === barIndex
+                ? m1Close
+                : (m1UseReset ? m1Close : prevState.m1PhaseLowClose);
+
+            nextM1WaveState = m1UseReset || !prevState.m1WaveState ? createInitialWaveLabelerState() : prevState.m1WaveState;
+            if (!resetActive) {
+                m1LegPivots = prevState.m1LegPivots ?? 0;
+                m1LegMssFlips = prevState.m1LegMssFlips ?? 0;
+                m1LegMacSweepsBull = prevState.m1LegMacSweepsBull ?? 0;
+                m1LegMacSweepsBear = prevState.m1LegMacSweepsBear ?? 0;
+                m1LegMicSweeps = prevState.m1LegMicSweeps ?? 0;
+                m1LegHlCount = prevState.m1LegHlCount ?? 0;
+                m1LegLhCount = prevState.m1LegLhCount ?? 0;
+                m1LegBrkTotal = prevState.m1LegBrkTotal ?? 0;
+                m1LegBrkBody = prevState.m1LegBrkBody ?? 0;
+            }
+            if (m1ConfirmedPivot) {
+                const m1PivotClose = m1ConfirmedPivot.type === 'high' ? m1PreFlipHighClose : m1PreFlipLowClose;
+                const m1WaveRes = stepStrictCBCWaveLabeler(nextM1WaveState, m1ConfirmedPivot, config.sweepLabelMode, m1PivotClose);
+                nextM1WaveState = m1WaveRes.nextState;
+                const n = m1WaveRes.node;
+                m1LegPivots += 1;
+                if (n.evKind === 'MAC_MSS') {
+                    m1LegMssFlips += 1;
+                } else if (n.evKind === 'MAC_SWEEP') {
+                    if (n.macroSweepDir === 1 || (n.macroSweepDir == null && n.type === 'high')) {
+                        m1LegMacSweepsBull += 1;
+                    } else {
+                        m1LegMacSweepsBear += 1;
+                    }
+                } else if (n.evKind === 'MIC_SWEEP') {
+                    m1LegMicSweeps += 1;
+                }
+                if (n.failedExtremeKind === 'MAC_HL') {
+                    m1LegHlCount += 1;
+                } else if (n.failedExtremeKind === 'MAC_LH') {
+                    m1LegLhCount += 1;
+                }
+                if (n.evKind === 'MAC_BRK' || n.evKind === 'MIC_BRK') {
+                    m1LegBrkTotal += 1;
+                    if (n.bodyClosedPastRef === true) m1LegBrkBody += 1;
+                }
+            }
+        }
+
+        const m1Telemetry = trackM1 ? {
+            m1Mode: nextM1WaveState.mode,
+            m1InRange: nextM1WaveState.inRange,
+            m1LegPivots,
+            m1LegMssFlips,
+            m1LegMacSweepsBull,
+            m1LegMacSweepsBear,
+            m1LegMicSweeps,
+            m1LegHlCount,
+            m1LegLhCount,
+            m1LegBodyCloseRatio: m1LegBrkTotal > 0 ? m1LegBrkBody / m1LegBrkTotal : null
+        } : {
+            m1Mode: null,
+            m1InRange: null,
+            m1LegPivots: null,
+            m1LegMssFlips: null,
+            m1LegMacSweepsBull: null,
+            m1LegMacSweepsBear: null,
+            m1LegMicSweeps: null,
+            m1LegHlCount: null,
+            m1LegLhCount: null,
+            m1LegBodyCloseRatio: null
+        };
+
+        const emptyM1StateFields = {
+            m1CbcState: null,
+            m1PrevPivot: null,
+            m1SubIdx: 0,
+            m1ResetPending: true,
+            m1PhaseHighClose: NaN,
+            m1PhaseLowClose: NaN,
+            m1WaveState: prevState.m1WaveState,
+            m1LegPivots: 0,
+            m1LegMssFlips: 0,
+            m1LegMacSweepsBull: 0,
+            m1LegMacSweepsBear: 0,
+            m1LegMicSweeps: 0,
+            m1LegHlCount: 0,
+            m1LegLhCount: 0,
+            m1LegBrkTotal: 0,
+            m1LegBrkBody: 0
+        };
+
         // ---------------------------------------------------------------------
         // MODE 1: Native Chart Timeframe
         // ---------------------------------------------------------------------
@@ -3132,7 +3348,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     waveNodesOnBar.push(waveRes.node);
                     if (waveRes.macroRef) macroRefAnnotationsOnBar.push(waveRes.macroRef);
                     nextEventSeq += 1;
-                    events.push(this.buildWaveEvent(waveRes.node, nextWaveState, barIndex, candle.time, config, nextEventSeq));
+                    events.push(this.buildWaveEvent(waveRes.node, nextWaveState, barIndex, candle.time, config, nextEventSeq, atr14, m1Telemetry));
                 }
 
                 const lastNode = waveNodesOnBar.length > 0 ? waveNodesOnBar[waveNodesOnBar.length - 1] : null;
@@ -3161,7 +3377,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         exhaustState: nextExhaustState,
                         cvdProxyState: nextCvdProxyState,
                         closeHistory: nextCloseHistory,
-                        prevClose: nextPrevClose
+                        prevClose: nextPrevClose,
+                        ...emptyM1StateFields
                     },
                     telemetry: {
                         barIndex,
@@ -3179,6 +3396,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                         rawCvd20Ratio,
                         cvdDiv30Dir,
                         cvdDiv60Dir,
+                        ...m1Telemetry,
                         rangeTop: nextWaveState.rangeTop,
                         rangeBot: nextWaveState.rangeBot,
                         prevLegFib50: nextWaveState.prevLegFib50,
@@ -3318,7 +3536,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     if (waveRes.macroRef) macroRefAnnotationsOnBar.push(waveRes.macroRef);
 
                     nextEventSeq += 1;
-                    events.push(this.buildWaveEvent(waveRes.node, waveState, barIndex, candle.time, config, nextEventSeq));
+                    events.push(this.buildWaveEvent(waveRes.node, waveState, barIndex, candle.time, config, nextEventSeq, atr14, m1Telemetry));
                 } else if (subDisc) {
                     pPivot = null;
                 }
@@ -3354,7 +3572,8 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     exhaustState: nextExhaustState,
                     cvdProxyState: nextCvdProxyState,
                     closeHistory: nextCloseHistory,
-                    prevClose: nextPrevClose
+                    prevClose: nextPrevClose,
+                    ...emptyM1StateFields
                 },
                 telemetry: {
                     barIndex,
@@ -3372,6 +3591,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     rawCvd20Ratio,
                     cvdDiv30Dir,
                     cvdDiv60Dir,
+                    ...m1Telemetry,
                     rangeTop: waveState.rangeTop,
                     rangeBot: waveState.rangeBot,
                     prevLegFib50: waveState.prevLegFib50,
@@ -3503,7 +3723,23 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     exhaustState: nextExhaustState,
                     cvdProxyState: nextCvdProxyState,
                     closeHistory: nextCloseHistory,
-                    prevClose: nextPrevClose
+                    prevClose: nextPrevClose,
+                    m1CbcState: nextM1CbcState,
+                    m1PrevPivot: nextM1PrevPivot,
+                    m1SubIdx: nextM1SubIdx,
+                    m1ResetPending: nextM1ResetPending,
+                    m1PhaseHighClose: nextM1PhaseHighClose,
+                    m1PhaseLowClose: nextM1PhaseLowClose,
+                    m1WaveState: nextM1WaveState,
+                    m1LegPivots,
+                    m1LegMssFlips,
+                    m1LegMacSweepsBull,
+                    m1LegMacSweepsBear,
+                    m1LegMicSweeps,
+                    m1LegHlCount,
+                    m1LegLhCount,
+                    m1LegBrkTotal,
+                    m1LegBrkBody
                 },
                 telemetry: {
                     barIndex,
@@ -3521,6 +3757,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                     rawCvd20Ratio,
                     cvdDiv30Dir,
                     cvdDiv60Dir,
+                    ...m1Telemetry,
                     rangeTop: waveState.rangeTop,
                     rangeBot: waveState.rangeBot,
                     prevLegFib50: waveState.prevLegFib50,
@@ -3650,7 +3887,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 if (waveRes.macroRef) macroRefAnnotationsOnBar.push(waveRes.macroRef);
 
                 nextEventSeq += 1;
-                events.push(this.buildWaveEvent(waveRes.node, waveState, barIndex, candle.time, config, nextEventSeq));
+                events.push(this.buildWaveEvent(waveRes.node, waveState, barIndex, candle.time, config, nextEventSeq, atr14, m1Telemetry));
             }
 
             subIdx += 1;
@@ -3684,7 +3921,23 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 exhaustState: nextExhaustState,
                 cvdProxyState: nextCvdProxyState,
                 closeHistory: nextCloseHistory,
-                prevClose: nextPrevClose
+                prevClose: nextPrevClose,
+                m1CbcState: nextM1CbcState,
+                m1PrevPivot: nextM1PrevPivot,
+                m1SubIdx: nextM1SubIdx,
+                m1ResetPending: nextM1ResetPending,
+                m1PhaseHighClose: nextM1PhaseHighClose,
+                m1PhaseLowClose: nextM1PhaseLowClose,
+                m1WaveState: nextM1WaveState,
+                m1LegPivots: confirmedPivotsOnBar.length > 0 ? 0 : m1LegPivots,
+                m1LegMssFlips: confirmedPivotsOnBar.length > 0 ? 0 : m1LegMssFlips,
+                m1LegMacSweepsBull: confirmedPivotsOnBar.length > 0 ? 0 : m1LegMacSweepsBull,
+                m1LegMacSweepsBear: confirmedPivotsOnBar.length > 0 ? 0 : m1LegMacSweepsBear,
+                m1LegMicSweeps: confirmedPivotsOnBar.length > 0 ? 0 : m1LegMicSweeps,
+                m1LegHlCount: confirmedPivotsOnBar.length > 0 ? 0 : m1LegHlCount,
+                m1LegLhCount: confirmedPivotsOnBar.length > 0 ? 0 : m1LegLhCount,
+                m1LegBrkTotal: confirmedPivotsOnBar.length > 0 ? 0 : m1LegBrkTotal,
+                m1LegBrkBody: confirmedPivotsOnBar.length > 0 ? 0 : m1LegBrkBody
             },
             telemetry: {
                 barIndex,
@@ -3702,6 +3955,7 @@ export class StrictCBCWaveIndicator extends CausalTeacherIndicator<
                 rawCvd20Ratio,
                 cvdDiv30Dir,
                 cvdDiv60Dir,
+                ...m1Telemetry,
                 rangeTop: waveState.rangeTop,
                 rangeBot: waveState.rangeBot,
                 prevLegFib50: waveState.prevLegFib50,

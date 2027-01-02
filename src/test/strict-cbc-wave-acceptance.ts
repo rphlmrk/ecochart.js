@@ -1044,7 +1044,23 @@ export function runStrictCBCWaveAcceptanceTests(): void {
             closeHistory: [],
             prevClose: 96,
             exhaustState: null,
-            cvdProxyState: null
+            cvdProxyState: null,
+            m1CbcState: null,
+            m1PrevPivot: null,
+            m1SubIdx: 0,
+            m1ResetPending: true,
+            m1PhaseHighClose: NaN,
+            m1PhaseLowClose: NaN,
+            m1WaveState: createInitialWaveLabelerState(),
+            m1LegPivots: 0,
+            m1LegMssFlips: 0,
+            m1LegMacSweepsBull: 0,
+            m1LegMacSweepsBear: 0,
+            m1LegMicSweeps: 0,
+            m1LegHlCount: 0,
+            m1LegLhCount: 0,
+            m1LegBrkTotal: 0,
+            m1LegBrkBody: 0
         });
 
         // Feed 5 x 1m bars (12:10..12:14) forming a 5m bucket closing at 93.5 (< -E = 94) WITHOUT forming a new -G low pivot
@@ -1800,5 +1816,165 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         indQ.destroy();
     }
 
-    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (15/15 suites)');
+    // 16. atr_14 & causal 1m-inside-5m (m1_*) export columns, counter reset, gap reset, and native-mode nulls
+    {
+        const indM1 = new StrictCBCWaveIndicator();
+        indM1.setParam('timeframe', '5m');
+        indM1.setParam('largeCandleSplit', 'Off');
+
+        const spec = indM1.getExportSpec();
+        assert(spec.columns.length === 44, `Expected 44 export columns (33 + 11), got ${spec.columns.length}`);
+        const reserved = new Set(['source_timestamp', 'open', 'high', 'low', 'close', 'volume']);
+        for (const col of spec.columns) {
+            assert(!reserved.has(col.name), `Export column '${col.name}' must not collide with reserved OHLCV columns`);
+        }
+        const expectedAdded = [
+            'atr_14',
+            'm1_mode',
+            'm1_in_range',
+            'm1_leg_pivots',
+            'm1_leg_mss_flips',
+            'm1_leg_mac_sweeps_bull',
+            'm1_leg_mac_sweeps_bear',
+            'm1_leg_mic_sweeps',
+            'm1_leg_hl_count',
+            'm1_leg_lh_count',
+            'm1_leg_body_close_ratio'
+        ];
+        for (const name of expectedAdded) {
+            const col = spec.columns.find(c => c.name === name);
+            assert(Boolean(col && col.nullable === true), `Export spec must include nullable column '${name}'`);
+        }
+        const atrCol = spec.columns.find(c => c.name === 'atr_14')!;
+        assert(atrCol.extract(makeTelemetry({ barIndex: 0, timestamp: tGolden, atr14: 0 })) === null, 'atr_14 returns null when atr14 <= 0');
+        approxEq(atrCol.extract(makeTelemetry({ barIndex: 0, timestamp: tGolden, atr14: 12.5 })) as number, 12.5, 1e-9, 'atr_14 returns finite positive atr14');
+
+        // 1m base + 5m HTF: populate causally, verify pivot reset & event structuralContext mirror
+        const cfgHtf = {
+            symbol: 'BTCUSDT',
+            timeframe: '5m',
+            baseIntervalMs: 60_000,
+            zoneIntervalMs: 300_000,
+            expectedBarsPerBucket: 5,
+            isHTF: true,
+            largeCandleSplit: 'Off' as const,
+            sweepLabelMode: 'Continue + Prefix (U, S V, W)' as const
+        };
+        let stHtf = indM1.createInitialTeacherState(cfgHtf);
+        const start16 = Date.UTC(2026, 0, 5, 10, 0, 0);
+        let sawPositiveM1Pivots = false;
+        let sawEventWithM1 = false;
+        let sawPost5mPivotReset = false;
+        let prev5mPivotBar = false;
+        let prevM1LegPivots = 0;
+        let prevBarEventPivots = 0;
+
+        for (let i = 0; i < 160; i++) {
+            // Fast 1m oscillations inside slower 5m swings to trigger both 1m pivots and 5m pivots
+            const macro = Math.sin(i * 0.14) * 20;
+            const micro = Math.sin(i * 1.45) * 4;
+            const open = 100 + macro + micro;
+            const close = open + (i % 2 === 0 ? 1.8 : -1.8);
+            const high = Math.max(open, close) + 1.2;
+            const low = Math.min(open, close) - 1.2;
+            const step = indM1.stepBar(
+                { time: start16 + i * 60_000, open, high, low, close, volume: 100 + (i % 5) * 10 },
+                i,
+                stHtf,
+                cfgHtf,
+                false
+            );
+            stHtf = step.nextState;
+            const t = step.telemetry;
+
+            assert(t.m1Mode === 'TREND_BULL' || t.m1Mode === 'TREND_BEAR' || t.m1Mode === 'RANGE_BULL' || t.m1Mode === 'RANGE_BEAR',
+                `HTF 1m+5m must populate m1Mode at bar ${i}`);
+            assert(typeof t.m1InRange === 'boolean', `HTF 1m+5m must populate boolean m1InRange at bar ${i}`);
+            assert(typeof t.m1LegPivots === 'number' && t.m1LegPivots >= 0, `m1LegPivots must be non-negative number at bar ${i}`);
+            if ((t.m1LegPivots ?? 0) > 0) sawPositiveM1Pivots = true;
+            if (prev5mPivotBar && prevBarEventPivots > 0 && (t.m1LegPivots ?? 0) <= 1) {
+                sawPost5mPivotReset = true;
+            }
+            const stepEvents = step.events ?? [];
+            if (stepEvents.length > 0) {
+                const ctx = stepEvents[0].structuralContext as Record<string, unknown>;
+                assert(ctx.m1LegPivots === t.m1LegPivots, 'buildWaveEvent structuralContext.m1LegPivots must match telemetry snapshot');
+                assert(ctx.m1Mode === t.m1Mode, 'buildWaveEvent structuralContext.m1Mode must match telemetry snapshot');
+                assert(ctx.atr14 === (t.atr14 > 0 ? t.atr14 : null), 'buildWaveEvent structuralContext.atr14 must match atr_14');
+                sawEventWithM1 = true;
+                prev5mPivotBar = true;
+                prevBarEventPivots = t.m1LegPivots ?? 0;
+            } else {
+                prev5mPivotBar = false;
+                prevBarEventPivots = 0;
+            }
+            prevM1LegPivots = t.m1LegPivots ?? 0;
+        }
+        assert(sawPositiveM1Pivots, '1m+5m HTF must accumulate positive m1LegPivots');
+        assert(sawEventWithM1, '1m+5m HTF must emit at least one 5m wave event with m1_* structuralContext');
+        assert(sawPost5mPivotReset, 'm1 per-leg counters must reset after a 5m pivot confirms');
+
+        // Gap reset clears m1_* accumulators back to 0 cleanly
+        assert(prevM1LegPivots >= 0, 'sanity check');
+        const gapBar = indM1.stepBar(
+            { time: start16 + 170 * 60_000, open: 105, high: 106, low: 104, close: 105, volume: 100 },
+            160,
+            stHtf,
+            cfgHtf,
+            false
+        );
+        assert(
+            gapBar.telemetry.m1LegPivots === 0 &&
+            gapBar.telemetry.m1LegMssFlips === 0 &&
+            gapBar.telemetry.m1LegMacSweepsBull === 0 &&
+            gapBar.telemetry.m1LegMacSweepsBear === 0 &&
+            gapBar.telemetry.m1LegMicSweeps === 0 &&
+            gapBar.telemetry.m1LegHlCount === 0 &&
+            gapBar.telemetry.m1LegLhCount === 0 &&
+            gapBar.telemetry.m1LegBodyCloseRatio === null,
+            'Timestamp gap must reset all m1_* leg counters to 0 / null'
+        );
+
+        // Native 5m (!isHTF) keeps all 10 m1_* fields strictly null
+        const cfgNative5m = {
+            symbol: 'BTCUSDT',
+            timeframe: '5m',
+            baseIntervalMs: 300_000,
+            zoneIntervalMs: 300_000,
+            expectedBarsPerBucket: 1,
+            isHTF: false,
+            largeCandleSplit: 'Off' as const,
+            sweepLabelMode: 'Continue + Prefix (U, S V, W)' as const
+        };
+        let stN5 = indM1.createInitialTeacherState(cfgNative5m);
+        for (let i = 0; i < 20; i++) {
+            const p = 100 + Math.sin(i * 0.7) * 5;
+            const resN5 = indM1.stepBar(
+                { time: start16 + i * 300_000, open: p, high: p + 2, low: p - 2, close: p + 0.5, volume: 100 },
+                i,
+                stN5,
+                cfgNative5m,
+                false
+            );
+            stN5 = resN5.nextState;
+            const tn = resN5.telemetry;
+            assert(
+                tn.m1Mode === null &&
+                tn.m1InRange === null &&
+                tn.m1LegPivots === null &&
+                tn.m1LegMssFlips === null &&
+                tn.m1LegMacSweepsBull === null &&
+                tn.m1LegMacSweepsBear === null &&
+                tn.m1LegMicSweeps === null &&
+                tn.m1LegHlCount === null &&
+                tn.m1LegLhCount === null &&
+                tn.m1LegBodyCloseRatio === null,
+                `Native 5m (!isHTF) must keep all 10 m1_* fields null at bar ${i}`
+            );
+        }
+
+        indM1.destroy();
+    }
+
+    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (16/16 suites)');
 }
