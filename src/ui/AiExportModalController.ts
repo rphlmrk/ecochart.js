@@ -37,10 +37,13 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
     const exportModeSelect = document.getElementById('select-ai-export-mode') as HTMLSelectElement | null;
     const dynamicTeacherSelect = document.getElementById('select-ai-dynamic-teacher') as HTMLSelectElement | null;
     const dynamicTeacherContainer = document.getElementById('ai-dynamic-teacher-container');
+    const dynamicTeacherSelectRow = document.getElementById('ai-dynamic-teacher-select-row');
+    const teacherSplitCheck = document.getElementById('check-ai-teacher-split') as HTMLInputElement | null;
     const splitSettings = document.getElementById('ai-split-settings');
     const mtfSettings = document.getElementById('ai-export-mtf-row');
     const companionSection = document.getElementById('ai-companion-teachers-section');
     const companionList = document.getElementById('ai-companion-teachers-list');
+    const companionTitle = document.getElementById('ai-companion-teachers-title');
     const btnCompanionAll = document.getElementById('btn-ai-companion-all');
     const btnCompanionNone = document.getElementById('btn-ai-companion-none');
     const syncChartParamsCheck = document.getElementById('check-ai-sync-chart-params') as HTMLInputElement | null;
@@ -197,6 +200,16 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
         return selected;
     };
 
+    const getSingleTeacherFallback = (): CompanionTeacherSelection | undefined => {
+        const type = dynamicTeacherSelect?.value;
+        const entry = dynamicTeacherEntries.find(candidate => candidate.type === type);
+        if (!entry) return undefined;
+        const shouldSync = syncChartParamsCheck?.checked ?? true;
+        const matched = shouldSync ? findMatchingActiveIndicator(entry) : null;
+        const params = matched ? serializeIndicatorParams(matched) : undefined;
+        return params ? { type: entry.type, params } : { type: entry.type };
+    };
+
     const getSelectedCompanionWarmupMode = (): CompanionWarmupMode => {
         return companionWarmupSelect?.value === 'COLD_TEACHER_ISOLATED'
             ? 'COLD_TEACHER_ISOLATED'
@@ -205,9 +218,11 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
 
     btnCompanionAll?.addEventListener('click', () => {
         for (const cb of companionCheckboxes.values()) cb.checked = true;
+        updateExportModeControls();
     });
     btnCompanionNone?.addEventListener('click', () => {
         for (const cb of companionCheckboxes.values()) cb.checked = false;
+        updateExportModeControls();
     });
     syncChartParamsCheck?.addEventListener('change', refreshCompanionSyncBadges);
 
@@ -215,30 +230,69 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
         const mode = exportModeSelect?.value ?? 'split';
         const splitMode = mode === 'split';
         const dynamicMode = mode === 'teacher';
+        const teacherSplitMode = dynamicMode && (teacherSplitCheck?.checked ?? false);
+        const splitControlsVisible = splitMode || teacherSplitMode;
+        const hasCompanionSelection = Array.from(companionCheckboxes.values()).some(cb => cb.checked);
         const manualSplit = (splitStrategySelect?.value ?? 'auto') === 'manual';
-        if (splitSettings) splitSettings.style.display = splitMode ? 'grid' : 'none';
+        if (splitSettings) splitSettings.style.display = splitControlsVisible ? 'grid' : 'none';
         if (dynamicTeacherContainer) dynamicTeacherContainer.style.display = dynamicMode ? 'block' : 'none';
+        if (dynamicTeacherSelectRow) dynamicTeacherSelectRow.style.display = dynamicMode && !hasCompanionSelection ? 'block' : 'none';
         if (mtfSettings) mtfSettings.style.display = dynamicMode ? 'none' : 'flex';
-        if (companionSection) companionSection.style.display = dynamicMode ? 'none' : 'flex';
+        if (companionSection) companionSection.style.display = 'flex';
+        if (companionTitle) companionTitle.textContent = dynamicMode ? 'Catalog Teachers' : 'Companion Catalog Teachers';
         if (companionWarmupRow) {
-            companionWarmupRow.style.opacity = splitMode ? '1' : '0.5';
+            companionWarmupRow.style.opacity = splitControlsVisible ? '1' : '0.5';
         }
         if (companionWarmupSelect) {
-            companionWarmupSelect.disabled = !splitMode;
+            companionWarmupSelect.disabled = !splitControlsVisible;
         }
         if (v51PackageSection) v51PackageSection.style.display = dynamicMode ? 'none' : 'block';
-        if (splitDateInput) splitDateInput.style.display = splitMode && manualSplit ? 'block' : 'none';
-        if (autoSplitNote) autoSplitNote.style.display = splitMode && !manualSplit ? 'block' : 'none';
+        if (splitDateInput) splitDateInput.style.display = splitControlsVisible && manualSplit ? 'block' : 'none';
+        if (autoSplitNote) autoSplitNote.style.display = splitControlsVisible && !manualSplit ? 'block' : 'none';
         if (exportStartLabel) {
             exportStartLabel.textContent = dynamicMode
-                ? 'Export Dynamic Teacher'
+                ? teacherSplitMode ? 'Export Teacher Discovery + Holdout' : 'Export Catalog Teachers'
                 : splitMode ? 'Export Discovery + Holdout' : 'Export Single V5.1 Folder';
         }
     };
+    for (const checkbox of companionCheckboxes.values()) {
+        checkbox.addEventListener('change', updateExportModeControls);
+    }
     exportModeSelect?.addEventListener('change', updateExportModeControls);
     splitStrategySelect?.addEventListener('change', updateExportModeControls);
+    teacherSplitCheck?.addEventListener('change', updateExportModeControls);
     updateExportModeControls();
     refreshCompanionSyncBadges();
+
+    const resolveSplitIndex = (buffer: Float64Array, splitStrategy: string): number => {
+        const candleCount = buffer.length / 6;
+        const firstTimestamp = buffer[0];
+        const lastTimestamp = buffer[(candleCount - 1) * 6];
+        if (splitStrategy === 'manual') {
+            const splitEnd = Date.parse(`${splitDateInput?.value ?? ''}T23:59:59.999Z`);
+            if (!Number.isSafeInteger(splitEnd)) throw new Error('Invalid Split Date (UTC).');
+            let low = 0;
+            let high = candleCount;
+            while (low < high) {
+                const mid = Math.floor((low + high) / 2);
+                if (buffer[mid * 6] <= splitEnd) low = mid + 1;
+                else high = mid;
+            }
+            return low - 1;
+        }
+        if (lastTimestamp - firstTimestamp > 45 * 86_400_000) {
+            const holdoutStartTarget = lastTimestamp - 30 * 86_400_000;
+            let low = 0;
+            let high = candleCount;
+            while (low < high) {
+                const mid = Math.floor((low + high) / 2);
+                if (buffer[mid * 6] <= holdoutStartTarget) low = mid + 1;
+                else high = mid;
+            }
+            return low - 1;
+        }
+        return Math.floor(candleCount * 0.75) - 1;
+    };
 
     // Initialize default dates (today & 30 days prior)
     const nowIso = new Date().toISOString().split('T')[0];
@@ -377,7 +431,9 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
             return;
         }
         const splitStrategy = splitStrategySelect?.value ?? 'auto';
-        if (exportMode === 'split' && splitStrategy === 'manual' && !splitDateInput?.value) {
+        const teacherSplitEnabled = exportMode === 'teacher' && (teacherSplitCheck?.checked ?? false);
+        const splitEnabled = exportMode === 'split' || teacherSplitEnabled;
+        if (splitEnabled && splitStrategy === 'manual' && !splitDateInput?.value) {
             alert('Select a Split Date (UTC) or choose Auto-Split.');
             return;
         }
@@ -385,7 +441,11 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
             (document.getElementById('check-ai-3m5m-mtf') as HTMLInputElement | null)?.checked ?? true;
         const requireContiguous =
             (document.getElementById('check-ai-strict-contiguous') as HTMLInputElement | null)?.checked ?? false;
-        const companionTeachers = exportMode === 'teacher' ? [] : getSelectedCompanionTeachers();
+        const selectedCompanionTeachers = getSelectedCompanionTeachers();
+        const teacherSelections = selectedCompanionTeachers.length > 0
+            ? selectedCompanionTeachers
+            : [getSingleTeacherFallback()].filter((selection): selection is CompanionTeacherSelection => selection !== undefined);
+        const companionTeachers = exportMode === 'teacher' ? teacherSelections : selectedCompanionTeachers;
         const companionWarmupMode = getSelectedCompanionWarmupMode();
         const companionSuffix = companionTeachers.length > 0
             ? ` + ${companionTeachers.length} companion teacher${companionTeachers.length === 1 ? '' : 's'}`
@@ -478,59 +538,64 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
             };
 
             if (exportMode === 'teacher') {
-                const teacherType = dynamicTeacherSelect?.value;
-                if (!teacherType || !dynamicTeacherEntries.some(entry => entry.type === teacherType)) {
-                    throw new Error('Choose a catalog CausalTeacherIndicator to export.');
+                if (teacherSelections.length === 0) {
+                    throw new Error('Choose a catalog CausalTeacherIndicator or select one from the checklist.');
                 }
-                if (loadingTitle) loadingTitle.textContent = 'Streaming Dynamic Teacher Export';
-                const { exportDynamicTeacherBrowserToFolderOrOpfs } = await import('../data/DynamicTeacherExporter');
-                const dynamicResult = await exportDynamicTeacherBrowserToFolderOrOpfs({
-                    indicator: teacherType,
-                    rawCandleBuffer,
-                    symbol: exportSymbol,
-                    timeframe: exportInterval,
-                    intervalMs,
-                    rootDirHandle: selectedDirHandle,
-                    signal: exportAbortController.signal,
-                    onProgress: (processed, total) => onExportProgress(
-                        Math.floor(processed / total * 100),
-                        `Exported ${processed.toLocaleString()} / ${total.toLocaleString()} teacher observations`
-                    )
-                });
-                if (loadingDetail) {
-                    loadingDetail.textContent = `Exported ${dynamicResult.manifest.candleCount.toLocaleString()} observations and ${dynamicResult.manifest.eventCount.toLocaleString()} events to '${dynamicResult.folderName}'.`;
+                if (teacherSplitEnabled) {
+                    const candleCount = rawCandleBuffer.length / 6;
+                    if (candleCount < 2) throw new Error('Teacher split export requires at least two candles.');
+                    const splitIndex = resolveSplitIndex(rawCandleBuffer, splitStrategy);
+                    if (splitIndex < 0 || splitIndex >= candleCount - 1) {
+                        throw new Error('Split Date must leave at least one candle in Discovery and Holdout.');
+                    }
+                    const splitTimestampInclusive = rawCandleBuffer[splitIndex * 6];
+                    if (loadingTitle) loadingTitle.textContent = `Streaming ${teacherSelections.length} Catalog Teacher(s) (Discovery + Holdout)`;
+                    const { exportCatalogTeachersSplitToFolderOrOpfs } = await import('../data/V51SplitBrowserExporter');
+                    const teacherSplit = await exportCatalogTeachersSplitToFolderOrOpfs({
+                        rawCandleBuffer,
+                        symbol: exportSymbol,
+                        interval: exportInterval,
+                        intervalMs,
+                        splitTimestampInclusive,
+                        rootDirHandle: selectedDirHandle ?? undefined,
+                        companionTeachers: teacherSelections,
+                        companionWarmupMode,
+                        signal: exportAbortController.signal,
+                        buildTimestamp: Date.now(),
+                        onProgress: onExportProgress
+                    });
+                    if (loadingDetail) {
+                        loadingDetail.textContent = teacherSplit.destinationType === 'opfs'
+                            ? `Catalog teacher files downloaded as Discovery__* and Holdout__*. Holdout warm-up: ${teacherSplit.warmupCandleCount} bars (${companionWarmupMode}).`
+                            : `Exported '${teacherSplit.discoveryFolderName}' and '${teacherSplit.holdoutFolderName}'. Holdout warm-up: ${teacherSplit.warmupCandleCount} bars (${companionWarmupMode}).`;
+                    }
+                    console.info('Catalog teacher split export complete:', teacherSplit);
+                } else {
+                    if (loadingTitle) loadingTitle.textContent = `Streaming ${teacherSelections.length} Catalog Teacher(s)`;
+                    const { exportCatalogTeachersToFolderOrOpfs } = await import('../data/V51SplitBrowserExporter');
+                    const teacherResult = await exportCatalogTeachersToFolderOrOpfs({
+                        rawCandleBuffer,
+                        symbol: exportSymbol,
+                        interval: exportInterval,
+                        intervalMs,
+                        rootDirHandle: selectedDirHandle ?? undefined,
+                        companionTeachers: teacherSelections,
+                        companionWarmupMode,
+                        signal: exportAbortController.signal,
+                        onProgress: onExportProgress
+                    });
+                    const teacherCount = teacherResult.result.manifest.teachers.length;
+                    const observationCount = teacherResult.result.manifest.teachers.reduce((sum, teacher) => sum + teacher.candleCount, 0);
+                    const eventCount = teacherResult.result.manifest.teachers.reduce((sum, teacher) => sum + teacher.eventCount, 0);
+                    if (loadingDetail) {
+                        loadingDetail.textContent = `Exported ${teacherCount} catalog teacher(s): ${observationCount.toLocaleString()} observations and ${eventCount.toLocaleString()} events to '${teacherResult.folderName}'.`;
+                    }
+                    console.info('Catalog teacher export complete:', teacherResult);
                 }
-                console.info('Dynamic teacher export complete:', dynamicResult);
             } else if (exportMode === 'split') {
                 const candleCount = rawCandleBuffer.length / 6;
                 if (candleCount < 2) throw new Error('Split export requires at least two candles.');
-                const firstTimestamp = rawCandleBuffer[0];
-                const lastTimestamp = rawCandleBuffer[(candleCount - 1) * 6];
-                let splitIndex: number;
-                if (splitStrategy === 'manual') {
-                    const splitEnd = Date.parse(`${splitDateInput!.value}T23:59:59.999Z`);
-                    if (!Number.isSafeInteger(splitEnd)) throw new Error('Invalid Split Date (UTC).');
-                    let low = 0;
-                    let high = candleCount;
-                    while (low < high) {
-                        const mid = Math.floor((low + high) / 2);
-                        if (rawCandleBuffer[mid * 6] <= splitEnd) low = mid + 1;
-                        else high = mid;
-                    }
-                    splitIndex = low - 1;
-                } else if (lastTimestamp - firstTimestamp > 45 * 86_400_000) {
-                    const holdoutStartTarget = lastTimestamp - 30 * 86_400_000;
-                    let low = 0;
-                    let high = candleCount;
-                    while (low < high) {
-                        const mid = Math.floor((low + high) / 2);
-                        if (rawCandleBuffer[mid * 6] <= holdoutStartTarget) low = mid + 1;
-                        else high = mid;
-                    }
-                    splitIndex = low - 1;
-                } else {
-                    splitIndex = Math.floor(candleCount * 0.75) - 1;
-                }
+                const splitIndex = resolveSplitIndex(rawCandleBuffer, splitStrategy);
                 if (splitIndex < 0 || splitIndex >= candleCount - 1) {
                     throw new Error('Split Date must leave at least one candle in Discovery and Holdout.');
                 }
@@ -548,7 +613,7 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
                     include3m5mMtf,
                     requireContiguous,
                     requirePositiveWarmup: true,
-                    rootDirHandle: selectedDirHandle,
+                    rootDirHandle: selectedDirHandle ?? undefined,
                     sourceTimestampBounds: sourceBounds,
                     companionTeachers: companionTeachers.length > 0 ? companionTeachers : undefined,
                     companionWarmupMode,
@@ -580,7 +645,7 @@ export function initAiExportModal(ctx: AiExportModalContext): AiExportModalContr
                     include3m5mMtf,
                     timeframes: ['1m', '3m', '5m'] as const,
                     requireContiguous,
-                    rootDirHandle: selectedDirHandle,
+                    rootDirHandle: selectedDirHandle ?? undefined,
                     sourceTimestampBounds: sourceBounds,
                     companionTeachers: companionTeachers.length > 0 ? companionTeachers : undefined,
                     companionWarmupMode,

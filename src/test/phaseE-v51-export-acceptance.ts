@@ -9,6 +9,7 @@ import {
     validateML1ExportRequestAgainstManifest
 } from '../indicators/mlr1/integration/ML1IntegrationTypes';
 import { buildV51ExportArtifacts, type V51ExportArtifacts } from '../data/AIExporter';
+import { exportDynamicTeacherBrowserToFolderOrOpfs } from '../data/DynamicTeacherExporter';
 import {
     exportV51ToFolderOrOpfs,
     type StreamingSink
@@ -145,6 +146,60 @@ class InMemoryV51TestSink implements StreamingSink {
         }
         this.files.set(fileName, this.decoder.decode(merged));
         this.chunks.delete(fileName);
+    }
+}
+
+class MemoryOpfsDirectory {
+    public readonly directories = new Map<string, MemoryOpfsDirectory>();
+    public readonly files = new Map<string, { bytes: Uint8Array }>();
+
+    public async getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<MemoryOpfsDirectory> {
+        const existing = this.directories.get(name);
+        if (existing) return existing;
+        if (!options?.create) throw new DOMException('Missing directory', 'NotFoundError');
+        const created = new MemoryOpfsDirectory();
+        this.directories.set(name, created);
+        return created;
+    }
+
+    public async getFileHandle(name: string, options?: { create?: boolean }) {
+        let file = this.files.get(name);
+        if (!file && options?.create) {
+            file = { bytes: new Uint8Array() };
+            this.files.set(name, file);
+        }
+        if (!file) throw new DOMException('Missing file', 'NotFoundError');
+        return {
+            createWritable: async () => {
+                const chunks: Uint8Array[] = [];
+                return {
+                    write: async (data: ArrayBuffer | Uint8Array) => {
+                        chunks.push(data instanceof Uint8Array ? data.slice() : new Uint8Array(data.slice(0)));
+                    },
+                    close: async () => {
+                        const length = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+                        const merged = new Uint8Array(length);
+                        let offset = 0;
+                        for (const chunk of chunks) {
+                            merged.set(chunk, offset);
+                            offset += chunk.length;
+                        }
+                        file!.bytes = merged;
+                    },
+                    abort: async () => { chunks.length = 0; }
+                };
+            },
+            getFile: async () => {
+                const bytes = file!.bytes;
+                const buffer = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength) as ArrayBuffer;
+                return new File([buffer], name);
+            }
+        };
+    }
+
+    public async removeEntry(name: string, _options?: { recursive?: boolean }): Promise<void> {
+        if (this.directories.delete(name) || this.files.delete(name)) return;
+        throw new DOMException('Missing entry', 'NotFoundError');
     }
 }
 
@@ -1534,6 +1589,46 @@ export async function runPhaseEV51ExportAcceptanceTests(): Promise<boolean> {
             abortSink.files.size === 0,
             'AbortSignal cancellation must delete all partial files'
         );
+    });
+
+    await runTest('12b. Dynamic Teacher null directory handle uses OPFS and returns the OPFS destination', async () => {
+        if (typeof document === 'undefined' || typeof navigator === 'undefined' || !navigator.storage) return;
+        const root = new MemoryOpfsDirectory();
+        const storage = navigator.storage;
+        const originalGetDirectory = Object.getOwnPropertyDescriptor(storage, 'getDirectory');
+        const originalAnchorClick = HTMLAnchorElement.prototype.click;
+        let folderName = '';
+        try {
+            Object.defineProperty(storage, 'getDirectory', {
+                configurable: true,
+                value: async () => root
+            });
+            HTMLAnchorElement.prototype.click = function () { };
+            const result = await exportDynamicTeacherBrowserToFolderOrOpfs({
+                indicator: 'CVD_PROXY',
+                rawCandleBuffer: toFloat64Buffer(wave.slice(0, 240)),
+                symbol: 'SOLUSDT',
+                timeframe: '1m',
+                intervalMs: dt,
+                rootDirHandle: null,
+                folderName: 'null-root-opfs-teacher-export',
+                buildTimestamp: 1_800_000_000_000
+            });
+            folderName = result.folderName;
+            assert(result.destinationType === 'opfs', `null rootDirHandle must report OPFS, got '${result.destinationType}'`);
+            assert(root.directories.get(folderName)?.files.size === 3, 'OPFS teacher export must create its three files before download handoff');
+            await root.removeEntry(folderName, { recursive: true });
+        } finally {
+            HTMLAnchorElement.prototype.click = originalAnchorClick;
+            if (originalGetDirectory) {
+                Object.defineProperty(storage, 'getDirectory', originalGetDirectory);
+            } else {
+                Reflect.deleteProperty(storage, 'getDirectory');
+            }
+            if (folderName && root.directories.has(folderName)) {
+                await root.removeEntry(folderName, { recursive: true });
+            }
+        }
     });
 
     await runTest('13. ML1IntegrationTypes accepts clean V5.1, rejects mismatched schemas, and UI routes V5.1 streaming', async () => {

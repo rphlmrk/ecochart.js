@@ -2342,8 +2342,14 @@
           </select>
         </div>
         <div id="ai-dynamic-teacher-container" style="display: none; margin-top: 8px; padding: 9px 10px; background: rgba(41, 98, 255, 0.08); border: 1px solid var(--chart-grid, #2A2E39); border-radius: 6px;">
-          <label for="select-ai-dynamic-teacher" style="display: block; font-size: 10px; color: #787B86; text-transform: uppercase; font-weight: 700; margin-bottom: 6px;">Teacher</label>
-          <select id="select-ai-dynamic-teacher" style="width: 100%; background: var(--chart-bg, #131722); color: var(--chart-text, #D1D4DC); border: 1px solid var(--chart-grid, #434651); border-radius: 4px; padding: 5px 8px; font-size: 11px; outline: none;"></select>
+          <div id="ai-dynamic-teacher-select-row">
+            <label for="select-ai-dynamic-teacher" style="display: block; font-size: 10px; color: #787B86; text-transform: uppercase; font-weight: 700; margin-bottom: 6px;">Single-Teacher Fallback</label>
+            <select id="select-ai-dynamic-teacher" style="width: 100%; background: var(--chart-bg, #131722); color: var(--chart-text, #D1D4DC); border: 1px solid var(--chart-grid, #434651); border-radius: 4px; padding: 5px 8px; font-size: 11px; outline: none;"></select>
+          </div>
+          <label style="display: flex; align-items: center; gap: 6px; margin-top: 8px; cursor: pointer; color: var(--chart-text, #D1D4DC); font-size: 11px;">
+            <input type="checkbox" id="check-ai-teacher-split" style="cursor: pointer; accent-color: var(--chart-accent, #2962FF);" />
+            <span>Split Discovery + Holdout</span>
+          </label>
         </div>
         <div id="ai-split-settings" style="display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; margin-top: 8px; padding: 9px 10px; background: rgba(41, 98, 255, 0.08); border: 1px solid var(--chart-grid, #2A2E39); border-radius: 6px;">
           <label for="select-ai-split-strategy" style="font-size: 10px; color: #787B86; text-transform: uppercase; font-weight: 700; align-self: center;">Split Point</label>
@@ -2369,7 +2375,7 @@
       <!-- Companion Catalog Teachers (Split & Single V5.1 Modes) -->
       <div id="ai-companion-teachers-section" style="padding: 10px 12px; background: rgba(41, 98, 255, 0.06); border: 1px solid var(--chart-grid, #2A2E39); border-radius: 6px; display: flex; flex-direction: column; gap: 8px;">
         <div style="display: flex; align-items: center; justify-content: space-between; gap: 8px;">
-          <div style="font-size: 10px; font-weight: 700; color: #787B86; text-transform: uppercase; letter-spacing: 0.5px;">Companion Catalog Teachers</div>
+          <div id="ai-companion-teachers-title" style="font-size: 10px; font-weight: 700; color: #787B86; text-transform: uppercase; letter-spacing: 0.5px;">Companion Catalog Teachers</div>
           <div style="display: flex; gap: 6px;">
             <button id="btn-ai-companion-all" type="button" style="background: transparent; border: 1px solid var(--chart-grid, #434651); color: var(--chart-text, #D1D4DC); padding: 2px 8px; border-radius: 4px; font-size: 10px; font-weight: 600; cursor: pointer;">Select All</button>
             <button id="btn-ai-companion-none" type="button" style="background: transparent; border: 1px solid var(--chart-grid, #434651); color: #A0A5B5; padding: 2px 8px; border-radius: 4px; font-size: 10px; font-weight: 600; cursor: pointer;">Clear</button>

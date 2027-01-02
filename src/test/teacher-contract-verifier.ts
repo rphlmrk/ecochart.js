@@ -1,5 +1,6 @@
 import { DataStore } from '../data/DataStore';
 import { assertZeroTierCLeakageRecursive, exportDynamicTeacherToSinks } from '../data/DynamicTeacherExporter';
+import { runCatalogTeacherStreamExport } from '../data/CatalogTeacherStreamRunner';
 import { IncrementalSha256, type StreamingSink } from '../data/StreamingDatasetExporter';
 import type { Graphics } from 'pixi.js';
 import type { ChartRenderer } from '../renderer/ChartRenderer';
@@ -1465,6 +1466,28 @@ async function verifyExtractEventsHardening(): Promise<void> {
     assert(expandRows[2][1] === '2' && expandRows[2][4] === 'EXPANDED_B' && expandRows[2][5] === 'bear',
         `Expanded row 1 must fall back to barIndex=2 without inheriting barEvents[0]: ${JSON.stringify(expandRows[2])}`);
     expandTeacher.destroy();
+
+    // 5. Teacher-only catalog contracts accept an explicit null V5.1 link and emit only teacher artifacts
+    const catalogMem = makeMemorySink();
+    const catalogRes = await runCatalogTeacherStreamExport({
+        sink: catalogMem.sink,
+        symbol: 'TESTUSDT',
+        timeframe: '1m',
+        baseIntervalMs: 60_000,
+        candleBuffer: rawCandleBuffer,
+        splitName: 'single',
+        splitStartTimestamp: candles[0].time,
+        companionTeachers: [{ type: 'CVD_PROXY' }],
+        linkedV51ManifestSha256: null,
+        buildTimestamp: 1_800_000_000_000
+    });
+    const catalogManifest = JSON.parse(new TextDecoder().decode(
+        joinChunks(catalogMem.files.get(catalogRes.manifestFileName) ?? [])
+    )) as { linkedV51ManifestSha256?: string | null };
+    assert(catalogManifest.linkedV51ManifestSha256 === null,
+        'Teacher-only catalog manifest must preserve an explicit null V5.1 link');
+    assert(catalogRes.fileNames.every(name => name.includes('_TEACHER_') || name.endsWith('_CatalogTeachers_Manifest.json')),
+        'Teacher-only catalog runner must emit no V5.1 artifacts');
 }
 
 export async function runTeacherContractVerificationTests(): Promise<boolean> {

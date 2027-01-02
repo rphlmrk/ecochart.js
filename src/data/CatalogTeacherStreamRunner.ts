@@ -60,7 +60,7 @@ export interface CatalogTeachersManifest {
     readonly splitName: CompanionSplitName;
     readonly companionWarmupMode: CompanionWarmupMode;
     readonly warmupCandleCount: number;
-    readonly linkedV51ManifestSha256: string;
+    readonly linkedV51ManifestSha256: string | null;
     readonly holdoutEventIdPrefix: 'HOLD_' | null;
     readonly teachers: readonly CompanionTeacherManifestEntry[];
     readonly fileChecksums: Readonly<Record<string, string>>;
@@ -78,7 +78,7 @@ export interface CatalogTeacherStreamRequest {
     readonly splitStartTimestamp: number;
     readonly companionTeachers: readonly CompanionTeacherSelection[];
     readonly companionWarmupMode?: CompanionWarmupMode;
-    readonly linkedV51ManifestSha256: string;
+    readonly linkedV51ManifestSha256: string | null;
     readonly chunkSizeBytes?: number;
     readonly yieldIntervalCandles?: number;
     readonly buildTimestamp?: number;
@@ -349,8 +349,9 @@ export async function runCatalogTeacherStreamExport(
     if (warmupBuffer !== undefined && (!(warmupBuffer instanceof Float64Array) || warmupBuffer.length % 6 !== 0)) {
         throw new Error('Catalog Teacher Export Error: malformed warmupBuffer.');
     }
-    if (typeof linkedV51ManifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(linkedV51ManifestSha256)) {
-        throw new Error('Catalog Teacher Export Error: linkedV51ManifestSha256 must be a 64-char lowercase hex SHA-256.');
+    if (linkedV51ManifestSha256 !== null &&
+        (typeof linkedV51ManifestSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(linkedV51ManifestSha256))) {
+        throw new Error('Catalog Teacher Export Error: linkedV51ManifestSha256 must be null or a 64-char lowercase hex SHA-256.');
     }
     if (!Number.isSafeInteger(splitStartTimestamp) || splitStartTimestamp <= 0) {
         throw new Error(`Catalog Teacher Export Error: invalid splitStartTimestamp '${String(splitStartTimestamp)}'.`);
@@ -370,7 +371,7 @@ export async function runCatalogTeacherStreamExport(
     const rawWarmupCount = warmupBuffer ? warmupBuffer.length / 6 : 0;
     const shouldApplyWarmup = warmupMode === 'WARMED_SUPPRESSED' && rawWarmupCount > 0;
     const effectiveWarmupCount = shouldApplyWarmup ? rawWarmupCount : 0;
-    const applyHoldoutPrefix = splitName === 'holdout' && shouldApplyWarmup;
+    const applyHoldoutPrefix = splitName === 'holdout';
 
     if (shouldApplyWarmup && warmupBuffer) {
         let prevWarmTs: number | null = null;

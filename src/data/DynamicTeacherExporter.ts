@@ -445,7 +445,7 @@ export async function exportDynamicTeacherBrowserToFolderOrOpfs(
         ? crypto.randomUUID()
         : `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
     const folderName = request.folderName ?? `MLR1_${safeFilePart(request.symbol, 'symbol')}_${safeFilePart(request.timeframe, 'timeframe')}_Teacher_${executionId}`;
-    const usingPicker = request.rootDirHandle !== undefined;
+    const usingPicker = request.rootDirHandle != null;
     const rootHandle = request.rootDirHandle ?? await navigator.storage.getDirectory();
     try {
         await rootHandle.getDirectoryHandle(folderName);

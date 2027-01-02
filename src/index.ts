@@ -40,7 +40,11 @@ export async function runAllChronosV5VerificationSuites(
                 ['V5.1 Stage B Part 2', async () => (await import('./test/phaseE-v51-export-acceptance')).runPhaseEV51ExportAcceptanceTests()],
                 ['V5.1 Stage C (Chart)', async () => (await import('./test/phaseC-v5-chart-acceptance')).runPhaseCV5ChartAcceptanceTests()],
                 ['V5.1 Stage D (Integration)', async () => (await import('./test/phaseF-v51-integration-acceptance')).runPhaseFV51IntegrationAcceptanceTests()],
-                ['V5.1 Phase G (Catalog Companion Split)', async () => (await import('./test/phaseG-catalog-split-export-acceptance')).runPhaseGCatalogSplitExportAcceptanceTests()]
+                ['V5.1 Phase G (Catalog Companion Split)', async () => (await import('./test/phaseG-catalog-split-export-acceptance')).runPhaseGCatalogSplitExportAcceptanceTests()],
+                ['Strict CBC Wave', async () => {
+                    (await import('./test/strict-cbc-wave-acceptance')).runStrictCBCWaveAcceptanceTests();
+                    return true;
+                }]
             ] as ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>)
     ]);
     const res = await runSequentialVerificationSuites(suites);
@@ -66,7 +70,11 @@ async function runFastVerificationSuites(
                 ['V5 Step 3A', async () => (await import('./test/phaseD-v5-pipeline-censoring-acceptance')).runPhaseDV5Step3AAcceptanceTests()],
                 ['V5.1 Stage A', async () => (await import('./test/phaseE-v51-stageA-contract-acceptance')).runPhaseEV51StageAContractAcceptanceTests()],
                 ['V5.1 Stage B Part 1', async () => (await import('./test/phaseA-v51-mitigation-acceptance')).runPhaseAV51MitigationAcceptanceTests()],
-                ['V5.1 Phase G (Catalog Companion Split)', async () => (await import('./test/phaseG-catalog-split-export-acceptance')).runPhaseGCatalogSplitExportAcceptanceTests()]
+                ['V5.1 Phase G (Catalog Companion Split)', async () => (await import('./test/phaseG-catalog-split-export-acceptance')).runPhaseGCatalogSplitExportAcceptanceTests()],
+                ['Strict CBC Wave', async () => {
+                    (await import('./test/strict-cbc-wave-acceptance')).runStrictCBCWaveAcceptanceTests();
+                    return true;
+                }]
             ] as ReadonlyArray<readonly [string, () => boolean | Promise<boolean>]>)
     ]);
     const totalStarted = performance.now();
@@ -3896,6 +3904,7 @@ export class WorkspaceManager {
         (window as any).runPhaseEV51ExportAcceptanceTests = async () => (await import('./test/phaseE-v51-export-acceptance')).runPhaseEV51ExportAcceptanceTests();
         (window as any).runPhaseFV51IntegrationAcceptanceTests = async () => (await import('./test/phaseF-v51-integration-acceptance')).runPhaseFV51IntegrationAcceptanceTests();
         (window as any).runPhaseGCatalogSplitExportAcceptanceTests = async () => (await import('./test/phaseG-catalog-split-export-acceptance')).runPhaseGCatalogSplitExportAcceptanceTests();
+        (window as any).runStrictCBCWaveAcceptanceTests = async () => (await import('./test/strict-cbc-wave-acceptance')).runStrictCBCWaveAcceptanceTests();
         (window as any).runAllChronosV5VerificationSuites = runAllChronosV5VerificationSuites;
         (window as any).runFastVerificationSuites = runFastVerificationSuites;
         (window as any).runChronosV52SystemAcceptanceTests = async () => (await import('./test/chronos-v52-system-acceptance')).runChronosV52SystemAcceptanceTests();

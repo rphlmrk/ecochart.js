@@ -5,6 +5,10 @@ import {
     type CatalogTeachersManifest,
     type CompanionTeacherSelection
 } from '../data/CatalogTeacherStreamRunner';
+import {
+    exportCatalogTeachersSplitToFolderOrOpfs,
+    exportCatalogTeachersToFolderOrOpfs
+} from '../data/V51SplitBrowserExporter';
 import { exportDynamicTeacherToSinks } from '../data/DynamicTeacherExporter';
 import {
     exportV51SplitToSinks,
@@ -92,6 +96,57 @@ function makeMemorySink(locationKey: string, opts?: {
     };
 
     return { sink, files, writeOrder };
+}
+
+class MemoryBrowserDirectory {
+    public readonly directories = new Map<string, MemoryBrowserDirectory>();
+    public readonly files = new Map<string, { bytes: Uint8Array }>();
+    public readonly name: string;
+    private readonly failHoldoutCvdWrite: boolean;
+
+    public constructor(name: string, failHoldoutCvdWrite = false) {
+        this.name = name;
+        this.failHoldoutCvdWrite = failHoldoutCvdWrite;
+    }
+
+    public async getDirectoryHandle(name: string, options?: { create?: boolean }): Promise<MemoryBrowserDirectory> {
+        const existing = this.directories.get(name);
+        if (existing) return existing;
+        if (!options?.create) throw new DOMException('Missing directory', 'NotFoundError');
+        const created = new MemoryBrowserDirectory(name, this.failHoldoutCvdWrite);
+        this.directories.set(name, created);
+        return created;
+    }
+
+    public async getFileHandle(name: string, options?: { create?: boolean }) {
+        let file = this.files.get(name);
+        if (!file && options?.create) {
+            file = { bytes: new Uint8Array() };
+            this.files.set(name, file);
+        }
+        if (!file) throw new DOMException('Missing file', 'NotFoundError');
+        return {
+            createWritable: async () => {
+                const chunks: Uint8Array[] = [];
+                return {
+                    write: async (data: Uint8Array) => {
+                        if (this.failHoldoutCvdWrite && this.name.toLowerCase().includes('holdout') &&
+                            name.includes('TEACHER_CVD_PROXY_Observations.csv')) {
+                            throw new Error('Injected teacher-only Holdout failure');
+                        }
+                        chunks.push(data.slice());
+                    },
+                    close: async () => { file!.bytes = joinChunks(chunks); },
+                    abort: async () => { chunks.length = 0; }
+                };
+            }
+        };
+    }
+
+    public async removeEntry(name: string): Promise<void> {
+        if (this.directories.delete(name) || this.files.delete(name)) return;
+        throw new DOMException('Missing entry', 'NotFoundError');
+    }
 }
 
 function makeSynthetic1mCandles(count: number, startTsMs: number): Float64Array {
@@ -463,7 +518,180 @@ export async function runPhaseGCatalogSplitExportAcceptanceTests(): Promise<bool
             }
         });
 
-        console.log(`\nPhase G Acceptance Total: ${passed}/5 passed, 0 failed.\n`);
+        await runTest('6. Teacher-only single and split exports omit V5.1 artifacts and preserve Holdout isolation', async () => {
+            const candles = makeSynthetic1mCandles(600, startTs);
+            const selections: readonly CompanionTeacherSelection[] = [
+                { type: 'STRICT_CBC_WAVE', params: { timeframe: 'Current', largeCandleSplit: '0.40% (Synth3)' } },
+                { type: 'CVD_PROXY', params: { displayMode: 'Ratio 20m (-1..+1)', timeframe: 'Current' } }
+            ];
+            const root = new MemoryBrowserDirectory('teacher-only-root');
+            const single = await exportCatalogTeachersToFolderOrOpfs({
+                rawCandleBuffer: candles,
+                symbol,
+                interval,
+                intervalMs,
+                rootDirHandle: root,
+                folderName: 'teacher-single',
+                companionTeachers: selections,
+                companionWarmupMode: 'WARMED_SUPPRESSED',
+                buildTimestamp: 1_800_000_000_000
+            });
+            const singleDir = root.directories.get(single.folderName)!;
+            const singleManifest = JSON.parse(new TextDecoder().decode(
+                singleDir.files.get(single.result.manifestFileName)!.bytes
+            )) as CatalogTeachersManifest;
+            assert(single.destinationType === 'directory_picker', 'teacher-only single export must use the supplied directory handle');
+            assert(singleDir.files.size === 5, `teacher-only single export should write 4 CSVs + one catalog manifest, got ${singleDir.files.size}`);
+            assert(singleManifest.linkedV51ManifestSha256 === null, 'teacher-only single manifest must not link to a V5.1 manifest');
+            assert([...singleDir.files.keys()].every(name => name.includes('_TEACHER_') || name.endsWith('_CatalogTeachers_Manifest.json')),
+                'teacher-only single export must not write V5.1 files');
+
+            const splitIndex = 419;
+            const split = await exportCatalogTeachersSplitToFolderOrOpfs({
+                rawCandleBuffer: candles,
+                symbol,
+                interval,
+                intervalMs,
+                splitTimestampInclusive: candles[splitIndex * 6],
+                rootDirHandle: root,
+                discoveryFolderName: 'teacher-discovery',
+                holdoutFolderName: 'teacher-holdout',
+                maxWarmupCandles: 1050,
+                companionTeachers: selections,
+                companionWarmupMode: 'WARMED_SUPPRESSED',
+                buildTimestamp: 1_800_000_000_000
+            });
+            const discoveryDir = root.directories.get(split.discoveryFolderName)!;
+            const holdoutDir = root.directories.get(split.holdoutFolderName)!;
+            assert(discoveryDir.files.size === 5 && holdoutDir.files.size === 5,
+                'teacher-only split must write 2 teachers x 2 CSVs plus one manifest per split');
+            assert([...discoveryDir.files.keys(), ...holdoutDir.files.keys()].every(name =>
+                name.includes('_TEACHER_') || name.endsWith('_CatalogTeachers_Manifest.json')),
+            'teacher-only split must write zero V5.1 CSVs or V5.1 manifests');
+            assert(split.warmupCandleCount > 0 && split.warmupCandleCount <= 1050 &&
+                candles[(splitIndex + 1 - split.warmupCandleCount) * 6] % 900_000 === 0,
+            'teacher-only Holdout must use a bounded, positive warmup window');
+
+            const holdoutManifest = split.holdout.manifest;
+            assert(holdoutManifest.linkedV51ManifestSha256 === null, 'teacher-only Holdout manifest must have a null V5.1 link');
+            assert(holdoutManifest.holdoutEventIdPrefix === 'HOLD_', 'teacher-only Holdout manifest must declare HOLD_ IDs');
+            assert(holdoutManifest.companionWarmupMode === 'WARMED_SUPPRESSED', 'teacher-only Holdout manifest must record WARMED_SUPPRESSED');
+            const holdoutStart = candles[(splitIndex + 1) * 6];
+            const discoveryIds = new Set<string>();
+            for (const files of split.discovery.teacherFiles) {
+                const rows = parseCsvDocumentCRLF(new TextDecoder().decode(discoveryDir.files.get(files.events)!.bytes));
+                for (const row of rows.slice(1)) {
+                    const eventId = (JSON.parse(row[6]) as Record<string, unknown>).eventId;
+                    if (typeof eventId === 'string') discoveryIds.add(eventId);
+                }
+            }
+            for (const files of split.holdout.teacherFiles) {
+                const obsRows = parseCsvDocumentCRLF(new TextDecoder().decode(holdoutDir.files.get(files.observations)!.bytes));
+                const eventRows = parseCsvDocumentCRLF(new TextDecoder().decode(holdoutDir.files.get(files.events)!.bytes));
+                assert(obsRows.slice(1).every(row => Number(row[0]) >= holdoutStart), `${files.exportId}: pre-Holdout observation leaked`);
+                for (const row of eventRows.slice(1)) {
+                    assert(Number(row[3]) >= holdoutStart, `${files.exportId}: pre-Holdout event leaked`);
+                    const eventId = (JSON.parse(row[6]) as Record<string, unknown>).eventId;
+                    if (typeof eventId === 'string') {
+                        assert(eventId.startsWith('HOLD_'), `${files.exportId}: Holdout eventId lacks HOLD_ prefix`);
+                        assert(!discoveryIds.has(eventId), `${files.exportId}: Discovery/Holdout eventId collision`);
+                    }
+                }
+            }
+            for (const [dir, manifest] of [
+                [discoveryDir, split.discovery.manifest],
+                [holdoutDir, split.holdout.manifest]
+            ] as const) {
+                for (const [fileName, checksum] of Object.entries(manifest.fileChecksums)) {
+                    assert(sha256HexBytes(dir.files.get(fileName)!.bytes) === checksum, `${fileName}: catalog checksum mismatch`);
+                }
+            }
+        });
+
+        await runTest('7. Teacher-only split rolls back both directories after an injected Holdout error', async () => {
+            const root = new MemoryBrowserDirectory('teacher-only-rollback-root', true);
+            const candles = makeSynthetic1mCandles(240, startTs);
+            let failedWithOriginalError = false;
+            try {
+                await exportCatalogTeachersSplitToFolderOrOpfs({
+                    rawCandleBuffer: candles,
+                    symbol,
+                    interval,
+                    intervalMs,
+                    splitTimestampInclusive: candles[179 * 6],
+                    rootDirHandle: root,
+                    discoveryFolderName: 'rollback-discovery',
+                    holdoutFolderName: 'rollback-holdout',
+                    companionTeachers: [{ type: 'CVD_PROXY' }],
+                    companionWarmupMode: 'WARMED_SUPPRESSED'
+                });
+            } catch (error) {
+                failedWithOriginalError = error instanceof Error && error.message.includes('Injected teacher-only Holdout failure');
+            }
+            assert(failedWithOriginalError, 'teacher-only split must surface the injected Holdout failure');
+            assert(root.directories.size === 0, 'teacher-only split failure must roll back both split directories');
+        });
+
+        await runTest('8. Strict contiguous custom bounds are split-scoped and the first worker error survives sibling cancellation', async () => {
+            const candles = makeSynthetic1mCandles(240, startTs);
+            const splitIndex = 179;
+            const splitTimestampInclusive = candles[splitIndex * 6];
+            const endTimestamp = candles[(candles.length / 6 - 1) * 6];
+            const discMem = makeMemorySink('mem:strict_bounds_disc');
+            const holdMem = makeMemorySink('mem:strict_bounds_hold');
+            const strictRes = await exportV51SplitToSinks({
+                rawCandleBuffer: candles,
+                symbol,
+                interval,
+                intervalMs,
+                splitTimestampInclusive,
+                discoverySink: discMem.sink,
+                holdoutSink: holdMem.sink,
+                sourceTimestampBounds: { startTimestamp: startTs, endTimestamp },
+                requireContiguous: true,
+                requireFullAudit: true,
+                buildTimestamp: 1_800_000_000_000
+            });
+            assert(strictRes.discovery.manifest.startTimestamp === startTs &&
+                strictRes.discovery.manifest.endTimestamp === splitTimestampInclusive,
+            'Discovery uptime bounds must end at splitTimestampInclusive');
+            assert(strictRes.holdout.manifest.startTimestamp === splitTimestampInclusive + intervalMs &&
+                strictRes.holdout.manifest.endTimestamp === endTimestamp,
+            'Holdout uptime bounds must start at the first Holdout candle');
+
+            const rootCause = new Error('Injected Discovery worker root failure');
+            const failingDisc = makeMemorySink('mem:first-error_disc');
+            const failingHold = makeMemorySink('mem:first-error_hold');
+            let propagated: unknown;
+            try {
+                await exportV51SplitToSinks({
+                    rawCandleBuffer: candles,
+                    symbol,
+                    interval,
+                    intervalMs,
+                    splitTimestampInclusive,
+                    discoverySink: failingDisc.sink,
+                    holdoutSink: failingHold.sink,
+                    runExport: async request => {
+                        if (request.splitName === 'discovery') throw rootCause;
+                        return await new Promise((_, reject) => {
+                            const cancel = () => {
+                                const error = new Error('Sibling worker cancelled');
+                                error.name = 'AbortError';
+                                reject(error);
+                            };
+                            if (request.signal?.aborted) cancel();
+                            else request.signal?.addEventListener('abort', cancel, { once: true });
+                        });
+                    }
+                });
+            } catch (error) {
+                propagated = error;
+            }
+            assert(propagated === rootCause, 'split exporter must throw the first real worker failure, not sibling cancellation');
+        });
+
+        console.log(`\nPhase G Acceptance Total: ${passed}/8 passed, 0 failed.\n`);
         return true;
     } catch (err) {
         console.error('Phase G Acceptance FAILED:', err);

@@ -59,7 +59,6 @@ export async function exportV51ToFolderOrOpfsInWorker(
     const createdFiles = new Set<string>();
     const activeSinkOperations = new Set<Promise<void>>();
     let settled = false;
-    let cancelled = false;
 
     return new Promise<V51StreamingExportResult>((resolve, reject) => {
         const settle = (error?: Error, result?: V51StreamingExportResult) => {
@@ -72,7 +71,6 @@ export async function exportV51ToFolderOrOpfsInWorker(
         };
 
         const handleAbort = () => {
-            cancelled = true;
             worker.postMessage({ type: 'CANCEL' });
         };
         request.signal?.addEventListener('abort', handleAbort, { once: true });
@@ -188,11 +186,6 @@ export async function exportV51ToFolderOrOpfsInWorker(
                     cleanupErrors.push(cleanupError);
                 }
             }
-        }
-        if (cancelled || request.signal?.aborted) {
-            const cancelledError = new Error('V5.1 Export cancelled by user.');
-            cancelledError.name = 'AbortError';
-            error = cancelledError;
         }
         if (cleanupErrors.length > 0) {
             throw new AggregateError([error, ...cleanupErrors], 'V5.1 Worker Error: export failed and cleanup encountered errors.');

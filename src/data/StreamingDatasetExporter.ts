@@ -1136,6 +1136,10 @@ export async function exportV51SplitToSinks(params: {
     let discovery: V51StreamingExportResult | null = null;
     let holdout: V51StreamingExportResult | null = null;
     try {
+        const discoveryStartTimestamp = params.sourceTimestampBounds?.startTimestamp ?? minTs;
+        const discoveryEndTimestamp = discBuf[discBuf.length - 6];
+        const holdoutStartTimestamp = holdBuf[0];
+        const holdoutEndTimestamp = params.sourceTimestampBounds?.endTimestamp ?? maxTs;
         const discoveryRequest: V5StreamingExportRequest = {
             rawCandleBuffer: discBuf,
             symbol: params.symbol,
@@ -1146,7 +1150,10 @@ export async function exportV51SplitToSinks(params: {
             requireContiguous: requireContig,
             requireFullAudit: params.requireFullAudit,
             buildTimestamp: params.buildTimestamp,
-            sourceTimestampBounds: params.sourceTimestampBounds,
+            sourceTimestampBounds: {
+                startTimestamp: discoveryStartTimestamp,
+                endTimestamp: discoveryEndTimestamp
+            },
             splitName: 'discovery',
             companionTeachers: params.companionTeachers,
             companionWarmupMode: 'COLD_TEACHER_ISOLATED',
@@ -1169,7 +1176,10 @@ export async function exportV51SplitToSinks(params: {
             requireContiguous: requireContig,
             requireFullAudit: params.requireFullAudit,
             buildTimestamp: params.buildTimestamp,
-            sourceTimestampBounds: params.sourceTimestampBounds,
+            sourceTimestampBounds: {
+                startTimestamp: holdoutStartTimestamp,
+                endTimestamp: holdoutEndTimestamp
+            },
             splitName: 'holdout',
             companionTeachers: params.companionTeachers,
             companionWarmupMode: params.companionWarmupMode ?? 'COLD_TEACHER_ISOLATED',
@@ -1184,11 +1194,15 @@ export async function exportV51SplitToSinks(params: {
 
         if (params.runExport) {
             const parallelController = new AbortController();
+            let firstFailure: unknown;
             const abortParallel = () => parallelController.abort();
             params.signal?.addEventListener('abort', abortParallel, { once: true });
             if (params.signal?.aborted) parallelController.abort();
             const runParallel = (request: V5StreamingExportRequest) =>
                 params.runExport!({ ...request, signal: parallelController.signal }).catch(error => {
+                    if (!(error instanceof Error && error.name === 'AbortError') && firstFailure === undefined) {
+                        firstFailure = error;
+                    }
                     parallelController.abort();
                     throw error;
                 });
@@ -1199,6 +1213,7 @@ export async function exportV51SplitToSinks(params: {
             params.signal?.removeEventListener('abort', abortParallel);
             if (discoveryResult.status === 'fulfilled') discovery = discoveryResult.value;
             if (holdoutResult.status === 'fulfilled') holdout = holdoutResult.value;
+            if (firstFailure !== undefined) throw firstFailure;
             if (discoveryResult.status === 'rejected') throw discoveryResult.reason;
             if (holdoutResult.status === 'rejected') throw holdoutResult.reason;
         } else {

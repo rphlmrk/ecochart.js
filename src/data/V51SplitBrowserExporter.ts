@@ -5,10 +5,291 @@ import type {
     CompanionWarmupMode
 } from './CatalogTeacherStreamRunner';
 import {
+    runCatalogTeacherStreamExport,
+    type CatalogTeacherStreamResult
+} from './CatalogTeacherStreamRunner';
+import {
     StreamingDatasetExporter,
     exportV51SplitToSinks,
     type StreamingSink
 } from './StreamingDatasetExporter';
+
+function makeCatalogDirectorySink(folderHandle: any, locationKey: string): StreamingSink {
+    const writableMap = new Map<string, any>();
+    return {
+        getLocationKey: () => locationKey,
+        openFile: async fileName => {
+            const fileHandle = await folderHandle.getFileHandle(fileName, { create: true });
+            writableMap.set(fileName, await fileHandle.createWritable());
+        },
+        writeChunk: async (fileName, data) => {
+            const writable = writableMap.get(fileName);
+            if (!writable) throw new Error(`Catalog Teacher Sink Error: '${fileName}' is not open.`);
+            await writable.write(data);
+        },
+        closeFile: async fileName => {
+            const writable = writableMap.get(fileName);
+            if (!writable) return;
+            writableMap.delete(fileName);
+            await writable.close();
+        },
+        deleteFile: async fileName => {
+            const writable = writableMap.get(fileName);
+            if (writable) {
+                writableMap.delete(fileName);
+                try { await writable.abort(); } catch { }
+            }
+            try {
+                await folderHandle.removeEntry(fileName);
+            } catch (error: any) {
+                if (error?.name !== 'NotFoundError') throw error;
+            }
+        }
+    };
+}
+
+async function getCatalogExportParent(rootDirHandle: any): Promise<{
+    readonly parentHandle: any;
+    readonly destinationType: 'directory_picker' | 'opfs';
+}> {
+    if (rootDirHandle != null) {
+        return { parentHandle: rootDirHandle, destinationType: 'directory_picker' };
+    }
+    if (!StreamingDatasetExporter.isOpfsSupported()) {
+        throw new Error('Neither File System Access API nor OPFS is supported.');
+    }
+    return { parentHandle: await navigator.storage.getDirectory(), destinationType: 'opfs' };
+}
+
+async function assertDirectoryAbsent(parentHandle: any, directoryName: string): Promise<void> {
+    try {
+        await parentHandle.getDirectoryHandle(directoryName);
+        throw new Error(`Catalog Teacher Export Error: destination folder '${directoryName}' already exists.`);
+    } catch (error) {
+        if (!(error instanceof DOMException) || error.name !== 'NotFoundError') throw error;
+    }
+}
+
+async function downloadCatalogFiles(
+    folderHandle: any,
+    fileNames: readonly string[],
+    prefix: string
+): Promise<void> {
+    if (typeof document === 'undefined') {
+        throw new Error('Catalog Teacher OPFS export requires a DOM for browser download fallback.');
+    }
+    for (const fileName of fileNames) {
+        const fileHandle = await folderHandle.getFileHandle(fileName);
+        const file = await fileHandle.getFile();
+        const url = URL.createObjectURL(file);
+        const anchor = document.createElement('a');
+        anchor.href = url;
+        anchor.download = `${prefix}${fileName}`;
+        document.body.appendChild(anchor);
+        anchor.click();
+        setTimeout(() => {
+            anchor.remove();
+            URL.revokeObjectURL(url);
+        }, 1500);
+        await new Promise(resolve => setTimeout(resolve, 100));
+    }
+}
+
+export interface CatalogTeachersBrowserExportResult {
+    readonly result: CatalogTeacherStreamResult;
+    readonly destinationType: 'directory_picker' | 'opfs';
+    readonly folderName: string;
+}
+
+export async function exportCatalogTeachersToFolderOrOpfs(params: {
+    readonly rawCandleBuffer: Float64Array;
+    readonly symbol: string;
+    readonly interval: string;
+    readonly intervalMs: number;
+    readonly rootDirHandle?: any;
+    readonly folderName?: string;
+    readonly companionTeachers: readonly CompanionTeacherSelection[];
+    readonly companionWarmupMode?: CompanionWarmupMode;
+    readonly signal?: AbortSignal;
+    readonly buildTimestamp?: number;
+    readonly onProgress?: (pct: number, detail: string) => void;
+}): Promise<CatalogTeachersBrowserExportResult> {
+    const executionId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const folderName = params.folderName ?? `MLR1_${params.symbol}_${params.interval}_Teachers_${executionId}`;
+    const { parentHandle, destinationType } = await getCatalogExportParent(params.rootDirHandle);
+    await assertDirectoryAbsent(parentHandle, folderName);
+    const folderHandle = await parentHandle.getDirectoryHandle(folderName, { create: true });
+    const sink = makeCatalogDirectorySink(folderHandle, `${destinationType}:${folderName}`);
+    try {
+        const result = await runCatalogTeacherStreamExport({
+            sink,
+            symbol: params.symbol,
+            timeframe: params.interval,
+            baseIntervalMs: params.intervalMs,
+            candleBuffer: params.rawCandleBuffer,
+            splitName: 'single',
+            splitStartTimestamp: params.rawCandleBuffer[0],
+            companionTeachers: params.companionTeachers,
+            companionWarmupMode: params.companionWarmupMode,
+            linkedV51ManifestSha256: null,
+            signal: params.signal,
+            buildTimestamp: params.buildTimestamp,
+            onProgress: (processed, total, detail) => {
+                params.onProgress?.(Math.floor(processed / total * 100), detail);
+            }
+        });
+        if (destinationType === 'opfs') {
+            await downloadCatalogFiles(folderHandle, result.fileNames, '');
+            setTimeout(() => {
+                void parentHandle.removeEntry(folderName, { recursive: true }).catch(() => { });
+            }, 10_000);
+        }
+        return Object.freeze({ result, destinationType, folderName });
+    } catch (error) {
+        await parentHandle.removeEntry(folderName, { recursive: true }).catch(() => { });
+        throw error;
+    }
+}
+
+export interface CatalogTeachersSplitBrowserExportResult {
+    readonly discovery: CatalogTeacherStreamResult;
+    readonly holdout: CatalogTeacherStreamResult;
+    readonly destinationType: 'directory_picker' | 'opfs';
+    readonly discoveryFolderName: string;
+    readonly holdoutFolderName: string;
+    readonly warmupCandleCount: number;
+}
+
+export async function exportCatalogTeachersSplitToFolderOrOpfs(params: {
+    readonly rawCandleBuffer: Float64Array;
+    readonly symbol: string;
+    readonly interval: string;
+    readonly intervalMs: number;
+    readonly splitTimestampInclusive: number;
+    readonly rootDirHandle?: any;
+    readonly discoveryFolderName?: string;
+    readonly holdoutFolderName?: string;
+    readonly maxWarmupCandles?: number;
+    readonly companionTeachers: readonly CompanionTeacherSelection[];
+    readonly companionWarmupMode?: CompanionWarmupMode;
+    readonly signal?: AbortSignal;
+    readonly buildTimestamp?: number;
+    readonly onProgress?: (pct: number, detail: string) => void;
+}): Promise<CatalogTeachersSplitBrowserExportResult> {
+    const { rawCandleBuffer, intervalMs } = params;
+    if (!(rawCandleBuffer instanceof Float64Array) || rawCandleBuffer.length < 12 || rawCandleBuffer.length % 6 !== 0) {
+        throw new Error('Catalog Teacher Split Error: malformed or empty candle buffer.');
+    }
+    if (!Number.isSafeInteger(intervalMs) || intervalMs <= 0) {
+        throw new Error('Catalog Teacher Split Error: intervalMs must be a positive safe integer.');
+    }
+    const total = rawCandleBuffer.length / 6;
+    let discoveryEndIndex = -1;
+    for (let i = 0; i < total; i++) {
+        if (rawCandleBuffer[i * 6] <= params.splitTimestampInclusive) discoveryEndIndex = i;
+    }
+    if (discoveryEndIndex < 0 || discoveryEndIndex >= total - 1) {
+        throw new Error('Catalog Teacher Split Error: split timestamp must leave at least one bar in Discovery and Holdout.');
+    }
+    const maxWarmupCandles = params.maxWarmupCandles ?? 1050;
+    if (!Number.isSafeInteger(maxWarmupCandles) || maxWarmupCandles < 0 || maxWarmupCandles > 1050) {
+        throw new Error('Catalog Teacher Split Error: maxWarmupCandles must be an integer from 0 through 1050.');
+    }
+    const warmupMode = params.companionWarmupMode ?? 'WARMED_SUPPRESSED';
+    const holdoutStartIndex = discoveryEndIndex + 1;
+    let warmupStartIndex = holdoutStartIndex;
+    if (warmupMode === 'WARMED_SUPPRESSED' && maxWarmupCandles > 0) {
+        warmupStartIndex = Math.max(0, holdoutStartIndex - maxWarmupCandles);
+        while (warmupStartIndex < holdoutStartIndex &&
+            rawCandleBuffer[warmupStartIndex * 6] % 900_000 !== 0) {
+            warmupStartIndex++;
+        }
+    }
+    const warmupCandleCount = warmupMode === 'WARMED_SUPPRESSED'
+        ? holdoutStartIndex - warmupStartIndex
+        : 0;
+    const discoveryBuffer = rawCandleBuffer.subarray(0, (discoveryEndIndex + 1) * 6);
+    const holdoutBuffer = rawCandleBuffer.subarray(holdoutStartIndex * 6);
+    const warmupBuffer = warmupCandleCount > 0
+        ? rawCandleBuffer.subarray(warmupStartIndex * 6, holdoutStartIndex * 6)
+        : undefined;
+    const executionId = typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+        ? crypto.randomUUID()
+        : `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const discoveryFolderName = params.discoveryFolderName ?? `MLR1_${params.symbol}_${params.interval}_Teachers_Discovery_${executionId}`;
+    const holdoutFolderName = params.holdoutFolderName ?? `MLR1_${params.symbol}_${params.interval}_Teachers_Holdout_${executionId}`;
+    const { parentHandle, destinationType } = await getCatalogExportParent(params.rootDirHandle);
+    await assertDirectoryAbsent(parentHandle, discoveryFolderName);
+    await assertDirectoryAbsent(parentHandle, holdoutFolderName);
+    const teacherCount = params.companionTeachers.length;
+    try {
+        const discoveryHandle = await parentHandle.getDirectoryHandle(discoveryFolderName, { create: true });
+        const holdoutHandle = await parentHandle.getDirectoryHandle(holdoutFolderName, { create: true });
+        const discoverySink = makeCatalogDirectorySink(discoveryHandle, `${destinationType}:${discoveryFolderName}`);
+        const holdoutSink = makeCatalogDirectorySink(holdoutHandle, `${destinationType}:${holdoutFolderName}`);
+        const discovery = await runCatalogTeacherStreamExport({
+            sink: discoverySink,
+            symbol: params.symbol,
+            timeframe: params.interval,
+            baseIntervalMs: intervalMs,
+            candleBuffer: discoveryBuffer,
+            splitName: 'discovery',
+            splitStartTimestamp: discoveryBuffer[0],
+            companionTeachers: params.companionTeachers,
+            companionWarmupMode: 'COLD_TEACHER_ISOLATED',
+            linkedV51ManifestSha256: null,
+            signal: params.signal,
+            buildTimestamp: params.buildTimestamp,
+            onProgress: (processed, totalBars, detail) => params.onProgress?.(
+                Math.floor(processed / Math.max(1, totalBars * teacherCount) * 50),
+                `Discovery: ${detail}`
+            )
+        });
+        const holdout = await runCatalogTeacherStreamExport({
+            sink: holdoutSink,
+            symbol: params.symbol,
+            timeframe: params.interval,
+            baseIntervalMs: intervalMs,
+            candleBuffer: holdoutBuffer,
+            warmupBuffer,
+            splitName: 'holdout',
+            splitStartTimestamp: holdoutBuffer[0],
+            companionTeachers: params.companionTeachers,
+            companionWarmupMode: warmupMode,
+            linkedV51ManifestSha256: null,
+            signal: params.signal,
+            buildTimestamp: params.buildTimestamp,
+            onProgress: (processed, totalBars, detail) => params.onProgress?.(
+                50 + Math.floor(processed / Math.max(1, totalBars * teacherCount) * 50),
+                `Holdout: ${detail}`
+            )
+        });
+        if (destinationType === 'opfs') {
+            await downloadCatalogFiles(discoveryHandle, discovery.fileNames, 'Discovery__');
+            await downloadCatalogFiles(holdoutHandle, holdout.fileNames, 'Holdout__');
+            setTimeout(() => {
+                void parentHandle.removeEntry(discoveryFolderName, { recursive: true }).catch(() => { });
+                void parentHandle.removeEntry(holdoutFolderName, { recursive: true }).catch(() => { });
+            }, 10_000);
+        }
+        return Object.freeze({
+            discovery,
+            holdout,
+            destinationType,
+            discoveryFolderName,
+            holdoutFolderName,
+            warmupCandleCount
+        });
+    } catch (error) {
+        await Promise.all([
+            parentHandle.removeEntry(discoveryFolderName, { recursive: true }).catch(() => { }),
+            parentHandle.removeEntry(holdoutFolderName, { recursive: true }).catch(() => { })
+        ]);
+        throw error;
+    }
+}
 
 export async function exportV51SplitToFolderOrOpfs(params: {
     readonly rawCandleBuffer: Float64Array;
