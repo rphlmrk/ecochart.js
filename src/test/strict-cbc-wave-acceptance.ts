@@ -1,10 +1,12 @@
 import { DataStore } from '../data/DataStore';
 import { alertManager } from '../alerts/AlertManager';
 import {
+    STRICT_CBC_2WAY_MODEL,
     StrictCBCWaveIndicator,
     classifyStrictCBCGoldenTier,
     computeDirectionalEfficiency10,
     computeMacroSweepTradeSummary,
+    computeStrictCBC2WaySweepProb,
     createInitialWaveLabelerState,
     exportMacroSweepJournalMarkdown,
     getUtcSessionTag,
@@ -1823,7 +1825,7 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         indM1.setParam('largeCandleSplit', 'Off');
 
         const spec = indM1.getExportSpec();
-        assert(spec.columns.length === 44, `Expected 44 export columns (33 + 11), got ${spec.columns.length}`);
+        assert(spec.columns.length === 45, `Expected 45 export columns (33 + 11 + two_way_sweep_prob), got ${spec.columns.length}`);
         const reserved = new Set(['source_timestamp', 'open', 'high', 'low', 'close', 'volume']);
         for (const col of spec.columns) {
             assert(!reserved.has(col.name), `Export column '${col.name}' must not collide with reserved OHLCV columns`);
@@ -1839,7 +1841,8 @@ export function runStrictCBCWaveAcceptanceTests(): void {
             'm1_leg_mic_sweeps',
             'm1_leg_hl_count',
             'm1_leg_lh_count',
-            'm1_leg_body_close_ratio'
+            'm1_leg_body_close_ratio',
+            'two_way_sweep_prob'
         ];
         for (const name of expectedAdded) {
             const col = spec.columns.find(c => c.name === name);
@@ -1982,7 +1985,7 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         const defaultTradeCfg = indCfg.getTradeConfig();
         approxEq(defaultTradeCfg.minSlPct ?? -1, 0.20, 1e-9, 'Default minSlPct must be 0.20');
         approxEq(defaultTradeCfg.roundTripFeePct ?? -1, 0.04, 1e-9, 'Default roundTripFeePct must be 0.04');
-        assert(indCfg.getExportSpec().columns.length === 44, 'getExportSpec().columns must remain unchanged at 44');
+        assert(indCfg.getExportSpec().columns.length === 45, 'getExportSpec().columns must contain 45 columns including two_way_sweep_prob');
 
         // 17a: minSlPct = 0.20 skips 0.14% SL (filteredByMinSlCount === 1) and takes 0.28% SL with exact 0.04% RT fee-in-R
         const openPx = 100_000;
@@ -2086,5 +2089,154 @@ export function runStrictCBCWaveAcceptanceTests(): void {
         indCfg.destroy();
     }
 
-    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (17/17 suites)');
+    // 18. 6-feature L2 Logistic 2-WAY Sweep-vs-Cont predictor, labeler lifecycle, export column, and badge display/fallback
+    {
+        // 18a: Exact Discovery-trained constants & sigmoid math
+        approxEq(STRICT_CBC_2WAY_MODEL.intercept, -0.151767, 1e-9, 'intercept');
+        approxEq(STRICT_CBC_2WAY_MODEL.rngAtr.mean, 11.435141, 1e-9, 'rngAtr.mean');
+        approxEq(STRICT_CBC_2WAY_MODEL.rngAtr.std, 6.629272, 1e-9, 'rngAtr.std');
+        approxEq(STRICT_CBC_2WAY_MODEL.rngAtr.weight, -0.683633, 1e-9, 'rngAtr.weight');
+        approxEq(STRICT_CBC_2WAY_MODEL.de10.weight, 0.204746, 1e-9, 'de10.weight');
+        approxEq(STRICT_CBC_2WAY_MODEL.cvd20Dir.weight, -0.186393, 1e-9, 'cvd20Dir.weight');
+        approxEq(STRICT_CBC_2WAY_MODEL.ex14Dir.weight, -0.170931, 1e-9, 'ex14Dir.weight');
+        approxEq(STRICT_CBC_2WAY_MODEL.bodyCls.weight, -0.155331, 1e-9, 'bodyCls.weight');
+        approxEq(STRICT_CBC_2WAY_MODEL.prevFail.weight, 0.113404, 1e-9, 'prevFail.weight');
+
+        const pMean = computeStrictCBC2WaySweepProb({
+            rngAtr: STRICT_CBC_2WAY_MODEL.rngAtr.mean,
+            de10: STRICT_CBC_2WAY_MODEL.de10.mean,
+            cvd20Dir: STRICT_CBC_2WAY_MODEL.cvd20Dir.mean,
+            ex14Dir: STRICT_CBC_2WAY_MODEL.ex14Dir.mean,
+            bodyCls: STRICT_CBC_2WAY_MODEL.bodyCls.mean,
+            prevFail: STRICT_CBC_2WAY_MODEL.prevFail.mean
+        });
+        const expectedAtMean = 1 / (1 + Math.exp(0.151767));
+        assert(pMean !== null, 'pMean must be non-null');
+        approxEq(pMean!, expectedAtMean, 1e-9, 'Probability at feature means must equal sigmoid(intercept)');
+
+        const pSwp = computeStrictCBC2WaySweepProb({
+            rngAtr: 3.0,
+            de10: 0.85,
+            cvd20Dir: -0.45,
+            ex14Dir: -220,
+            bodyCls: 0,
+            prevFail: 1
+        });
+        assert(pSwp !== null && pSwp >= 0.58 && pSwp <= 1, `High-sweep input must yield p >= 0.58, got ${pSwp}`);
+
+        const pCnt = computeStrictCBC2WaySweepProb({
+            rngAtr: 28.0,
+            de10: 0.05,
+            cvd20Dir: 0.45,
+            ex14Dir: 40,
+            bodyCls: 1,
+            prevFail: 0
+        });
+        assert(pCnt !== null && pCnt <= 0.42 && pCnt >= 0, `High-cont input must yield p <= 0.42, got ${pCnt}`);
+
+        assert(
+            computeStrictCBC2WaySweepProb({
+                rngAtr: Number.NaN,
+                de10: 0.3,
+                cvd20Dir: 0,
+                ex14Dir: -100,
+                bodyCls: 1,
+                prevFail: 0
+            }) === null,
+            'Non-finite inputs must return null'
+        );
+
+        // 18b: Labeler prevWasFailedExtreme lifecycle + MSS snapshot (1m) vs non-1m / missing indicator fallback
+        let st18 = createInitialWaveLabelerState();
+        st18 = stepStrictCBCWaveLabeler(st18, makePivot(1, 0, 'low', 100)).nextState;
+        st18 = stepStrictCBCWaveLabeler(st18, makePivot(2, 2, 'high', 120)).nextState;
+        st18 = stepStrictCBCWaveLabeler(st18, makePivot(3, 4, 'low', 110)).nextState;
+        assert(st18.prevWasFailedExtreme === false, 'Starts with prevWasFailedExtreme=false');
+        // MAC_LH sets prevWasFailedExtreme = true
+        st18 = stepStrictCBCWaveLabeler(st18, makePivot(4, 6, 'high', 118)).nextState;
+        assert(st18.prevWasFailedExtreme === true, 'MAC_LH must set prevWasFailedExtreme=true');
+        // Bearish MSS (-A < 110) with 1m context snapshots prevFail=1, bodyCls=0 (pivotClose 111 >= 110), rngAtr=|118-106|/2=6
+        const mssCtx = { is1m: true, atr14: 2.0, dirEff10: 0.55, exhaust14: 120, rawCvd20Ratio: 0.25 };
+        const mssStep = stepStrictCBCWaveLabeler(st18, makePivot(5, 8, 'low', 106), 'Continue + Prefix (U, S V, W)', 111, mssCtx);
+        st18 = mssStep.nextState;
+        const expectedMssProb = computeStrictCBC2WaySweepProb({
+            rngAtr: Math.abs(118 - 106) / 2.0,
+            de10: 0.55,
+            cvd20Dir: -1 * 0.25,
+            ex14Dir: -1 * 120,
+            bodyCls: 0,
+            prevFail: 1
+        });
+        assert(st18.inRange === true, 'Bearish MSS enters range');
+        assert(st18.prevWasFailedExtreme === false, 'MSS clears prevWasFailedExtreme after snapshotting');
+        assert(st18.twoWaySweepProb !== null && expectedMssProb !== null, '1m MSS must compute non-null twoWaySweepProb');
+        approxEq(st18.twoWaySweepProb!, expectedMssProb!, 1e-12, 'Labeler twoWaySweepProb must match direct logistic call');
+
+        // Stays locked across internal micro bounce
+        const bounceStep = stepStrictCBCWaveLabeler(st18, makePivot(6, 10, 'high', 112), 'Continue + Prefix (U, S V, W)', 112, { ...mssCtx, dirEff10: 0.1 });
+        approxEq(bounceStep.nextState.twoWaySweepProb ?? -1, expectedMssProb!, 1e-12, 'twoWaySweepProb must remain locked inside range');
+
+        // Clears to null on range exit
+        const exitStep = stepStrictCBCWaveLabeler(bounceStep.nextState, makePivot(7, 12, 'low', 100), 'Continue + Prefix (U, S V, W)', 99, mssCtx);
+        assert(exitStep.nextState.inRange === false && exitStep.nextState.twoWaySweepProb === null, 'Range exit must clear twoWaySweepProb to null');
+
+        // MAC_BRK clears prevWasFailedExtreme
+        let stBrk = createInitialWaveLabelerState();
+        stBrk = stepStrictCBCWaveLabeler(stBrk, makePivot(11, 0, 'low', 100)).nextState;
+        stBrk = stepStrictCBCWaveLabeler(stBrk, makePivot(12, 2, 'high', 120)).nextState;
+        stBrk = stepStrictCBCWaveLabeler(stBrk, makePivot(13, 4, 'low', 110)).nextState;
+        stBrk = stepStrictCBCWaveLabeler(stBrk, makePivot(14, 6, 'high', 118)).nextState; // MAC_LH -> true
+        assert(stBrk.prevWasFailedExtreme === true, 'MAC_LH sets prevWasFailedExtreme=true');
+        stBrk = stepStrictCBCWaveLabeler(stBrk, makePivot(15, 8, 'high', 125)).nextState; // MAC_BRK -> false
+        assert(stBrk.prevWasFailedExtreme === false, 'MAC_BRK must clear prevWasFailedExtreme=false');
+
+        // Non-1m chart & missing causal indicators strictly yield null
+        let stNon1m = createInitialWaveLabelerState();
+        stNon1m = stepStrictCBCWaveLabeler(stNon1m, makePivot(21, 0, 'low', 100)).nextState;
+        stNon1m = stepStrictCBCWaveLabeler(stNon1m, makePivot(22, 2, 'high', 120)).nextState;
+        stNon1m = stepStrictCBCWaveLabeler(stNon1m, makePivot(23, 4, 'low', 110)).nextState;
+        const non1mMss = stepStrictCBCWaveLabeler(stNon1m, makePivot(24, 6, 'low', 105), 'Continue + Prefix (U, S V, W)', 104, { ...mssCtx, is1m: false });
+        assert(non1mMss.nextState.twoWaySweepProb === null, 'Non-1m MSS must keep twoWaySweepProb null');
+        const missingCvdMss = stepStrictCBCWaveLabeler(stNon1m, makePivot(25, 6, 'low', 105), 'Continue + Prefix (U, S V, W)', 104, { ...mssCtx, rawCvd20Ratio: null });
+        assert(missingCvdMss.nextState.twoWaySweepProb === null, 'Missing rawCvd20Ratio must keep twoWaySweepProb null');
+
+        // 18c: Export spec column & 2-WAY ↕ display strings/tints in getValueAt()
+        const ind18 = new StrictCBCWaveIndicator();
+        const probCol = ind18.getExportSpec().columns.find(c => c.name === 'two_way_sweep_prob');
+        assert(probCol !== undefined && probCol.nullable === true && probCol.type === 'number', 'two_way_sweep_prob column must be registered as nullable number');
+        const sampleTel = makeTelemetry({ barIndex: 0, timestamp: tGolden, twoWaySweepProb: 0.65 });
+        approxEq(probCol!.extract(sampleTel) as number, 0.65, 1e-12, 'two_way_sweep_prob extractor must return telemetry probability');
+
+        const ds18 = new DataStore();
+        ds18.interval = '1m';
+        ds18.setAll([[tGolden, 100, 102, 98, 100, 100]]);
+        ind18.calculate(ds18);
+        const pal = (ind18 as any).getThemePalette(false);
+        (ind18 as any).inRangeFlags[0] = 1;
+        (ind18 as any).microPivotCounts[0] = 2;
+        (ind18 as any).microFlipCounts[0] = 1;
+
+        (ind18 as any).twoWaySweepProbs[0] = 0.65;
+        const vSwp = ind18.getValueAt(0, ds18, false, 0x334155);
+        assert(vSwp.valueStr.includes('2-WAY ↕ 65% SWP · mc=2 f=1'), `Expected SWP badge, got ${vSwp.valueStr}`);
+        assert(vSwp.valueColor === pal.SWEEP.color, 'SWP badge must use SWEEP orange tint');
+
+        (ind18 as any).twoWaySweepProbs[0] = 0.35;
+        const vCnt = ind18.getValueAt(0, ds18, false, 0x334155);
+        assert(vCnt.valueStr.includes('2-WAY ↕ 65% CNT · mc=2 f=1'), `Expected CNT badge, got ${vCnt.valueStr}`);
+        assert(vCnt.valueColor === pal.TREND_BEAR.color, 'CNT badge must use TREND_BEAR purple tint');
+
+        (ind18 as any).twoWaySweepProbs[0] = 0.50;
+        const vNeu = ind18.getValueAt(0, ds18, false, 0x334155);
+        assert(vNeu.valueStr.includes('2-WAY ↕ 50/50 · mc=2 f=1'), `Expected neutral split badge, got ${vNeu.valueStr}`);
+        assert(vNeu.valueColor === pal.PENDING, 'Neutral badge must use PENDING tint');
+
+        (ind18 as any).twoWaySweepProbs[0] = NaN;
+        const vFb = ind18.getValueAt(0, ds18, false, 0x334155);
+        assert(vFb.valueStr.includes('2-WAY ↕ 48/52 · mc=2 f=1'), `Expected non-1m fallback badge, got ${vFb.valueStr}`);
+        assert(vFb.valueColor === pal.PENDING, 'Fallback badge must use PENDING tint');
+        ind18.destroy();
+    }
+
+    console.log('STRICT_CBC_WAVE_ACCEPTANCE_PASSED (18/18 suites)');
 }
